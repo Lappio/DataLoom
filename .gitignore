@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Next.js
+node_modules/
+.next/
+dist/
+out/
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Runtime workspace artifacts (keep directory placeholder)
+workspace/*
+!workspace/.gitkeep
+
+# Local private / source architecture PDF
+数据科学智能体架构总结文档.pdf
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

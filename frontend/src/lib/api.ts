@@ -1,0 +1,298 @@
+import type {
+  ArtifactRecord,
+  BackendHealth,
+  ExperimentEntry,
+  PlanDocument,
+  ProvidersStateResponse,
+  RunMetricsSnapshot,
+  WorkspaceFileEntry,
+} from "./types";
+
+export const BACKEND_URL = (
+  process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:3001"
+).replace(/\/+$/, "");
+
+export async function fetchBackendHealth(): Promise<BackendHealth | null> {
+  try {
+    const resp = await fetch(`${BACKEND_URL}/api/health`, {
+      cache: "no-store",
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as BackendHealth;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchProvidersState(): Promise<ProvidersStateResponse> {
+  const resp = await fetch(`${BACKEND_URL}/api/settings/providers`, {
+    cache: "no-store",
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to load providers (${resp.status}): ${await resp.text()}`);
+  }
+  return (await resp.json()) as ProvidersStateResponse;
+}
+
+export async function saveProviderConfig(params: {
+  providerId: string;
+  apiKey?: string;
+  modelId?: string;
+  setAsDefault?: boolean;
+}): Promise<ProvidersStateResponse> {
+  const resp = await fetch(`${BACKEND_URL}/api/settings/providers`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    let msg = errText;
+    try {
+      const parsed = JSON.parse(errText) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(msg || `Save failed (${resp.status})`);
+  }
+  return (await resp.json()) as ProvidersStateResponse;
+}
+
+export async function removeProviderCredential(
+  providerId: string
+): Promise<ProvidersStateResponse> {
+  const resp = await fetch(
+    `${BACKEND_URL}/api/settings/providers/${encodeURIComponent(providerId)}`,
+    { method: "DELETE" }
+  );
+  if (!resp.ok) {
+    throw new Error(`Failed to disconnect provider (${resp.status}): ${await resp.text()}`);
+  }
+  return (await resp.json()) as ProvidersStateResponse;
+}
+
+export async function createBackendSession(params: {
+  sessionId?: string;
+  workspaceDir?: string;
+  enableCustomTools?: boolean;
+  enableSkills?: boolean;
+}): Promise<{
+  sessionId: string;
+  workspaceDir: string;
+  metricsDir: string;
+  activeTools: string[];
+  activeSkills: string[];
+}> {
+  const resp = await fetch(`${BACKEND_URL}/api/sessions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!resp.ok) {
+    throw new Error(`创建会话失败 (${resp.status}): ${await resp.text()}`);
+  }
+  return resp.json();
+}
+
+export async function uploadSessionFile(
+  sessionId: string,
+  file: File,
+  workspaceDir?: string
+): Promise<{ filename: string; size_bytes: number; workspaceDir: string }> {
+  const qs = new URLSearchParams({ filename: file.name });
+  if (workspaceDir) qs.set("workspaceDir", workspaceDir);
+
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/upload?${qs.toString()}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: await file.arrayBuffer(),
+    }
+  );
+  if (!resp.ok) {
+    throw new Error(`上传文件失败 (${resp.status}): ${await resp.text()}`);
+  }
+  return resp.json();
+}
+
+export async function fetchSessionState(
+  sessionId: string,
+  workspaceDir?: string
+): Promise<{
+  workspaceDir: string;
+  plan: PlanDocument | null;
+  planMarkdown: string | null;
+  artifacts: ArtifactRecord[];
+  experiments: ExperimentEntry[];
+  metrics: RunMetricsSnapshot | null;
+}> {
+  const qs = workspaceDir
+    ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
+    : "";
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/state${qs}`,
+    { cache: "no-store" }
+  );
+  if (!resp.ok) {
+    throw new Error(`获取会话状态失败 (${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchWorkspaceFiles(
+  sessionId: string,
+  workspaceDir?: string,
+  subPath = ""
+): Promise<{ workspaceDir: string; entries: WorkspaceFileEntry[] }> {
+  const qs = new URLSearchParams();
+  if (workspaceDir) qs.set("workspaceDir", workspaceDir);
+  if (subPath) qs.set("path", subPath);
+  const query = qs.toString() ? `?${qs.toString()}` : "";
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/workspace/files${query}`,
+    { cache: "no-store" }
+  );
+  if (!resp.ok) {
+    return { workspaceDir: workspaceDir ?? "", entries: [] };
+  }
+  return resp.json();
+}
+
+export function getSessionFileUrl(
+  sessionId: string,
+  relativePath: string,
+  workspaceDir?: string
+): string {
+  const cleanRel = relativePath.replace(/^\.?\//, "").replace(/^\.\.\//, "");
+  const encodedPath = cleanRel
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  const qs = workspaceDir
+    ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
+    : "";
+  return `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/files/${encodedPath}${qs}`;
+}
+
+export async function fetchSessionTextFile(
+  sessionId: string,
+  relativePath: string,
+  workspaceDir?: string
+): Promise<string | null> {
+  try {
+    const resp = await fetch(
+      getSessionFileUrl(sessionId, relativePath, workspaceDir),
+      { cache: "no-store" }
+    );
+    if (!resp.ok) return null;
+    return await resp.text();
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteBackendSession(sessionId: string): Promise<void> {
+  try {
+    await fetch(`${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    });
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+export type PiLabSseEvent =
+  | {
+      type: "session_ready";
+      sessionId: string;
+      activeTools: string[];
+      activeSkills: string[];
+      mode: string;
+    }
+  | { type: "text_delta"; delta: string }
+  | { type: "thinking_delta"; delta: string }
+  | { type: "tool_start"; toolCallId: string; toolName: string; args: unknown }
+  | {
+      type: "tool_end";
+      toolCallId: string;
+      toolName: string;
+      isError: boolean;
+      text: string;
+      details?: unknown;
+    }
+  | { type: "plan_update"; plan: PlanDocument }
+  | {
+      type: "artifact_registered";
+      artifact: ArtifactRecord;
+      artifacts: ArtifactRecord[];
+    }
+  | { type: "metrics"; metrics: RunMetricsSnapshot }
+  | { type: "done"; finalText: string; metrics: RunMetricsSnapshot }
+  | { type: "error"; message: string };
+
+/**
+ * Consumes PiLab backend's POST /api/sessions/:id/chat SSE stream using native fetch streams.
+ */
+export async function streamSessionChat(
+  params: {
+    sessionId: string;
+    prompt: string;
+    workspaceDir?: string;
+    enableCustomTools?: boolean;
+    enableSkills?: boolean;
+    signal?: AbortSignal;
+  },
+  onEvent: (event: PiLabSseEvent) => void
+): Promise<void> {
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(params.sessionId)}/chat`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: params.prompt,
+        ...(params.workspaceDir ? { workspaceDir: params.workspaceDir } : {}),
+        ...(params.enableCustomTools !== undefined
+          ? { enableCustomTools: params.enableCustomTools }
+          : {}),
+        ...(params.enableSkills !== undefined
+          ? { enableSkills: params.enableSkills }
+          : {}),
+      }),
+      signal: params.signal,
+    }
+  );
+
+  if (!resp.ok || !resp.body) {
+    throw new Error(`SSE 对话请求失败 (${resp.status}): ${await resp.text()}`);
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+
+    for (const block of blocks) {
+      const dataLines = block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim());
+      if (dataLines.length === 0) continue;
+      try {
+        const parsed = JSON.parse(dataLines.join("\n")) as PiLabSseEvent;
+        onEvent(parsed);
+      } catch {
+        // Ignore partial / heartbeat chunks
+      }
+    }
+  }
+}

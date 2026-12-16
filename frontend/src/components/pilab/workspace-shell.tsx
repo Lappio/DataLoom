@@ -1,0 +1,653 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { FolderOpen } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import {
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from "@/components/ui/resizable";
+import {
+  createBackendSession,
+  deleteBackendSession,
+  fetchBackendHealth,
+  fetchSessionState,
+  fetchSessionTextFile,
+  fetchWorkspaceFiles,
+  streamSessionChat,
+  uploadSessionFile,
+} from "@/lib/api";
+import { createInitialDemoSessions } from "@/lib/demo-session";
+import type { BackendHealth, ChatMessage, SessionRecord } from "@/lib/types";
+import { ChatPane } from "./chat-pane";
+import { InspectorPane, type InspectorTab } from "./inspector-pane";
+import { SessionSidebar } from "./session-sidebar";
+import { SettingsDialog } from "./settings-dialog";
+
+function basenameFromPath(dirPath: string): string {
+  const cleaned = dirPath.replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned || "临时会话";
+}
+
+function nowTimeStr(): string {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function PiLabWorkspace() {
+  const [sessions, setSessions] = useState<SessionRecord[]>(() =>
+    createInitialDemoSessions()
+  );
+  const [activeSessionId, setActiveSessionId] = useState<string>("demo_telco_churn");
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [defaultMode, setDefaultMode] = useState<"full" | "bare">("full");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("report");
+  const [health, setHealth] = useState<BackendHealth | null>(null);
+
+  const [draft, setDraft] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Open local workspace folder dialog & Settings dialog
+  const [folderDialogOpen, setFolderDialogOpen] = useState(false);
+  const [folderInput, setFolderInput] = useState("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const activeSession =
+    sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+
+  // Sync dark/light class onto <html>
+  useEffect(() => {
+    const saved = window.localStorage.getItem("pilab-theme");
+    if (saved === "light" || saved === "dark") {
+      setTheme(saved);
+      document.documentElement.classList.toggle("dark", saved === "dark");
+    } else {
+      document.documentElement.classList.add("dark");
+    }
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = prev === "dark" ? "light" : "dark";
+      document.documentElement.classList.toggle("dark", next === "dark");
+      window.localStorage.setItem("pilab-theme", next);
+      return next;
+    });
+  }, []);
+
+  // Poll backend health lightly
+  useEffect(() => {
+    let mounted = true;
+    const poll = async () => {
+      const h = await fetchBackendHealth();
+      if (mounted) setHealth(h);
+    };
+    poll();
+    const timer = setInterval(poll, 10_000);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  const updateSession = useCallback(
+    (sessionId: string, updater: (prev: SessionRecord) => SessionRecord) => {
+      setSessions((list) =>
+        list.map((s) => (s.id === sessionId ? updater(s) : s))
+      );
+    },
+    []
+  );
+
+  const refreshSessionWorkspaceState = useCallback(
+    async (sessionId: string, workspaceDir?: string) => {
+      try {
+        const [state, filesResp] = await Promise.all([
+          fetchSessionState(sessionId, workspaceDir),
+          fetchWorkspaceFiles(sessionId, workspaceDir),
+        ]);
+
+        const reportArtifact = state.artifacts.find((a) => a.kind === "report");
+        const reportPath = reportArtifact?.path ?? "reports/analysis_report.md";
+        const reportText = await fetchSessionTextFile(
+          sessionId,
+          reportPath,
+          state.workspaceDir
+        );
+
+        updateSession(sessionId, (prev) => ({
+          ...prev,
+          workspaceDir: state.workspaceDir || prev.workspaceDir,
+          plan: state.plan ?? prev.plan,
+          artifacts: state.artifacts.length > 0 ? state.artifacts : prev.artifacts,
+          experiments:
+            state.experiments.length > 0 ? state.experiments : prev.experiments,
+          metrics: state.metrics ?? prev.metrics,
+          reportMarkdown: reportText ?? prev.reportMarkdown,
+          files: filesResp.entries,
+        }));
+      } catch {
+        // Backend offline or session not yet materialized
+      }
+    },
+    [updateSession]
+  );
+
+  const createNewSession = useCallback(
+    async (explicitWorkspaceDir?: string) => {
+      const id = `web_${Date.now()}`;
+      const mode = defaultMode;
+      let resolvedDir = explicitWorkspaceDir?.trim() || "";
+      let initialFiles: SessionRecord["files"] = [];
+
+      try {
+        const created = await createBackendSession({
+          sessionId: id,
+          ...(resolvedDir ? { workspaceDir: resolvedDir } : {}),
+          enableCustomTools: mode === "full",
+          enableSkills: mode === "full",
+        });
+        resolvedDir = created.workspaceDir;
+        const listed = await fetchWorkspaceFiles(id, resolvedDir);
+        initialFiles = listed.entries;
+      } catch {
+        resolvedDir = resolvedDir || `workspace/${id}`;
+      }
+
+      const workspaceName = explicitWorkspaceDir?.trim()
+        ? basenameFromPath(resolvedDir)
+        : "临时会话";
+
+      const newSession: SessionRecord = {
+        id,
+        title: explicitWorkspaceDir?.trim()
+          ? `${workspaceName} 分析对话`
+          : "新数据科学对话",
+        workspaceDir: resolvedDir,
+        workspaceName,
+        mode,
+        updatedAt: nowTimeStr(),
+        isDemo: false,
+        messages: [],
+        plan: null,
+        artifacts: [],
+        experiments: [],
+        metrics: null,
+        reportMarkdown: null,
+        files: initialFiles,
+      };
+
+      setSessions((prev) => [newSession, ...prev]);
+      setActiveSessionId(id);
+      setInspectorTab(initialFiles.length > 0 ? "files" : "plan");
+    },
+    [defaultMode]
+  );
+
+  const handleDeleteSession = useCallback(
+    async (sessionId: string) => {
+      await deleteBackendSession(sessionId);
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.id !== sessionId);
+        if (activeSessionId === sessionId && next.length > 0) {
+          setActiveSessionId(next[0].id);
+        }
+        return next;
+      });
+    },
+    [activeSessionId]
+  );
+
+  const handleSend = useCallback(async () => {
+    const trimmed = draft.trim();
+    if (!trimmed && pendingFiles.length === 0) return;
+
+    // If user tries to chat inside the built-in showcase demo, spin up a live session seamlessly
+    let targetSession = activeSession;
+    if (targetSession.isDemo) {
+      const id = `web_${Date.now()}`;
+      let resolvedDir = `workspace/${id}`;
+      try {
+        const created = await createBackendSession({
+          sessionId: id,
+          enableCustomTools: defaultMode === "full",
+          enableSkills: defaultMode === "full",
+        });
+        resolvedDir = created.workspaceDir;
+      } catch {
+        // Fallback when backend isn't started yet
+      }
+      targetSession = {
+        id,
+        title: trimmed.slice(0, 18) || "新分析任务",
+        workspaceDir: resolvedDir,
+        workspaceName: "临时会话",
+        mode: defaultMode,
+        updatedAt: nowTimeStr(),
+        isDemo: false,
+        messages: [],
+        plan: null,
+        artifacts: [],
+        experiments: [],
+        metrics: null,
+        reportMarkdown: null,
+        files: [],
+      };
+      setSessions((prev) => [targetSession, ...prev]);
+      setActiveSessionId(id);
+    }
+
+    const sid = targetSession.id;
+    const filesToUpload = [...pendingFiles];
+    setDraft("");
+    setPendingFiles([]);
+
+    // 1. Upload attached CSV/Excel files first
+    const uploadedNames: string[] = [];
+    for (const file of filesToUpload) {
+      try {
+        const res = await uploadSessionFile(
+          sid,
+          file,
+          targetSession.workspaceDir.startsWith("workspace/")
+            ? undefined
+            : targetSession.workspaceDir
+        );
+        uploadedNames.push(res.filename);
+      } catch {
+        uploadedNames.push(file.name);
+      }
+    }
+
+    const finalPrompt =
+      uploadedNames.length > 0
+        ? `Uploaded dataset file(s) in workspace: ${uploadedNames.join(", ")}.\n\n${trimmed || "请先概览数据集并制定完整数据科学分析计划。"}`
+        : trimmed;
+
+    const userMsg: ChatMessage = {
+      id: `u_${Date.now()}`,
+      role: "user",
+      content: trimmed || `已上传数据集：${uploadedNames.join(", ")}`,
+      attachments: uploadedNames.length > 0 ? uploadedNames : undefined,
+      createdAt: nowTimeStr(),
+    };
+
+    const asstId = `a_${Date.now() + 1}`;
+    const asstMsg: ChatMessage = {
+      id: asstId,
+      role: "assistant",
+      content: "",
+      reasoning: "",
+      isReasoningStreaming: false,
+      toolCalls: [],
+      createdAt: nowTimeStr(),
+      isStreaming: true,
+    };
+
+    updateSession(sid, (prev) => ({
+      ...prev,
+      title:
+        prev.messages.length === 0 && trimmed
+          ? trimmed.slice(0, 22)
+          : prev.title,
+      updatedAt: nowTimeStr(),
+      messages: [...prev.messages, userMsg, asstMsg],
+    }));
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setIsStreaming(true);
+
+    const reasoningStartRef = { ts: 0 };
+
+    try {
+      await streamSessionChat(
+        {
+          sessionId: sid,
+          prompt: finalPrompt,
+          workspaceDir: targetSession.workspaceDir.startsWith("workspace/")
+            ? undefined
+            : targetSession.workspaceDir,
+          enableCustomTools: targetSession.mode === "full",
+          enableSkills: targetSession.mode === "full",
+          signal: controller.signal,
+        },
+        (ev) => {
+          if (ev.type === "thinking_delta") {
+            if (!reasoningStartRef.ts) reasoningStartRef.ts = Date.now();
+            updateSession(sid, (prev) => ({
+              ...prev,
+              messages: prev.messages.map((m) =>
+                m.id === asstId
+                  ? {
+                      ...m,
+                      reasoning: (m.reasoning ?? "") + ev.delta,
+                      isReasoningStreaming: true,
+                    }
+                  : m
+              ),
+            }));
+          } else if (ev.type === "text_delta") {
+            const elapsedSec = reasoningStartRef.ts
+              ? Math.max(1, Math.round((Date.now() - reasoningStartRef.ts) / 1000))
+              : undefined;
+            updateSession(sid, (prev) => ({
+              ...prev,
+              messages: prev.messages.map((m) =>
+                m.id === asstId
+                  ? {
+                      ...m,
+                      content: m.content + ev.delta,
+                      isReasoningStreaming: false,
+                      ...(elapsedSec && !m.reasoningDurationSec
+                        ? { reasoningDurationSec: elapsedSec }
+                        : {}),
+                    }
+                  : m
+              ),
+            }));
+          } else if (ev.type === "tool_start") {
+            updateSession(sid, (prev) => ({
+              ...prev,
+              messages: prev.messages.map((m) =>
+                m.id === asstId
+                  ? {
+                      ...m,
+                      isReasoningStreaming: false,
+                      toolCalls: [
+                        ...(m.toolCalls ?? []),
+                        {
+                          id: ev.toolCallId,
+                          name: ev.toolName,
+                          args: (ev.args as Record<string, unknown>) ?? {},
+                          state: "input-available",
+                        },
+                      ],
+                    }
+                  : m
+              ),
+            }));
+          } else if (ev.type === "tool_end") {
+            updateSession(sid, (prev) => ({
+              ...prev,
+              messages: prev.messages.map((m) =>
+                m.id === asstId
+                  ? {
+                      ...m,
+                      toolCalls: (m.toolCalls ?? []).map((tc) =>
+                        tc.id === ev.toolCallId
+                          ? {
+                              ...tc,
+                              state: ev.isError ? "output-error" : "output-available",
+                              outputText: ev.isError ? undefined : ev.text,
+                              errorText: ev.isError ? ev.text : undefined,
+                              details: ev.details,
+                            }
+                          : tc
+                      ),
+                    }
+                  : m
+              ),
+            }));
+          } else if (ev.type === "plan_update") {
+            updateSession(sid, (prev) => ({ ...prev, plan: ev.plan }));
+            setInspectorTab("plan");
+          } else if (ev.type === "artifact_registered") {
+            updateSession(sid, (prev) => ({ ...prev, artifacts: ev.artifacts }));
+            if (ev.artifact.kind === "report") {
+              setInspectorTab("report");
+            } else if (ev.artifact.kind === "figure") {
+              setInspectorTab("artifacts");
+            }
+          } else if (ev.type === "metrics" || ev.type === "done") {
+            updateSession(sid, (prev) => ({
+              ...prev,
+              metrics: ev.metrics,
+              messages: prev.messages.map((m) =>
+                m.id === asstId
+                  ? {
+                      ...m,
+                      isStreaming: false,
+                      isReasoningStreaming: false,
+                      content:
+                        ev.type === "done" && !m.content && ev.finalText
+                          ? ev.finalText
+                          : m.content,
+                    }
+                  : m
+              ),
+            }));
+          } else if (ev.type === "error") {
+            updateSession(sid, (prev) => ({
+              ...prev,
+              messages: prev.messages.map((m) =>
+                m.id === asstId
+                  ? {
+                      ...m,
+                      isStreaming: false,
+                      isReasoningStreaming: false,
+                      content:
+                        (m.content ? `${m.content}\n\n` : "") +
+                        `> **运行出错**：${ev.message}`,
+                    }
+                  : m
+              ),
+            }));
+          }
+        }
+      );
+
+      await refreshSessionWorkspaceState(
+        sid,
+        targetSession.workspaceDir.startsWith("workspace/")
+          ? undefined
+          : targetSession.workspaceDir
+      );
+    } catch (err) {
+      const isAbort = err instanceof DOMException && err.name === "AbortError";
+      updateSession(sid, (prev) => ({
+        ...prev,
+        messages: prev.messages.map((m) =>
+          m.id === asstId
+            ? {
+                ...m,
+                isStreaming: false,
+                isReasoningStreaming: false,
+                content: isAbort
+                  ? `${m.content}\n\n_(已手动停止生成)_`
+                  : `无法连接 PiLab 后端服务（\`http://127.0.0.1:3001\`）。\n\n请先运行 \`npm --prefix backend run dev\` 启动后端 SSE 服务（Python 计算底座会在首次执行代码时自动懒加载）。\n\n> 错误详情：${err instanceof Error ? err.message : String(err)}`,
+              }
+            : m
+        ),
+      }));
+    } finally {
+      setIsStreaming(false);
+      abortRef.current = null;
+    }
+  }, [
+    activeSession,
+    defaultMode,
+    draft,
+    pendingFiles,
+    refreshSessionWorkspaceState,
+    updateSession,
+  ]);
+
+  const handleStop = useCallback(() => {
+    abortRef.current?.abort();
+  }, []);
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+      {/* Column 1: Left Sessions & Projects Sidebar */}
+      {!sidebarCollapsed && (
+        <SessionSidebar
+          sessions={sessions}
+          activeSessionId={activeSession.id}
+          theme={theme}
+          defaultMode={defaultMode}
+          health={health}
+          onSelectSession={(id) => {
+            setActiveSessionId(id);
+            const found = sessions.find((s) => s.id === id);
+            if (found && !found.isDemo) {
+              refreshSessionWorkspaceState(
+                found.id,
+                found.workspaceDir.startsWith("workspace/")
+                  ? undefined
+                  : found.workspaceDir
+              );
+            }
+          }}
+          onNewTempSession={() => createNewSession()}
+          onOpenFolderDialog={() => setFolderDialogOpen(true)}
+          onDeleteSession={handleDeleteSession}
+          onToggleTheme={handleToggleTheme}
+          onToggleDefaultMode={setDefaultMode}
+          onCollapse={() => setSidebarCollapsed(true)}
+          onJumpToMetrics={() => {
+            setInspectorOpen(true);
+            setInspectorTab("experiments");
+          }}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+      )}
+
+      {/* Columns 2 & 3: Resizable Chat + Workspace Inspector */}
+      <main className="flex-1 min-w-0 h-full">
+        <ResizablePanelGroup orientation="horizontal" className="h-full w-full">
+          <ResizablePanel defaultSize={inspectorOpen ? 50 : 100} minSize={34}>
+            <ChatPane
+              session={activeSession}
+              health={health}
+              isStreaming={isStreaming}
+              sidebarCollapsed={sidebarCollapsed}
+              inspectorOpen={inspectorOpen}
+              pendingFiles={pendingFiles}
+              draft={draft}
+              onDraftChange={setDraft}
+              onAddFiles={(files) =>
+                setPendingFiles((prev) => [...prev, ...files])
+              }
+              onRemovePendingFile={(idx) =>
+                setPendingFiles((prev) => prev.filter((_, i) => i !== idx))
+              }
+              onSend={handleSend}
+              onStop={handleStop}
+              onExpandSidebar={() => setSidebarCollapsed(false)}
+              onToggleInspector={() => setInspectorOpen((v) => !v)}
+              onOpenFolderDialog={() => setFolderDialogOpen(true)}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          </ResizablePanel>
+
+          {inspectorOpen && (
+            <>
+              <ResizableHandle withHandle />
+              <ResizablePanel defaultSize={50} minSize={28}>
+                <InspectorPane
+                  session={activeSession}
+                  activeTab={inspectorTab}
+                  onTabChange={setInspectorTab}
+                  onRefresh={() => {
+                    if (!activeSession.isDemo) {
+                      refreshSessionWorkspaceState(
+                        activeSession.id,
+                        activeSession.workspaceDir.startsWith("workspace/")
+                          ? undefined
+                          : activeSession.workspaceDir
+                      );
+                    }
+                  }}
+                  onUseFileInPrompt={(filename) => {
+                    setDraft(
+                      `请使用 inspect_dataset 概览 ${filename}，然后完成 EDA、防泄漏建模与带图分析报告。`
+                    );
+                  }}
+                />
+              </ResizablePanel>
+            </>
+          )}
+        </ResizablePanelGroup>
+      </main>
+
+      {/* Open Local Folder Dialog (Antigravity-style decoupled workspaceDir) */}
+      <Dialog open={folderDialogOpen} onOpenChange={setFolderDialogOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <FolderOpen className="size-4 text-brand" />
+              打开本地数据工作区目录
+            </DialogTitle>
+            <DialogDescription>
+              输入任意本地文件夹路径作为本次会话的 <code className="font-mono">workspaceDir</code>。
+              Agent 与 Python Kernel 将直接在该目录读写文件；留空则创建隔离的临时会话目录。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="py-2">
+            <Input
+              value={folderInput}
+              onChange={(e) => setFolderInput(e.target.value)}
+              placeholder="例如 D:\04_Projects\my_dataset_folder"
+              className="font-mono text-xs"
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  setFolderDialogOpen(false);
+                  createNewSession(folderInput);
+                }
+              }}
+            />
+            {/* Settings Modal (Providers: OpenCode Go, DeepSeek) */}
+      <SettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        onUpdated={() => {
+          fetchBackendHealth().then((h) => setHealth(h));
+        }}
+      />
+    </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setFolderDialogOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              className="bg-brand text-brand-foreground hover:bg-brand/90"
+              onClick={() => {
+                setFolderDialogOpen(false);
+                createNewSession(folderInput);
+              }}
+            >
+              打开并新建会话
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {/* Settings Modal (Providers: OpenCode Go, DeepSeek) */}
+      <SettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        onUpdated={() => {
+          fetchBackendHealth().then((h) => setHealth(h));
+        }}
+      />
+    </div>
+  );
+}

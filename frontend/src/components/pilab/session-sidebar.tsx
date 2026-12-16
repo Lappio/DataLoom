@@ -1,0 +1,320 @@
+"use client";
+
+import { useMemo } from "react";
+import {
+  Activity,
+  FlaskConical,
+  FolderOpen,
+  Layers,
+  Moon,
+  PanelLeftClose,
+  Plus,
+  Settings,
+  Sparkles,
+  Sun,
+  Trash2,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
+import type { BackendHealth, SessionRecord } from "@/lib/types";
+
+interface SessionSidebarProps {
+  sessions: SessionRecord[];
+  activeSessionId: string;
+  theme: "dark" | "light";
+  defaultMode: "full" | "bare";
+  health: BackendHealth | null;
+  onSelectSession: (id: string) => void;
+  onNewTempSession: () => void;
+  onOpenFolderDialog: () => void;
+  onDeleteSession: (id: string) => void;
+  onToggleTheme: () => void;
+  onToggleDefaultMode: (mode: "full" | "bare") => void;
+  onCollapse: () => void;
+  onJumpToMetrics: () => void;
+  onOpenSettings: () => void;
+}
+
+export function SessionSidebar({
+  sessions,
+  activeSessionId,
+  theme,
+  defaultMode,
+  health,
+  onSelectSession,
+  onNewTempSession,
+  onOpenFolderDialog,
+  onDeleteSession,
+  onToggleTheme,
+  onToggleDefaultMode,
+  onCollapse,
+  onJumpToMetrics,
+  onOpenSettings,
+}: SessionSidebarProps) {
+  const grouped = useMemo(() => {
+    const map = new Map<string, { workspaceDir: string; items: SessionRecord[] }>();
+    for (const s of sessions) {
+      const key = s.workspaceName || "临时会话";
+      const existing = map.get(key);
+      if (existing) {
+        existing.items.push(s);
+      } else {
+        map.set(key, { workspaceDir: s.workspaceDir, items: [s] });
+      }
+    }
+    return Array.from(map.entries());
+  }, [sessions]);
+
+  const backendOnline = health?.status === "ok";
+
+  return (
+    <aside className="flex h-full w-[256px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground select-none">
+      {/* Top window / brand bar */}
+      <div className="flex h-11 items-center justify-between px-3 border-b border-sidebar-border/80">
+        <div className="flex items-center gap-2">
+          <div className="flex size-6 items-center justify-center rounded-md bg-brand text-brand-foreground shadow-xs">
+            <FlaskConical className="size-3.5" />
+          </div>
+          <span className="font-semibold text-sm tracking-tight">PiLab</span>
+          <Badge
+            variant="secondary"
+            className="h-4 px-1.5 text-[10px] font-mono bg-sidebar-accent text-muted-foreground"
+          >
+            v0.4
+          </Badge>
+        </div>
+
+        <div className="flex items-center gap-0.5">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-7 text-muted-foreground hover:text-foreground"
+                  onClick={onToggleTheme}
+                  aria-label="切换白天/夜间主题"
+                >
+                  {theme === "dark" ? (
+                    <Sun className="size-3.5" />
+                  ) : (
+                    <Moon className="size-3.5" />
+                  )}
+                </Button>
+              }
+            />
+            <TooltipContent side="bottom">
+              {theme === "dark" ? "切换到白天模式" : "切换到夜间模式"}
+            </TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-7 text-muted-foreground hover:text-foreground"
+                  onClick={onCollapse}
+                  aria-label="收起侧边栏"
+                >
+                  <PanelLeftClose className="size-3.5" />
+                </Button>
+              }
+            />
+            <TooltipContent side="bottom">收起会话栏</TooltipContent>
+          </Tooltip>
+        </div>
+      </div>
+
+      {/* Primary actions matching Antigravity top menu */}
+      <div className="p-2.5 space-y-1">
+        <button
+          type="button"
+          onClick={onNewTempSession}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium bg-sidebar-accent/85 hover:bg-sidebar-accent text-sidebar-accent-foreground transition-colors"
+        >
+          <Plus className="size-4 text-brand" />
+          <span>新建对话</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenFolderDialog}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground transition-colors"
+        >
+          <FolderOpen className="size-3.5 shrink-0" />
+          <span>打开本地文件夹</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onJumpToMetrics}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground transition-colors"
+        >
+          <Activity className="size-3.5 shrink-0" />
+          <span>Token 与实验统计</span>
+        </button>
+
+        {/* Plug-and-play ablation toggle */}
+        <div className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground">
+          <div className="flex items-center gap-2">
+            <Layers className="size-3.5 shrink-0" />
+            <span>
+              {defaultMode === "full" ? "完整插件 (Full)" : "裸奔消融 (Bare)"}
+            </span>
+          </div>
+          <Switch
+            checked={defaultMode === "full"}
+            onCheckedChange={(checked) =>
+              onToggleDefaultMode(checked ? "full" : "bare")
+            }
+            className="scale-75 origin-right"
+            aria-label="切换完整模式与裸奔消融模式"
+          />
+        </div>
+      </div>
+
+      <Separator className="bg-sidebar-border/80" />
+
+      {/* Grouped workspace / session list */}
+      <div className="flex items-center justify-between px-3.5 pt-3 pb-1.5">
+        <span className="text-[11px] font-medium text-muted-foreground">
+          项目管理
+        </span>
+        <span className="text-[10px] font-mono text-muted-foreground/70">
+          {sessions.length}
+        </span>
+      </div>
+
+      <ScrollArea className="flex-1 px-2">
+        <div className="space-y-3 pb-4">
+          {grouped.map(([workspaceName, group]) => (
+            <div key={workspaceName} className="space-y-0.5">
+              <div
+                className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-muted-foreground/90"
+                title={group.workspaceDir}
+              >
+                <FolderOpen className="size-3 shrink-0 text-muted-foreground/70" />
+                <span className="truncate">{workspaceName}</span>
+              </div>
+
+              {group.items.map((session) => {
+                const active = session.id === activeSessionId;
+                return (
+                  <div
+                    key={session.id}
+                    className={cn(
+                      "group relative flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs cursor-pointer transition-colors",
+                      active
+                        ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
+                        : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50 hover:text-foreground"
+                    )}
+                    onClick={() => onSelectSession(session.id)}
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5 pr-1">
+                      {session.isDemo && (
+                        <Sparkles className="size-3 shrink-0 text-brand" />
+                      )}
+                      <span className="truncate">{session.title}</span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <span
+                        className={cn(
+                          "text-[10px] text-muted-foreground/70",
+                          !session.isDemo && "group-hover:hidden"
+                        )}
+                      >
+                        {session.updatedAt}
+                      </span>
+                      {!session.isDemo && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteSession(session.id);
+                          }}
+                          className="hidden group-hover:inline-flex items-center justify-center rounded p-0.5 text-muted-foreground hover:text-destructive"
+                          aria-label="删除会话"
+                        >
+                          <Trash2 className="size-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </ScrollArea>
+
+      {/* Footer status & Settings gear button */}
+      <div className="border-t border-sidebar-border/80 px-2.5 py-2 text-[11px] space-y-1.5">
+        <div className="px-1 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={cn(
+                  "size-2 rounded-full",
+                  backendOnline
+                    ? health.hasConfiguredAuth
+                      ? "bg-emerald-500"
+                      : "bg-amber-500"
+                    : "bg-muted-foreground/50"
+                )}
+              />
+              <span className="text-muted-foreground">
+                {backendOnline
+                  ? health.hasConfiguredAuth
+                    ? "Backend Ready"
+                    : "No Provider"
+                  : "Offline Demo"}
+              </span>
+            </div>
+            <span className="font-mono text-[10px] text-muted-foreground/80 truncate max-w-[115px]">
+              {backendOnline
+                ? health.model ?? "unconfigured"
+                : "demo"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-[10px] text-muted-foreground/75">
+            <span>Python Kernel</span>
+            <span className="font-mono">
+              {backendOnline
+                ? health.runtime?.status === "ok"
+                  ? `active (${health.runtime.active_sessions ?? 0})`
+                  : "lazy idle"
+                : "local"}
+            </span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent/70 hover:text-foreground transition-colors"
+          aria-label="Open Settings"
+        >
+          <span className="flex items-center gap-2">
+            <Settings className="size-3.5 shrink-0" />
+            <span>Settings</span>
+          </span>
+          {backendOnline && !health.hasConfiguredAuth && (
+            <span className="size-2 rounded-full bg-brand" title="Configure a provider" />
+          )}
+        </button>
+      </div>
+    </aside>
+  );
+}

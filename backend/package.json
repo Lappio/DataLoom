@@ -1,0 +1,30 @@
+{
+  "name": "pilab-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "pilab": "./bin/pilab.mjs"
+  },
+  "description": "Pi Coding Agent SDK backend, plug-and-play data science tools, skills, CLI, and SSE server for PiLab",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "tui": "tsx src/tui.ts",
+    "cli": "tsx src/cli.ts",
+    "dev": "tsx src/server.ts",
+    "start": "node dist/server.js",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "dotenv": "^16.4.7",
+    "typebox": "^1.3.27"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2"
+  }
+}
