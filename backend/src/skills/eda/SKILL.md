@@ -8,9 +8,9 @@ description: Exploratory Data Analysis and data cleaning workflow for tabular da
 Follow this disciplined workflow whenever exploring a dataset.
 
 ## 1. Safe Inspection First (Never Blow Up Context)
-- **ALWAYS** call `inspect_dataset` first on any CSV/Excel file.
+- Inspect CSV/Excel schema first using the available inspection tool or a small pandas sample.
 - **NEVER** read an entire large CSV/Excel file with `read` or print full DataFrames to stdout.
-- Use `execute_python` to load the dataset into a persistent DataFrame (e.g., `raw_df`) so subsequent steps reuse it from memory without reloading.
+- Use a persistent DataFrame when a kernel is available; otherwise run a Python script via bash.
 
 ## 2. Systematic Data Quality Checks
 Run structured Python checks and report exact numbers:
@@ -32,7 +32,7 @@ Run structured Python checks and report exact numbers:
 - Plotting standards:
   - Set clear titles, axis labels, and legends.
   - Save with `plt.savefig("figures/...", dpi=120, bbox_inches="tight")` and call `plt.close()` to avoid figure overlap.
-- **MANDATORY**: After saving each meaningful chart, call `register_artifact` with `kind: "figure"`, its workspace-relative `path`, a concise `title`, and a 1-sentence `description` summarizing the insight.
+- If the registration tool is enabled: After saving each meaningful chart, call `register_artifact` with `kind: "figure"`, its workspace-relative `path`, a concise `title`, and a 1-sentence `description` summarizing the insight.
 
 ## 4. Handoff to Modeling
-Summarize concrete cleaning & preprocessing decisions (which columns to drop, how to impute missing values, skewness/scaling needs, and potential engineered features), then update progress via `update_plan`.
+Summarize concrete cleaning & preprocessing decisions (which columns to drop, how to impute missing values, skewness/scaling needs, and potential engineered features), then update progress via `update_plan` if enabled.

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -8,6 +9,8 @@ export type ArtifactKind = "figure" | "model" | "report" | "data" | "other";
 
 export interface ArtifactRecord {
   id: string;
+  sessionId?: string;
+  runId?: string;
   path: string;
   kind: ArtifactKind;
   title: string;
@@ -19,12 +22,15 @@ export interface ArtifactRecord {
 
 export interface RegisterArtifactToolContext {
   sessionWorkspace: string;
+  sessionId?: string;
+  runId?: string;
   onArtifactRegistered?: (artifact: ArtifactRecord, allArtifacts: ArtifactRecord[]) => void;
 }
 
 const RegisterArtifactParams = Type.Object({
   path: Type.String({
-    description: "Workspace-relative path of the generated file (e.g., 'figures/01_target.png', 'models/best_model.joblib', 'reports/analysis_report.md').",
+    description:
+      "Workspace-relative path of the generated file (e.g., 'figures/01_target.png', 'models/best_model.joblib', 'reports/analysis_report.md').",
   }),
   kind: Type.Union([
     Type.Literal("figure"),
@@ -56,6 +62,17 @@ export function loadArtifacts(sessionWorkspace: string): ArtifactRecord[] {
   }
 }
 
+async function acquireRegistryLock(file: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fs.openSync(file, "wx");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 40) throw error;
+      await delay(25);
+    }
+  }
+}
+
 export function createRegisterArtifactTool(toolCtx: RegisterArtifactToolContext) {
   return defineTool({
     name: "register_artifact",
@@ -71,46 +88,57 @@ export function createRegisterArtifactTool(toolCtx: RegisterArtifactToolContext)
     async execute(_toolCallId, params) {
       const absPath = resolveSafeWorkspacePath(toolCtx.sessionWorkspace, params.path);
       if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
-        throw new Error(
-          `Cannot register artifact: file does not exist in session workspace: "${params.path}"`,
-        );
+        throw new Error(`Cannot register artifact: file does not exist in session workspace: "${params.path}"`);
       }
 
       const relPosix = path.relative(toolCtx.sessionWorkspace, absPath).split(path.sep).join("/");
       const stat = fs.statSync(absPath);
 
-      const artifacts = loadArtifacts(toolCtx.sessionWorkspace);
-      const existingIdx = artifacts.findIndex((a) => a.path === relPosix);
-      const record: ArtifactRecord = {
-        id: existingIdx >= 0 ? artifacts[existingIdx].id : `art_${String(artifacts.length + 1).padStart(3, "0")}`,
-        path: relPosix,
-        kind: params.kind,
-        title: params.title,
-        description: params.description,
-        size_bytes: stat.size,
-        created_at: new Date().toISOString(),
-        ...(params.metrics ? { metrics: params.metrics } : {}),
-      };
-
-      if (existingIdx >= 0) {
-        artifacts[existingIdx] = record;
-      } else {
-        artifacts.push(record);
-      }
-
       const registryPath = path.join(toolCtx.sessionWorkspace, "artifacts.json");
-      fs.writeFileSync(registryPath, JSON.stringify(artifacts, null, 2), "utf-8");
-      toolCtx.onArtifactRegistered?.(record, artifacts);
+      const lock = registryPath + ".lock";
+      const fd = await acquireRegistryLock(lock);
+      try {
+        const artifacts: ArtifactRecord[] = fs.existsSync(registryPath)
+          ? JSON.parse(fs.readFileSync(registryPath, "utf8"))
+          : [];
+        const existingIdx = artifacts.findIndex((a) => a.path === relPosix);
+        const record: ArtifactRecord = {
+          id:
+            existingIdx >= 0 ? artifacts[existingIdx].id : `art_${String(artifacts.length + 1).padStart(3, "0")}`,
+          sessionId: toolCtx.sessionId,
+          runId: toolCtx.runId,
+          path: relPosix,
+          kind: params.kind,
+          title: params.title,
+          description: params.description,
+          size_bytes: stat.size,
+          created_at: new Date().toISOString(),
+          ...(params.metrics ? { metrics: params.metrics } : {}),
+        };
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Registered ${record.kind} artifact [${record.id}]: ${record.title} -> ${record.path} (${record.size_bytes} bytes). Total registered artifacts: ${artifacts.length}.`,
-          },
-        ],
-        details: record,
-      };
+        if (existingIdx >= 0) {
+          artifacts[existingIdx] = record;
+        } else {
+          artifacts.push(record);
+        }
+
+        fs.writeFileSync(lock + ".tmp", JSON.stringify(artifacts, null, 2), { flag: "wx" });
+        fs.renameSync(lock + ".tmp", registryPath);
+        toolCtx.onArtifactRegistered?.(record, artifacts);
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Registered ${record.kind} artifact [${record.id}]: ${record.title} -> ${record.path} (${record.size_bytes} bytes). Total registered artifacts: ${artifacts.length}.`,
+            },
+          ],
+          details: record,
+        };
+      } finally {
+        fs.closeSync(fd);
+        fs.rmSync(lock, { force: true });
+      }
     },
   });
 }

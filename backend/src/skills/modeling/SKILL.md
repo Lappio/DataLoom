@@ -43,5 +43,5 @@ Follow these strict engineering guardrails to prevent data leakage and avoid rep
 - Before starting a new iteration, inspect `experiment_log.jsonl` so you never repeat previously tried configurations or re-hit resolved bugs after context compaction.
 
 ## 4. Persist Best Model
-- Refit the winning pipeline on the full training set, serialize it to `models/best_model.joblib` using `joblib.dump`, and register it via `register_artifact` (`kind: "model"`).
-- Update `plan.md` via `update_plan`.
+- Refit the winning pipeline on the full training set, serialize it to `models/best_model.joblib` using `joblib.dump`, and, if enabled, register it via `register_artifact` (`kind: "model"`).
+- Update `plan.md` via `update_plan` if enabled.

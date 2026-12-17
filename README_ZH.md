@@ -2,7 +2,7 @@
 
 ![PiLab banner](./assets/banner.jpg)
 
-# PiLab
+# PiLab 0.2.0
 
 **自主数据科学智能体工作台 — 有状态 Jupyter Kernel · 即插即用技能规范 · 夜间/白天三栏工作台**
 
@@ -42,8 +42,8 @@ flowchart TB
     end
 
     subgraph L2["2. 控制层（Node.js + TS + Pi SDK）"]
-        Agent["agent.ts：4 级模型解析链\nPi 原生 ~/.pilab/agent/{auth,settings,models}.json"]
-        Metrics["metrics.ts：零额外开销指标采集\nrun_metrics.json + trajectory.jsonl"]
+        Agent["core/agent-factory.ts：统一装配与 SDK 模型恢复\nPi 原生 ~/.pilab/agent/{auth,settings,models}.json"]
+        Metrics["metrics.ts：分运行指标采集\nrun_metrics.json + trajectory.jsonl"]
         Server["server.ts：HTTP / SSE + Providers 配置接口"]
     end
 
@@ -81,7 +81,7 @@ flowchart TB
   <img src="./assets/ui-light.png" alt="PiLab 白天模式工作台" width="49%" />
 </p>
 
-- **左栏（会话与工作区）**：按项目分组管理历史会话、打开任意本地目录（`workspaceDir`）、Full/Bare 消融开关、夜间/白天一键切换，以及左下角齿轮 **Settings → Providers**（原生管理 **OpenCode Go** 与 **DeepSeek (API)**）。
+- **左栏（会话与工作区）**：按项目分组管理历史会话、打开任意本地目录（`workspaceDir`）、四种新会话模式（Full、Tools Only、Skills Only、Bare）、夜间/白天一键切换，以及左下角齿轮 **Settings → Providers**（原生管理 **OpenCode Go** 与 **DeepSeek (API)**）。
 - **中栏（AI Elements 对话区）**：集成 **Vercel 官方 AI Elements**（`<Conversation />`、`<Reasoning />`、`<Tool />`、`<CodeBlock />`、`<MessageResponse />`），支持拖拽与点击上传 CSV/Excel。
 - **右栏（可拖拽 Resizable 检视区）**：5 大实时标签页 —— **分析报告**（带图 Markdown 渲染与导出）、**进度**（`plan.json` 进度条）、**图表产物**（双列画廊 + 大图灯箱预览）、**实验指标**（KPI 卡片 + `experiment_log.jsonl` 对比表）与 **文件**（本地目录浏览）。
 
@@ -92,7 +92,7 @@ flowchart TB
 ### 4 个自定义 Tool（复用 Pi 内置 `read` / `write` / `edit` / `bash`）
 - **`execute_python`**：在持久化隔离 Jupyter Kernel 中执行 Python，保持 `DataFrame` 与模型常驻内存；双路径自动捕获 `plt.show()`（`display_data`）与 `plt.savefig()`（磁盘快照），并清洗 Traceback 中的 ANSI 颜色码。
 - **`inspect_dataset`**：安全提取 CSV/TSV/Excel/Parquet 的行列数、字段类型、缺失率、统计摘要与前 5 行样本，防止撑爆上下文。
-- **`update_plan`**：同步更新 `plan.md` 与 `plan.json`，实时驱动右侧任务进度条。
+- **`update_plan`**：在会话私有目录同步更新 `plan.md` 与 `plan.json`，实时驱动右侧任务进度条。
 - **`register_artifact`**：校验文件真实存在与工作区边界后登记至 `artifacts.json`，防止报告幻觉路径。
 
 ### 4 份核心 `SKILL.md` 与轻量记忆机制
@@ -159,6 +159,10 @@ npm --prefix frontend run dev
 打开 `http://127.0.0.1:3000`，点击左下角齿轮 **Settings → Providers** 配置 **OpenCode Go** 或 **DeepSeek (API)**，即可打开任意本地数据目录或拖入 CSV 开始分析。
 
 #### 运行零代码修改消融对照实验（CLI）
+
+默认 Full；`--no-skills` 只启用专用工具，`--no-tools` 只启用领域技能，`--bare` 两者都关闭。正式对照使用 [固定实验清单](./docs/01_architecture_overview.md#experiment)，每组使用独立空目录。
+
+**升级说明：** 重启后在 Web 侧栏选择历史会话，或在同一工作区用 `pilab --session <id>` 恢复。对话和计划可以恢复，Python 内存需重新建立。每次运行的指标与轨迹保存在 `~/.pilab/metrics/<runId>/`。
 ```bash
 # 组 2：裸奔版 Pi（关闭全部 4 个自定义 Tool 与 4 份 SKILL.md）
 npm --prefix backend run cli -- --dir evals/runs/group2_bare -d evals/data/train.csv --bare
@@ -172,7 +176,7 @@ npm --prefix backend run cli -- --dir evals/runs/group3_full -d evals/data/train
 ## 常见问题排查
 
 - **网页打开 Settings 报 `404 Route not found: GET /api/settings/providers`**：说明 `3001` 端口仍被改代码前启动的旧后端占用，重启 `npm --prefix backend run dev` 后刷新页面即可。
-- **提示未配置 Provider**：在网页左下角 **Settings → Providers** 或 TUI `/login`、`/apikey` 中添加凭证即可。模型解析严格遵循 4 级优先级：显式覆盖 → `~/.pilab/agent/settings.json` → `modelRuntime.getAvailable()` 自动发现 → 未配置（绝不硬编码假默认）。
+- **提示未配置 Provider**：在网页左下角 **Settings → Providers** 或 TUI `/login`、`/apikey` 中添加凭证即可。显式参数优先；未指定模型时由 Pi SDK 恢复会话选择或使用已认证的默认模型。
 - **Python 内核缺少科学计算库**：确认已执行 `uv --directory runtime sync`，`runtime/.venv` 中包含 `ipykernel`、`pandas`、`scikit-learn` 与 `matplotlib`。
 
 ---
@@ -180,11 +184,13 @@ npm --prefix backend run cli -- --dir evals/runs/group3_full -d evals/data/train
 ## 开发测试与目录结构
 
 ```bash
-# 后端单元测试（12 项：Tools、Skills、消融开关、4 级原生模型解析、工作区解耦）
+# 后端测试包含真实 Jupyter 集成；模型请求使用本地模拟服务
+uv --directory runtime sync --locked
+npm --prefix backend run build
 npm --prefix backend test
 
 # Python 底座单元测试（有状态内核、双路径图表捕获、多会话隔离、自定义 workspace_dir）
-runtime/.venv/Scripts/python.exe -m pytest runtime/tests -c runtime/pyproject.toml -v
+uv --directory runtime run --locked pytest -q
 ```
 
 ```text

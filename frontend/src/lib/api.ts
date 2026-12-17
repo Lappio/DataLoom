@@ -1,5 +1,7 @@
 import type {
   ArtifactRecord,
+  Profile,
+  ChatMessage,
   BackendHealth,
   ExperimentEntry,
   PlanDocument,
@@ -72,6 +74,21 @@ export async function removeProviderCredential(
   return (await resp.json()) as ProvidersStateResponse;
 }
 
+export function capabilities(mode: Profile) {
+  return {
+    enableCustomTools: mode === "full" || mode === "tools-only",
+    enableSkills: mode === "full" || mode === "skills-only",
+  };
+}
+
+export async function listSavedSessions(): Promise<{
+  sessionId: string; title?: string; updatedAt: string; mode: Profile; workspaceDir: string;
+}[]> {
+  const response = await fetch(BACKEND_URL + "/api/sessions?history=1", { cache: "no-store" });
+  if (!response.ok) throw new Error("无法加载历史会话");
+  return (await response.json()).sessions;
+}
+
 export async function createBackendSession(params: {
   sessionId?: string;
   workspaceDir?: string;
@@ -98,7 +115,8 @@ export async function createBackendSession(params: {
 export async function uploadSessionFile(
   sessionId: string,
   file: File,
-  workspaceDir?: string
+  workspaceDir?: string,
+  signal?: AbortSignal
 ): Promise<{ filename: string; size_bytes: number; workspaceDir: string }> {
   const qs = new URLSearchParams({ filename: file.name });
   if (workspaceDir) qs.set("workspaceDir", workspaceDir);
@@ -109,6 +127,7 @@ export async function uploadSessionFile(
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: await file.arrayBuffer(),
+      signal,
     }
   );
   if (!resp.ok) {
@@ -119,18 +138,22 @@ export async function uploadSessionFile(
 
 export async function fetchSessionState(
   sessionId: string,
-  workspaceDir?: string
+  workspaceDir?: string,
+  history = false
 ): Promise<{
   workspaceDir: string;
+  messages?: ChatMessage[];
   plan: PlanDocument | null;
   planMarkdown: string | null;
+  hasDefaultReport?: boolean;
   artifacts: ArtifactRecord[];
   experiments: ExperimentEntry[];
   metrics: RunMetricsSnapshot | null;
 }> {
-  const qs = workspaceDir
-    ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
-    : "";
+  const query = new URLSearchParams();
+  if (workspaceDir) query.set("workspaceDir", workspaceDir);
+  if (history) query.set("history", "1");
+  const qs = "?" + query;
   const resp = await fetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/state${qs}`,
     { cache: "no-store" }
@@ -194,13 +217,10 @@ export async function fetchSessionTextFile(
 }
 
 export async function deleteBackendSession(sessionId: string): Promise<void> {
-  try {
-    await fetch(`${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "DELETE",
-    });
-  } catch {
-    // ignore cleanup failures
-  }
+  const response = await fetch(`${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) throw new Error(`删除会话失败 (${response.status})`);
 }
 
 export type PiLabSseEvent =

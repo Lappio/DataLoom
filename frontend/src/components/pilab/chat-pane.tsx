@@ -117,7 +117,7 @@ function renderToolCard(tc: ToolCallItem) {
 }
 
 const QUICK_PROMPTS = [
-  "先用 inspect_dataset 概览当前目录的数据集，然后制定完整建模计划",
+  "先概览当前目录的数据集，然后制定完整建模计划",
   "对数据做缺失值、异常值与类别分布 EDA，保存高质量图表并登记产物",
   "按防数据泄漏原则划分训练/测试集，建立 Baseline 并迭代优化记录到 experiment_log.jsonl",
 ];
@@ -223,7 +223,7 @@ export function ChatPane({
                 : "border-muted-foreground/30 text-muted-foreground"
             )}
           >
-            {session.mode === "full" ? "FULL · 8 Tools · 4 Skills" : "BARE · Ablation"}
+            {session.mode.replace("-", " ").toUpperCase()}
           </Badge>
 
           <Tooltip>
@@ -464,7 +464,7 @@ export function ChatPane({
                     type="button"
                     size="icon"
                     onClick={onSend}
-                    disabled={!draft.trim() && pendingFiles.length === 0}
+                    disabled={session.deletion === "pending" || (!draft.trim() && pendingFiles.length === 0)}
                     className="size-8 rounded-full bg-brand text-brand-foreground hover:bg-brand/90 disabled:opacity-40"
                     aria-label="发送消息"
                   >

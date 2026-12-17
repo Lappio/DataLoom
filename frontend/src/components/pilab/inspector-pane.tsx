@@ -121,17 +121,17 @@ export function InspectorPane({
       >
         {/* Top tab bar mirroring Antigravity right-pane document tabs */}
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
-          <TabsList className="h-8 max-w-full overflow-x-auto bg-transparent p-0 gap-1">
+          <TabsList className="h-8 min-w-0 justify-start overflow-x-auto bg-transparent p-0 gap-0">
             <TabsTrigger
               value="report"
-              className="h-7 rounded-md px-2.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
+              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
             >
               <FileText className="size-3.5" />
               <span>分析报告</span>
             </TabsTrigger>
             <TabsTrigger
               value="plan"
-              className="h-7 rounded-md px-2.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
+              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
             >
               <ListChecks className="size-3.5" />
               <span>进度</span>
@@ -143,7 +143,7 @@ export function InspectorPane({
             </TabsTrigger>
             <TabsTrigger
               value="artifacts"
-              className="h-7 rounded-md px-2.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
+              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
             >
               <ImageIcon className="size-3.5" />
               <span>图表产物</span>
@@ -155,14 +155,14 @@ export function InspectorPane({
             </TabsTrigger>
             <TabsTrigger
               value="experiments"
-              className="h-7 rounded-md px-2.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
+              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
             >
               <BarChart3 className="size-3.5" />
               <span>实验指标</span>
             </TabsTrigger>
             <TabsTrigger
               value="files"
-              className="h-7 rounded-md px-2.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
+              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
             >
               <Folder className="size-3.5" />
               <span>文件</span>
@@ -326,9 +326,9 @@ export function InspectorPane({
                     暂无执行计划
                   </p>
                   <p className="mt-1 max-w-xs text-xs text-muted-foreground">
-                    发送任务后，Agent 调用{" "}
-                    <code className="font-mono">update_plan</code>{" "}
-                    会实时驱动此处的阶段进度条。
+                    {session.mode === "full" || session.mode === "tools-only"
+                      ? "Agent 更新分析计划后，这里会显示各阶段的进度。"
+                      : "当前模式未启用计划工具。新建会话时选择 Full 或 Tools Only 即可使用。"}
                   </p>
                 </div>
               )}
@@ -477,11 +477,11 @@ export function InspectorPane({
                 <div className="rounded-xl border border-border bg-card p-3.5">
                   <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                     <CheckCircle2 className="size-3.5 text-emerald-500" />
-                    <span>代码一次成功率</span>
+                    <span>代码执行成功率</span>
                   </div>
                   <p className="mt-1.5 font-mono text-lg font-semibold">
-                    {session.metrics
-                      ? `${Math.round(session.metrics.codeExecutions.firstTrySuccessRate * 100)}%`
+                    {session.metrics?.codeExecutions.total
+                      ? `${Math.round(session.metrics.codeExecutions.succeeded / session.metrics.codeExecutions.total * 100)}%`
                       : "--"}
                     <span className="ml-2 text-xs font-normal text-muted-foreground">
                       ({session.metrics?.codeExecutions.succeeded ?? 0}/
@@ -493,7 +493,7 @@ export function InspectorPane({
                 <div className="rounded-xl border border-border bg-card p-3.5">
                   <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                     <RefreshCw className="size-3.5 text-brand" />
-                    <span>自主纠错次数</span>
+                    <span>同工具失败后成功</span>
                   </div>
                   <p className="mt-1.5 font-mono text-lg font-semibold">
                     {session.metrics?.codeExecutions.selfCorrectionCount ?? 0}

@@ -14,7 +14,7 @@ Compute comprehensive metrics on the untouched hold-out test set (and compare ag
 - **Regression**: MAE, RMSE, $R^2$, MAPE (if target is strictly positive).
 
 ## 2. Mandatory Diagnostic Visualizations
-Save charts under `figures/` (dpi=120, `bbox_inches="tight"`) and register every chart with `register_artifact`:
+Save charts under `figures/` (dpi=120, `bbox_inches="tight"`) and, if enabled, register every chart with `register_artifact`:
 - **Classification**:
   - `figures/05_confusion_matrix.png`: Annotated confusion matrix on the test set.
   - `figures/06_roc_curve.png` (binary) or per-class precision/recall bar chart (multiclass).
@@ -28,4 +28,4 @@ Save charts under `figures/` (dpi=120, `bbox_inches="tight"`) and register every
 - Inspect the top 5–10 worst errors (highest-confidence misclassifications or largest absolute residuals) in Python and summarize common patterns (e.g., specific subgroups, missing-value rows, extreme ranges, overlapping feature distributions).
 - Compare the winning model against the baseline and explain quantitatively where the gain came from.
 - Document honest limitations (sample size, potential bias, feature gaps, calibration issues) to feed directly into the final report.
-- Update progress via `update_plan`.
+- Update progress via `update_plan` if enabled.

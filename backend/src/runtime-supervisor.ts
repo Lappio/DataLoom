@@ -11,6 +11,7 @@ export interface RuntimeSupervisorOptions {
   baseUrl: string;
   runtimeDir?: string;
   workspaceRoot?: string;
+  pilabHomeDir?: string;
   startupTimeoutMs?: number;
 }
 
@@ -33,7 +34,7 @@ function resolvePythonExecutable(runtimeDir: string): string {
 }
 
 function killProcessTreeSync(child: ChildProcess): void {
-  if (!child.pid || child.exitCode !== null || child.killed) return;
+  if (!child.pid || child.exitCode !== null) return;
   if (process.platform === "win32") {
     try {
       spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
@@ -61,19 +62,26 @@ function killProcessTreeSync(child: ChildProcess): void {
  * and guarantees clean shutdown when the parent Node.js process exits.
  */
 export class PythonRuntimeSupervisor {
-  private readonly baseUrl: string;
+  private baseUrl: string;
+  private readonly ephemeral: boolean;
+
+  get url() {
+    return this.baseUrl;
+  }
   private readonly runtimeDir: string;
   private readonly workspaceRoot?: string;
+  private readonly pilabHomeDir?: string;
   private readonly startupTimeoutMs: number;
   private child: ChildProcess | null = null;
   private startPromise: Promise<void> | null = null;
-  private exitHookRegistered = false;
   private stderrTail = "";
 
   constructor(options: RuntimeSupervisorOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.ephemeral = new URL(this.baseUrl).port === "0";
     this.runtimeDir = options.runtimeDir ?? process.env.PILAB_RUNTIME_DIR ?? DEFAULT_RUNTIME_DIR;
     this.workspaceRoot = options.workspaceRoot;
+    this.pilabHomeDir = options.pilabHomeDir;
     this.startupTimeoutMs = options.startupTimeoutMs ?? 25_000;
   }
 
@@ -97,38 +105,22 @@ export class PythonRuntimeSupervisor {
     }
   }
 
-  private registerExitHooks(): void {
-    if (this.exitHookRegistered) return;
-    this.exitHookRegistered = true;
-
-    const syncCleanup = () => {
-      if (this.child) {
-        killProcessTreeSync(this.child);
-        this.child = null;
-      }
-    };
-
-    process.once("exit", syncCleanup);
-    process.once("SIGINT", () => {
-      syncCleanup();
-      process.exit(130);
-    });
-    process.once("SIGTERM", () => {
-      syncCleanup();
-      process.exit(143);
-    });
-  }
+  private readonly cleanup = () => {
+    if (this.child) killProcessTreeSync(this.child);
+  };
 
   async ensureRunning(signal?: AbortSignal): Promise<void> {
-    // Fast path: already managed & alive, or an external runtime is already serving
-    if (await this.isHealthy()) {
-      return;
-    }
+    signal?.throwIfAborted();
+    // One startup per application. Cancelling A must never stop B's startup.
+    this.startPromise ??= this.start().finally(() => {
+      this.startPromise = null;
+    });
+    await this.startPromise;
+    signal?.throwIfAborted();
+  }
 
-    if (this.startPromise) {
-      return this.startPromise;
-    }
-
+  private async start(): Promise<void> {
+    if (this.isManagedRunning || (!this.ephemeral && (await this.isHealthy()))) return;
     const parsed = new URL(this.baseUrl);
     if (!isLocalHost(parsed.hostname)) {
       throw new Error(
@@ -137,15 +129,11 @@ export class PythonRuntimeSupervisor {
     }
 
     const host = parsed.hostname === "localhost" ? "127.0.0.1" : parsed.hostname.replace(/^\[|\]$/g, "");
-    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-
-    this.startPromise = this.spawnAndWait(host, port, signal).finally(() => {
-      this.startPromise = null;
-    });
-    return this.startPromise;
+    const port = this.ephemeral ? "0" : parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+    await this.spawnAndWait(host, port);
   }
 
-  private async spawnAndWait(host: string, port: string, signal?: AbortSignal): Promise<void> {
+  private async spawnAndWait(host: string, port: string): Promise<void> {
     if (!fs.existsSync(path.join(this.runtimeDir, "api_server.py"))) {
       throw new Error(`Cannot lazy-start Python runtime: api_server.py not found in "${this.runtimeDir}".`);
     }
@@ -153,32 +141,54 @@ export class PythonRuntimeSupervisor {
     const pythonExe = resolvePythonExecutable(this.runtimeDir);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      PILAB_RUNTIME_HOST: host,
+      PILAB_RUNTIME_PORT: port,
       PYTHONIOENCODING: "utf-8",
     };
+    if (this.pilabHomeDir) env.PILAB_HOME = this.pilabHomeDir;
     if (this.workspaceRoot) {
       env.PILAB_WORKSPACE_ROOT = this.workspaceRoot;
     }
 
     this.stderrTail = "";
-    const child = spawn(
-      pythonExe,
-      ["-m", "uvicorn", "api_server:app", "--host", host, "--port", port, "--log-level", "warning"],
-      {
-        cwd: this.runtimeDir,
-        env,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
+    const child = spawn(pythonExe, ["api_server.py"], {
+      cwd: this.runtimeDir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
 
     this.child = child;
-    this.registerExitHooks();
+    process.once("exit", this.cleanup);
+    // Standalone hosts without a signal handler would otherwise leave the runtime orphaned.
+    const exitOnSignal = (signal: NodeJS.Signals) => {
+      this.cleanup();
+      process.exit(signal === "SIGINT" ? 130 : 143);
+    };
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      if (!process.listenerCount(signal)) process.once(signal, exitOnSignal);
+      child.once("close", () => process.off(signal, exitOnSignal));
+    }
+    child.once("exit", () => {
+      process.off("exit", this.cleanup);
+      if (this.child === child) this.child = null;
+    });
 
     child.stderr?.on("data", (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + chunk.toString("utf-8")).slice(-2000);
     });
-    child.stdout?.on("data", () => {
-      // Drain stdout silently so TUI screen is never corrupted and pipe never blocks
+    let announced = !this.ephemeral;
+    let output = "";
+    child.stdout?.on("data", (chunk) => {
+      if (announced) return;
+      output += chunk.toString();
+      const match = output.match(/PILAB_PORT=(\d+)\s/);
+      if (match) {
+        const url = new URL(this.baseUrl);
+        url.port = match[1];
+        this.baseUrl = url.origin;
+        announced = true;
+      }
     });
 
     const spawnState: { error: Error | null } = { error: null };
@@ -188,13 +198,9 @@ export class PythonRuntimeSupervisor {
 
     const deadline = Date.now() + this.startupTimeoutMs;
     while (Date.now() < deadline) {
-      if (signal?.aborted) {
-        await this.stop();
-        throw new Error("Aborted while starting Python runtime.");
-      }
       if (spawnState.error) {
         const msg = spawnState.error.message;
-        await this.stop();
+        await this.stopChild();
         throw new Error(`Failed to spawn Python runtime (${pythonExe}): ${msg}`);
       }
       if (child.exitCode !== null) {
@@ -204,29 +210,35 @@ export class PythonRuntimeSupervisor {
           `Python runtime exited prematurely with code ${child.exitCode}.${detail ? `\n${detail}` : ""}`,
         );
       }
-      if (await this.isHealthy(1000)) {
+      if (announced && (await this.isHealthy(1000))) {
         return;
       }
       await new Promise((r) => setTimeout(r, 250));
     }
 
     const detail = this.stderrTail.trim();
-    await this.stop();
+    await this.stopChild();
     throw new Error(
       `Timed out after ${this.startupTimeoutMs}ms waiting for lazy Python runtime at ${this.baseUrl}.${detail ? `\n${detail}` : ""}`,
     );
   }
 
   async stop(): Promise<void> {
+    await this.startPromise?.catch(() => {});
+    await this.stopChild();
+  }
+
+  private async stopChild(): Promise<void> {
     const child = this.child;
     if (!child) return;
     this.child = null;
+    process.off("exit", this.cleanup);
 
     if (child.exitCode !== null) return;
 
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
-        killProcessTreeSync(child);
+        child.kill("SIGKILL");
         resolve();
       }, 3000);
 

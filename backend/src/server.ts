@@ -10,7 +10,9 @@ import {
   resolveModelAndRuntime,
 } from "./agent.js";
 import { loadConfig, type PiLabConfig, resolveSafeWorkspacePath, validateSessionId } from "./config.js";
-import { PythonRuntimeClient } from "./runtime-client.js";
+import { PiLabApplication } from "./core/application.js";
+import { stateDirectory } from "./core/session-context.js";
+import { WebSessions } from "./core/web-sessions.js";
 import { loadArtifacts } from "./tools/register_artifact.js";
 import { CURATED_PROVIDERS, saveProviderCredentialNative } from "./tui-auth-extension.js";
 
@@ -19,6 +21,8 @@ interface ActiveSessionEntry {
   listeners: Set<(ev: PiLabStreamEvent) => void>;
   busy: boolean;
 }
+
+class SessionClosingError extends Error {}
 
 const IGNORED_LIST_ENTRIES = new Set([
   ".git",
@@ -103,9 +107,11 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
   const agentDir = path.join(baseConfig.pilabHomeDir, "agent");
   fs.mkdirSync(agentDir, { recursive: true });
 
-  const runtimeClient = new PythonRuntimeClient(baseConfig.runtimeUrl, {
-    workspaceRoot: baseConfig.workspaceRoot,
-  });
+  const application = new PiLabApplication(baseConfig);
+  const runtimeClient = application.client;
+  const history = new WebSessions(baseConfig.pilabHomeDir);
+  const opening = new Map<string, Promise<ActiveSessionEntry>>();
+  const closing = new Map<string, Promise<boolean>>();
   const sessions = new Map<string, ActiveSessionEntry>();
   /** Remembers custom workspaceDir bindings per sessionId even before first prompt or after lookup. */
   const sessionWorkspaces = new Map<string, string>();
@@ -156,11 +162,44 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
 
   async function invalidateIdleSessions() {
     for (const [id, entry] of sessions.entries()) {
-      if (!entry.busy) {
+      if (!entry.busy && !closing.has(id)) {
         await entry.handle.dispose();
         sessions.delete(id);
       }
     }
+  }
+
+  function deleteSession(id: string): Promise<boolean> {
+    const pending = closing.get(id);
+    if (pending) return pending;
+
+    const deletion = closeAndForget(id).finally(() => closing.delete(id));
+    closing.set(id, deletion);
+    return deletion;
+  }
+
+  async function closeAndForget(id: string) {
+    // A failed open still reports its error to its caller. DELETE has no
+    // handle to release in that case, but must still remove the saved record.
+    const entry = sessions.get(id) ?? await opening.get(id)?.catch(() => undefined);
+    try {
+      if (entry) {
+        try {
+          if (entry.busy) await entry.handle.abort();
+        } finally {
+          await entry.handle.dispose();
+        }
+      }
+      history.forget(id);
+      return Boolean(entry);
+    } finally {
+      sessions.delete(id);
+      sessionWorkspaces.delete(id);
+    }
+  }
+
+  function assertNotClosing(id: string) {
+    if (closing.has(id)) throw new SessionClosingError(`Session "${id}" is closing.`);
   }
 
   function resolveSessionDirs(
@@ -175,6 +214,10 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
       };
     }
 
+    const saved = history.get(sessionId);
+    if (saved) return {
+      sessionWorkspace: saved.workspaceDir, metricsDir: stateDirectory(baseConfig.pilabHomeDir, saved.nativeId),
+    };
     const bound = explicitWorkspaceDir?.trim()
       ? path.resolve(explicitWorkspaceDir.trim())
       : sessionWorkspaces.get(sessionId);
@@ -198,20 +241,25 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
     } = {},
   ): Promise<ActiveSessionEntry> {
     const validId = validateSessionId(sessionId);
+    assertNotClosing(validId);
     const existing = sessions.get(validId);
     if (existing) return existing;
-
-    const effectiveWorkspaceDir =
+    const pending = opening.get(validId);
+    if (pending) return pending;
+    const saved = history.get(validId);
+    const effectiveWorkspaceDir = saved?.workspaceDir ?? (
       options.workspaceDir?.trim()
         ? path.resolve(options.workspaceDir.trim())
-        : sessionWorkspaces.get(validId);
+        : sessionWorkspaces.get(validId));
 
     const listeners = new Set<(ev: PiLabStreamEvent) => void>();
-    const handle = await createDataScienceSession({
+    const created = createDataScienceSession({
+      application,
       sessionId: validId,
       workspaceDir: effectiveWorkspaceDir,
       configOverrides: {
         ...configOverrides,
+        ...(saved && { enableCustomTools: saved.enableCustomTools, enableSkills: saved.enableSkills }),
         ...(options.provider ? { provider: options.provider } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.enableCustomTools !== undefined
@@ -224,11 +272,23 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           listener(ev);
         }
       },
-    });
-    sessionWorkspaces.set(validId, handle.sessionWorkspace);
-    const entry: ActiveSessionEntry = { handle, listeners, busy: false };
-    sessions.set(validId, entry);
-    return entry;
+    }).then(async handle => {
+      const entry = { handle, listeners, busy: false };
+      // A concurrent DELETE owns this handle. Don't publish it for a new chat.
+      if (!closing.has(validId)) {
+        try {
+          history.save(validId, handle);
+        } catch (error) {
+          await handle.dispose();
+          throw error;
+        }
+        sessionWorkspaces.set(validId, handle.sessionWorkspace);
+        sessions.set(validId, entry);
+      }
+      return entry;
+    }).finally(() => opening.delete(validId));
+    opening.set(validId, created);
+    return created;
   }
 
   const server = http.createServer(async (req, res) => {
@@ -335,8 +395,12 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
 
       // 5. List active sessions
       if (req.method === "GET" && pathname === "/api/sessions") {
-        const list = Array.from(sessions.values()).map((entry) => ({
-          sessionId: entry.handle.sessionId,
+        if (url.searchParams.has("history")) {
+          sendJson(res, 200, { sessions: history.list() });
+          return;
+        }
+        const list = Array.from(sessions.entries()).map(([sessionId, entry]) => ({
+          sessionId,
           workspaceDir: entry.handle.sessionWorkspace,
           metricsDir: entry.handle.metricsDir,
           activeTools: entry.handle.activeTools,
@@ -367,8 +431,9 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           enableCustomTools: body.enableCustomTools,
           enableSkills: body.enableSkills,
         });
+        assertNotClosing(sessionId);
         sendJson(res, 200, {
-          sessionId: entry.handle.sessionId,
+          sessionId,
           workspace: entry.handle.sessionWorkspace,
           workspaceDir: entry.handle.sessionWorkspace,
           metricsDir: entry.handle.metricsDir,
@@ -441,10 +506,21 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
         return;
       }
 
+      const abortMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/abort$/);
+      if (req.method === "POST" && abortMatch) {
+        const id = validateSessionId(decodeURIComponent(abortMatch[1]));
+        const entry = sessions.get(id);
+        const aborted = Boolean(entry?.busy);
+        if (aborted) await entry!.handle.abort();
+        sendJson(res, 200, { aborted });
+        return;
+      }
+
       // 8. SSE streaming chat endpoint (also accepts optional workspaceDir / provider / model)
       const chatMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/chat$/);
       if (req.method === "POST" && chatMatch) {
         const sessionId = validateSessionId(decodeURIComponent(chatMatch[1]));
+        assertNotClosing(sessionId);
         const body = await readJsonBody<{
           prompt?: string;
           message?: string;
@@ -468,12 +544,17 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           enableSkills: body.enableSkills,
         });
 
+        assertNotClosing(sessionId);
         if (entry.busy) {
           sendJson(res, 409, { error: `Session "${sessionId}" is already processing a prompt.` });
           return;
         }
 
+        if (res.destroyed) return;
+        history.save(sessionId, entry.handle, prompt);
         entry.busy = true;
+        const disconnect = () => { if (!res.writableEnded) void entry.handle.abort(); };
+        res.once("close", disconnect);
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
@@ -494,6 +575,7 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
             message: err instanceof Error ? err.message : String(err),
           });
         } finally {
+          res.off("close", disconnect);
           entry.listeners.delete(sendSse);
           entry.busy = false;
           res.end();
@@ -507,13 +589,16 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
         const sessionId = validateSessionId(decodeURIComponent(stateMatch[1]));
         const queryWorkspace = url.searchParams.get("workspaceDir") ?? undefined;
         const { sessionWorkspace, metricsDir } = resolveSessionDirs(sessionId, queryWorkspace);
+        const planDir = sessions.get(sessionId)?.handle.planDir ?? metricsDir;
         sendJson(res, 200, {
           sessionId,
           workspaceDir: sessionWorkspace,
-          plan: readJsonIfExists(path.join(sessionWorkspace, "plan.json")),
-          planMarkdown: fs.existsSync(path.join(sessionWorkspace, "plan.md"))
-            ? fs.readFileSync(path.join(sessionWorkspace, "plan.md"), "utf-8")
+          ...(url.searchParams.has("history") && { messages: history.messages(sessionId) }),
+          plan: readJsonIfExists(path.join(planDir, "plan.json")),
+          planMarkdown: fs.existsSync(path.join(planDir, "plan.md"))
+            ? fs.readFileSync(path.join(planDir, "plan.md"), "utf-8")
             : null,
+          hasDefaultReport: fs.existsSync(path.join(sessionWorkspace, "reports", "analysis_report.md")),
           artifacts: loadArtifacts(sessionWorkspace),
           experiments: readJsonlIfExists(path.join(sessionWorkspace, "experiment_log.jsonl")),
           metrics: readJsonIfExists(path.join(metricsDir, "run_metrics.json")),
@@ -588,24 +673,14 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
       const deleteMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (req.method === "DELETE" && deleteMatch) {
         const sessionId = validateSessionId(decodeURIComponent(deleteMatch[1]));
-        const entry = sessions.get(sessionId);
-        if (entry) {
-          await entry.handle.dispose();
-          sessions.delete(sessionId);
-        }
-        sessionWorkspaces.delete(sessionId);
-        try {
-          await runtimeClient.shutdownSession(sessionId);
-        } catch {
-          // Runtime kernel may already be stopped
-        }
-        sendJson(res, 200, { sessionId, disposed: Boolean(entry) });
+        const disposed = await deleteSession(sessionId);
+        sendJson(res, 200, { sessionId, disposed });
         return;
       }
 
       sendJson(res, 404, { error: `Route not found: ${req.method} ${pathname}` });
     } catch (err) {
-      sendJson(res, 500, {
+      sendJson(res, err instanceof SessionClosingError ? 409 : 500, {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -614,12 +689,13 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
   return {
     server,
     async shutdownAll() {
+      await Promise.allSettled([...opening.values(), ...closing.values()]);
       for (const entry of sessions.values()) {
         await entry.handle.dispose();
       }
       sessions.clear();
       sessionWorkspaces.clear();
-      await runtimeClient.stopManagedRuntime();
+      await application.close();
     },
   };
 }

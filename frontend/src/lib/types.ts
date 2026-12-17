@@ -1,3 +1,5 @@
+export type Profile = "full" | "tools-only" | "skills-only" | "bare";
+
 export type PlanStepStatus = "pending" | "in_progress" | "completed" | "blocked";
 
 export interface PlanStep {
@@ -46,7 +48,8 @@ export interface ExperimentEntry {
 
 export interface RunMetricsSnapshot {
   sessionId: string;
-  mode: "full" | "bare" | "custom";
+  mode: Profile | "custom";
+  runId?: string;
   enableCustomTools: boolean;
   enableSkills: boolean;
   activeTools: string[];
@@ -60,7 +63,8 @@ export interface RunMetricsSnapshot {
     total: number;
     succeeded: number;
     failed: number;
-    firstTrySuccessRate: number;
+    successRate?: number | null;
+    firstTrySuccessRate: number | null;
     selfCorrectionCount: number;
   };
   tokens: {
@@ -105,10 +109,11 @@ export interface ChatMessage {
 
 export interface SessionRecord {
   id: string;
+  deletion?: "pending" | "failed";
   title: string;
   workspaceDir: string;
   workspaceName: string;
-  mode: "full" | "bare";
+  mode: Profile;
   updatedAt: string;
   isDemo?: boolean;
   messages: ChatMessage[];

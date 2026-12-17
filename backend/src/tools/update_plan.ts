@@ -77,7 +77,7 @@ export function createUpdatePlanTool(toolCtx: UpdatePlanToolContext) {
     name: "update_plan",
     label: "Update Plan",
     description:
-      "Create or update plan.md (and structured plan.json) in the session workspace to track multi-step workflow progress and drive the UI progress bar.",
+      "Create or update plan.md (and structured plan.json) in private session storage to track multi-step workflow progress and drive the UI progress bar.",
     promptSnippet:
       "Create or update plan.md with ordered workflow steps and completion status to track progress.",
     promptGuidelines: [

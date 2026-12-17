@@ -46,7 +46,7 @@ export function formatExecutionResultForLLM(res: KernelExecutionResult): string 
       (img) => `- ${img.relative_path} (${img.source}, ${img.size_bytes} bytes)`,
     );
     sections.push(
-      `--- captured_images (${res.images.length}) ---\n${imgLines.join("\n")}\nTip: Call register_artifact for important charts so they appear in the UI and final report.`,
+      `--- captured_images (${res.images.length}) ---\n${imgLines.join("\n")}`,
     );
   }
 
@@ -66,7 +66,7 @@ export function createExecutePythonTool(toolCtx: ExecutePythonToolContext) {
       "Execute stateful Python code in an isolated Jupyter kernel (keeps DataFrames & models in memory, captures charts).",
     promptGuidelines: [
       "Prefer execute_python over bash for all data analysis, plotting, and modeling so DataFrames and trained models persist in memory.",
-      "Always save plots under figures/ with dpi=120 and bbox_inches='tight', then call register_artifact on key figures.",
+      "Always save plots under figures/ with dpi=120 and bbox_inches='tight'.",
     ],
     parameters: ExecutePythonParams,
     async execute(_toolCallId, params, signal) {

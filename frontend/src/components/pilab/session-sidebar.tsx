@@ -1,5 +1,6 @@
 "use client";
 
+import { version } from "../../../package.json";
 import { useMemo } from "react";
 import {
   Activity,
@@ -18,27 +19,26 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { Switch } from "@/components/ui/switch";
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { BackendHealth, SessionRecord } from "@/lib/types";
+import type { BackendHealth, Profile, SessionRecord } from "@/lib/types";
 
 interface SessionSidebarProps {
   sessions: SessionRecord[];
   activeSessionId: string;
   theme: "dark" | "light";
-  defaultMode: "full" | "bare";
+  defaultMode: Profile;
   health: BackendHealth | null;
   onSelectSession: (id: string) => void;
   onNewTempSession: () => void;
   onOpenFolderDialog: () => void;
   onDeleteSession: (id: string) => void;
   onToggleTheme: () => void;
-  onToggleDefaultMode: (mode: "full" | "bare") => void;
+  onToggleDefaultMode: (mode: Profile) => void;
   onCollapse: () => void;
   onJumpToMetrics: () => void;
   onOpenSettings: () => void;
@@ -89,7 +89,7 @@ export function SessionSidebar({
             variant="secondary"
             className="h-4 px-1.5 text-[10px] font-mono bg-sidebar-accent text-muted-foreground"
           >
-            v0.4
+            v{version}
           </Badge>
         </div>
 
@@ -165,23 +165,21 @@ export function SessionSidebar({
           <span>Token 与实验统计</span>
         </button>
 
-        {/* Plug-and-play ablation toggle */}
-        <div className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground">
-          <div className="flex items-center gap-2">
-            <Layers className="size-3.5 shrink-0" />
-            <span>
-              {defaultMode === "full" ? "完整插件 (Full)" : "裸奔消融 (Bare)"}
-            </span>
-          </div>
-          <Switch
-            checked={defaultMode === "full"}
-            onCheckedChange={(checked) =>
-              onToggleDefaultMode(checked ? "full" : "bare")
-            }
-            className="scale-75 origin-right"
-            aria-label="切换完整模式与裸奔消融模式"
-          />
-        </div>
+        <label className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground">
+          <span className="flex items-center gap-2">
+            <Layers className="size-3.5 shrink-0" />新会话模式
+          </span>
+          <select
+            className="rounded-md border border-border bg-background px-1.5 py-1 text-foreground"
+            value={defaultMode}
+            onChange={event => onToggleDefaultMode(event.target.value as Profile)}
+          >
+            <option value="full">Full</option>
+            <option value="tools-only">Tools Only</option>
+            <option value="skills-only">Skills Only</option>
+            <option value="bare">Bare</option>
+          </select>
+        </label>
       </div>
 
       <Separator className="bg-sidebar-border/80" />
@@ -229,25 +227,34 @@ export function SessionSidebar({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      <span
-                        className={cn(
-                          "text-[10px] text-muted-foreground/70",
-                          !session.isDemo && "group-hover:hidden"
-                        )}
-                      >
-                        {session.updatedAt}
-                      </span>
-                      {!session.isDemo && (
+                      {session.deletion === "pending" ? (
+                        <span role="status" className="text-muted-foreground">删除中…</span>
+                      ) : session.deletion === "failed" ? (
+                        <span role="alert" className="text-destructive">删除失败</span>
+                      ) : (
+                        <span
+                          className={cn(
+                            "text-[10px] text-muted-foreground/70",
+                            !session.isDemo && "group-hover:hidden"
+                          )}
+                        >
+                          {session.updatedAt}
+                        </span>
+                      )}
+                      {!session.isDemo && session.deletion !== "pending" && (
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             onDeleteSession(session.id);
                           }}
-                          className="hidden group-hover:inline-flex items-center justify-center rounded p-0.5 text-muted-foreground hover:text-destructive"
-                          aria-label="删除会话"
+                          className={session.deletion === "failed"
+                            ? "underline underline-offset-2"
+                            : "hidden group-hover:inline-flex items-center justify-center rounded p-0.5 text-muted-foreground hover:text-destructive"
+                          }
+                          aria-label={session.deletion === "failed" ? "重试删除会话" : "删除会话"}
                         >
-                          <Trash2 className="size-3" />
+                          {session.deletion === "failed" ? "重试" : <Trash2 className="size-3" />}
                         </button>
                       )}
                     </div>

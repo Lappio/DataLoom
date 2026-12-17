@@ -1,11 +1,22 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AgentSessionEvent, SessionStats } from "@earendil-works/pi-coding-agent";
 import type { KernelExecutionResult } from "./runtime-client.js";
 
+export function profile(tools: boolean, skills: boolean) {
+  return tools ? (skills ? "full" : "tools-only") : skills ? "skills-only" : "bare";
+}
+
 export interface RunMetricsSnapshot {
+  runId: string;
+  workspaceId?: string;
+  kernelId?: string;
+  generation?: string;
+  model?: string;
+  thinkingLevel?: string;
   sessionId: string;
-  mode: "full" | "bare" | "custom";
+  mode: ReturnType<typeof profile>;
   enableCustomTools: boolean;
   enableSkills: boolean;
   activeTools: string[];
@@ -19,7 +30,8 @@ export interface RunMetricsSnapshot {
     total: number;
     succeeded: number;
     failed: number;
-    firstTrySuccessRate: number;
+    successRate: number | null;
+    firstTrySuccessRate: number | null;
     selfCorrectionCount: number;
   };
   tokens: {
@@ -42,15 +54,20 @@ interface TrajectoryEntry {
 }
 
 export class SessionMetricsTracker {
-  private readonly startedAtMs = Date.now();
-  private readonly startedAtIso = new Date(this.startedAtMs).toISOString();
+  private startedAtMs = Date.now();
+  private startedAtIso = new Date(this.startedAtMs).toISOString();
   private totalToolCalls = 0;
   private readonly toolCallsByName: Record<string, number> = {};
   private codeTotal = 0;
   private codeSucceeded = 0;
   private codeFailed = 0;
   private selfCorrectionCount = 0;
-  private lastCodeFailed = false;
+  private readonly failedTools = new Set<string>();
+  private firstAttempts = 0;
+  private firstSuccesses = 0;
+  private firstCall?: string;
+  readonly runId = randomUUID();
+  readonly archiveDir: string;
   private readonly trajectoryPath: string;
   private readonly metricsPath: string;
 
@@ -58,25 +75,43 @@ export class SessionMetricsTracker {
     private readonly meta: {
       sessionId: string;
       sessionWorkspace: string;
+      archiveRoot?: string;
+      baseline?: SessionStats;
+      workspaceId?: string;
+      kernelId?: string;
+      generation?: string;
+      model?: string;
+      thinkingLevel?: string;
       enableCustomTools: boolean;
       enableSkills: boolean;
       activeTools: string[];
       activeSkills: string[];
     },
   ) {
+    this.archiveDir = meta.archiveRoot ? path.join(meta.archiveRoot, this.runId) : meta.sessionWorkspace;
     fs.mkdirSync(meta.sessionWorkspace, { recursive: true });
     this.trajectoryPath = path.join(meta.sessionWorkspace, "trajectory.jsonl");
     this.metricsPath = path.join(meta.sessionWorkspace, "run_metrics.json");
   }
 
+  startClock() {
+    this.startedAtMs = Date.now();
+    this.startedAtIso = new Date(this.startedAtMs).toISOString();
+  }
+
   private appendTrajectory(entry: TrajectoryEntry): void {
-    fs.appendFileSync(this.trajectoryPath, JSON.stringify(entry) + "\n", "utf-8");
+    fs.mkdirSync(this.archiveDir, { recursive: true });
+    const line = JSON.stringify({ ...entry, sessionId: this.meta.sessionId, runId: this.runId }) + "\n";
+    fs.appendFileSync(this.trajectoryPath, line);
+    if (this.archiveDir !== this.meta.sessionWorkspace)
+      fs.appendFileSync(path.join(this.archiveDir, "trajectory.jsonl"), line);
   }
 
   handleEvent(event: AgentSessionEvent): void {
     const now = new Date().toISOString();
 
     if (event.type === "tool_execution_start") {
+      if (event.toolName === "execute_python" || event.toolName === "bash") this.firstCall ??= event.toolCallId;
       this.totalToolCalls += 1;
       this.toolCallsByName[event.toolName] = (this.toolCallsByName[event.toolName] ?? 0) + 1;
       this.appendTrajectory({
@@ -98,15 +133,18 @@ export class SessionMetricsTracker {
       }
 
       if (isCodeTool) {
+        if (event.toolCallId === this.firstCall) {
+          this.firstAttempts++;
+          if (!codeErrored) this.firstSuccesses++;
+        }
         this.codeTotal += 1;
         if (codeErrored) {
           this.codeFailed += 1;
-          this.lastCodeFailed = true;
+          this.failedTools.add(event.toolName);
         } else {
           this.codeSucceeded += 1;
-          if (this.lastCodeFailed) {
+          if (this.failedTools.delete(event.toolName)) {
             this.selfCorrectionCount += 1;
-            this.lastCodeFailed = false;
           }
         }
       }
@@ -120,6 +158,8 @@ export class SessionMetricsTracker {
         summary: this.summarizeToolResult(event.result),
       });
     } else if (event.type === "agent_end") {
+      this.firstCall = undefined;
+      this.failedTools.clear();
       this.appendTrajectory({
         ts: now,
         event: "agent_end",
@@ -129,18 +169,21 @@ export class SessionMetricsTracker {
   }
 
   snapshot(stats?: SessionStats, finished = false): RunMetricsSnapshot {
-    const mode: RunMetricsSnapshot["mode"] =
-      this.meta.enableCustomTools && this.meta.enableSkills
-        ? "full"
-        : !this.meta.enableCustomTools && !this.meta.enableSkills
-          ? "bare"
-          : "custom";
-
-    const firstTrySuccessRate =
-      this.codeTotal > 0 ? Number((this.codeSucceeded / this.codeTotal).toFixed(4)) : 1;
-
+    const mode = profile(this.meta.enableCustomTools, this.meta.enableSkills);
+    const base = this.meta.baseline;
+    const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    if (stats)
+      for (const key of Object.keys(tokens) as (keyof typeof tokens)[]) {
+        tokens[key] = stats.tokens[key] - (base?.tokens[key] ?? 0);
+      }
     return {
       sessionId: this.meta.sessionId,
+      runId: this.runId,
+      workspaceId: this.meta.workspaceId,
+      kernelId: this.meta.kernelId,
+      generation: this.meta.generation,
+      model: this.meta.model,
+      thinkingLevel: this.meta.thinkingLevel,
       mode,
       enableCustomTools: this.meta.enableCustomTools,
       enableSkills: this.meta.enableSkills,
@@ -155,23 +198,22 @@ export class SessionMetricsTracker {
         total: this.codeTotal,
         succeeded: this.codeSucceeded,
         failed: this.codeFailed,
-        firstTrySuccessRate,
+        successRate: this.codeTotal ? this.codeSucceeded / this.codeTotal : null,
+        firstTrySuccessRate: this.firstAttempts ? this.firstSuccesses / this.firstAttempts : null,
         selfCorrectionCount: this.selfCorrectionCount,
       },
-      tokens: stats?.tokens ?? {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        total: 0,
-      },
-      estimatedCostUsd: stats?.cost ?? 0,
+      tokens,
+      estimatedCostUsd: stats ? stats.cost - (base?.cost ?? 0) : 0,
     };
   }
 
   save(stats?: SessionStats, finished = true): RunMetricsSnapshot {
+    fs.mkdirSync(this.archiveDir, { recursive: true });
     const snap = this.snapshot(stats, finished);
-    fs.writeFileSync(this.metricsPath, JSON.stringify(snap, null, 2), "utf-8");
+    const json = JSON.stringify(snap, null, 2);
+    fs.writeFileSync(this.metricsPath, json);
+    if (this.archiveDir !== this.meta.sessionWorkspace)
+      fs.writeFileSync(path.join(this.archiveDir, "run_metrics.json"), json);
     return snap;
   }
 

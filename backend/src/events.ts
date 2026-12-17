@@ -1,0 +1,48 @@
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { RunMetricsSnapshot } from "./metrics.js";
+import type { ArtifactRecord } from "./tools/register_artifact.js";
+import type { PlanDocument } from "./tools/update_plan.js";
+
+export type PiLabStreamEvent =
+  | { type: "session_ready"; sessionId: string; activeTools: string[]; activeSkills: string[]; mode: string }
+  | { type: "text_delta"; delta: string }
+  | { type: "thinking_delta"; delta: string }
+  | { type: "tool_start"; toolCallId: string; toolName: string; args: unknown }
+  | { type: "tool_end"; toolCallId: string; toolName: string; isError: boolean; text: string; details?: unknown }
+  | { type: "plan_update"; plan: PlanDocument }
+  | { type: "artifact_registered"; artifact: ArtifactRecord; artifacts: ArtifactRecord[] }
+  | { type: "metrics"; metrics: RunMetricsSnapshot }
+  | { type: "done"; finalText: string; metrics: RunMetricsSnapshot }
+  | { type: "error"; message: string };
+
+export function forwardEvent(event: AgentSessionEvent, emit: (ev: PiLabStreamEvent) => void) {
+  if (event.type === "message_update") {
+    const sub = event.assistantMessageEvent;
+    if (sub.type === "text_delta") {
+      emit({ type: "text_delta", delta: sub.delta });
+    } else if (sub.type === "thinking_delta") {
+      emit({ type: "thinking_delta", delta: sub.delta });
+    }
+  } else if (event.type === "tool_execution_start") {
+    emit({
+      type: "tool_start",
+      toolCallId: event.toolCallId,
+      toolName: event.toolName,
+      args: event.args,
+    });
+  } else if (event.type === "tool_execution_end") {
+    const contentArr = (event.result?.content ?? []) as Array<{ type?: string; text?: string }>;
+    const text = contentArr
+      .filter((c) => c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text)
+      .join("\n");
+    emit({
+      type: "tool_end",
+      toolCallId: event.toolCallId,
+      toolName: event.toolName,
+      isError: Boolean(event.isError),
+      text,
+      details: event.result?.details,
+    });
+  }
+}
