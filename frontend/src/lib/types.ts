@@ -77,13 +77,6 @@ export interface RunMetricsSnapshot {
   estimatedCostUsd: number;
 }
 
-export interface WorkspaceFileEntry {
-  name: string;
-  path: string;
-  type: "file" | "directory";
-  size_bytes?: number;
-}
-
 export interface ToolCallItem {
   id: string;
   name: string;
@@ -92,6 +85,26 @@ export interface ToolCallItem {
   outputText?: string;
   errorText?: string;
   details?: unknown;
+}
+
+export interface PickDirectoryResponse {
+  path: string | null;
+  cancelled: boolean;
+  supported: boolean;
+  error?: string;
+}
+
+export type GeneratedFileKind = "report" | "figure" | "data" | "code" | "file";
+
+export interface GeneratedFileRecord {
+  path: string;
+  name: string;
+  kind: GeneratedFileKind;
+  title?: string;
+  description?: string;
+  sizeBytes?: number;
+  createdAt?: string;
+  previewUrl?: string;
 }
 
 export interface ChatMessage {
@@ -103,6 +116,7 @@ export interface ChatMessage {
   reasoningDurationSec?: number;
   toolCalls?: ToolCallItem[];
   attachments?: string[];
+  generatedFiles?: GeneratedFileRecord[];
   createdAt: string;
   isStreaming?: boolean;
 }
@@ -115,14 +129,13 @@ export interface SessionRecord {
   workspaceName: string;
   mode: Profile;
   updatedAt: string;
-  isDemo?: boolean;
   messages: ChatMessage[];
   plan: PlanDocument | null;
   artifacts: ArtifactRecord[];
   experiments: ExperimentEntry[];
   metrics: RunMetricsSnapshot | null;
   reportMarkdown: string | null;
-  files: WorkspaceFileEntry[];
+  agentFiles: GeneratedFileRecord[];
 }
 
 export interface BackendHealth {
@@ -153,6 +166,12 @@ export interface ProviderConfigItem {
   placeholder: string;
   configured: boolean;
   authSource: string | null;
+  accountLabel?: string | null;
+  supportsApiKey?: boolean;
+  supportsOAuth?: boolean;
+  isCustom?: boolean;
+  baseUrl?: string | null;
+  apiProtocol?: string | null;
   models: ProviderModelItem[];
 }
 

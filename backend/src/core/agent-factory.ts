@@ -118,6 +118,18 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
           (process.env.PILAB_THINKING_LEVEL ? config.thinkingLevel : undefined),
       });
       const { session } = created;
+      if (override?.model) {
+        const lastModelEntry = [...session.sessionManager.getBranch()]
+          .reverse()
+          .find((e) => e.type === "model_change");
+        if (
+          lastModelEntry?.type === "model_change" &&
+          (lastModelEntry.provider !== override.model.provider ||
+            lastModelEntry.modelId !== override.model.id)
+        ) {
+          session.sessionManager.appendModelChange(override.model.provider, override.model.id);
+        }
+      }
       if (
         experiment &&
         (session.thinkingLevel !== experiment.thinkingLevel ||
@@ -163,7 +175,11 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
 
   const hasAuth = () => {
     const model = runtime.session.model;
-    return !!model && (override?.hasConfiguredAuth ?? modelRuntime.hasConfiguredAuth(model.provider));
+    if (!model) return false;
+    if (override?.model && model.provider === override.model.provider && model.id === override.model.id) {
+      return override.hasConfiguredAuth;
+    }
+    return modelRuntime.hasConfiguredAuth(model.provider);
   };
   const close = async () => {
     try {
@@ -217,8 +233,34 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
       const model = runtime.session.model;
       return model && model.provider !== "unknown" ? { provider: model.provider, model: model.id } : null;
     },
+    async setModel(providerId: string, modelId: string, setOptions?: { forceRefresh?: boolean }) {
+      const pid = providerId.trim();
+      const mid = modelId.trim();
+      let target = modelRuntime.getModel(pid, mid);
+      if (setOptions?.forceRefresh || !target || !modelRuntime.hasConfiguredAuth(pid)) {
+        await modelRuntime.refresh({ providers: [pid] });
+        target = modelRuntime.getModel(pid, mid);
+      }
+      if (!target) {
+        throw new Error(`Model "${pid}/${mid}" was not found in Pi catalog or models.json.`);
+      }
+      const cur = runtime.session.model;
+      if (!cur || cur.provider !== target.provider || cur.id !== target.id || setOptions?.forceRefresh) {
+        await runtime.session.setModel(target);
+      }
+      source = "settings";
+      return { provider: target.provider, model: target.id };
+    },
     async runPrompt(prompt: string) {
-      if (!hasAuth()) throw new Error("No authenticated LLM provider configured. Open Settings → Providers.");
+      if (!hasAuth()) {
+        const model = runtime.session.model;
+        if (model) {
+          await modelRuntime.refresh({ providers: [model.provider] });
+        }
+        if (!hasAuth()) {
+          throw new Error("No authenticated LLM provider configured. Open Settings → Providers.");
+        }
+      }
       let timedOut = false;
       const timer =
         experiment &&

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,14 +23,24 @@ import {
   listSavedSessions,
   deleteBackendSession,
   fetchBackendHealth,
+  fetchProvidersState,
   fetchSessionState,
   fetchSessionTextFile,
-  fetchWorkspaceFiles,
+  pickLocalDirectory,
+  saveProviderConfig,
   streamSessionChat,
   uploadSessionFile,
 } from "@/lib/api";
-import { createInitialDemoSessions } from "@/lib/demo-session";
-import type { BackendHealth, ChatMessage, Profile, SessionRecord } from "@/lib/types";
+import type {
+  ArtifactRecord,
+  BackendHealth,
+  ChatMessage,
+  GeneratedFileKind,
+  GeneratedFileRecord,
+  Profile,
+  ProvidersStateResponse,
+  SessionRecord,
+} from "@/lib/types";
 import { ChatPane } from "./chat-pane";
 import { InspectorPane, type InspectorTab } from "./inspector-pane";
 import { SessionSidebar } from "./session-sidebar";
@@ -47,29 +57,338 @@ function nowTimeStr(): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+function normalizeRelativePath(rawPath: string, workspaceDir?: string): string {
+  let cleaned = rawPath.trim().replace(/\\/g, "/");
+  if (workspaceDir) {
+    const normWs = workspaceDir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normWs && cleaned.startsWith(`${normWs}/`)) {
+      cleaned = cleaned.slice(normWs.length + 1);
+    }
+  }
+  cleaned = cleaned.replace(/^\.\/+/, "").replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+  return cleaned;
+}
+
+function fileNameFromPath(filePath: string): string {
+  const parts = filePath.split("/");
+  return parts[parts.length - 1] || filePath;
+}
+
+function inferGeneratedFileKind(
+  filePath: string,
+  explicitKind?: ArtifactRecord["kind"] | string
+): GeneratedFileKind {
+  if (explicitKind === "report") return "report";
+  if (explicitKind === "figure") return "figure";
+  if (explicitKind === "data") return "data";
+
+  const lower = filePath.toLowerCase();
+  if (/\.(md|markdown)$/.test(lower)) return "report";
+  if (/\.(png|jpe?g|gif|svg|webp)$/.test(lower)) return "figure";
+  if (/\.(csv|tsv|xlsx|xls|parquet|json|jsonl|pkl|joblib)$/.test(lower)) return "data";
+  if (/\.(py|ts|tsx|js|jsx|sh|sql|r|ipynb|ya?ml|toml|html)$/.test(lower)) return "code";
+  return "file";
+}
+
+function artifactToGeneratedFile(art: ArtifactRecord): GeneratedFileRecord {
+  const normalizedPath = normalizeRelativePath(art.path);
+  const name = fileNameFromPath(normalizedPath);
+  return {
+    path: normalizedPath,
+    name,
+    kind: inferGeneratedFileKind(normalizedPath, art.kind),
+    title: art.title || name,
+    description: art.description || undefined,
+    sizeBytes: art.size_bytes,
+    createdAt: art.created_at,
+    previewUrl: art.previewUrl,
+  };
+}
+
+function mergeGeneratedFiles(
+  existing: GeneratedFileRecord[],
+  incoming: GeneratedFileRecord[]
+): GeneratedFileRecord[] {
+  if (incoming.length === 0) return existing;
+  const byPath = new Map<string, GeneratedFileRecord>();
+  const order: string[] = [];
+
+  for (const item of existing) {
+    const key = normalizeRelativePath(item.path);
+    if (!key) continue;
+    byPath.set(key, { ...item, path: key, name: item.name || fileNameFromPath(key) });
+    order.push(key);
+  }
+
+  for (const item of incoming) {
+    const key = normalizeRelativePath(item.path);
+    if (!key) continue;
+    const prev = byPath.get(key);
+    if (!prev) {
+      byPath.set(key, { ...item, path: key, name: item.name || fileNameFromPath(key) });
+      order.push(key);
+    } else {
+      byPath.set(key, {
+        ...prev,
+        ...item,
+        path: key,
+        name: item.name || prev.name || fileNameFromPath(key),
+        kind: item.kind !== "file" ? item.kind : prev.kind,
+        title: item.title || prev.title,
+        description: item.description || prev.description,
+        sizeBytes: item.sizeBytes ?? prev.sizeBytes,
+        createdAt: item.createdAt || prev.createdAt,
+        previewUrl: item.previewUrl || prev.previewUrl,
+      });
+    }
+  }
+
+  return order.map((key) => byPath.get(key)!);
+}
+
+function isSafeAgentFilePath(relPath: string): boolean {
+  if (!relPath || relPath.includes("..")) return false;
+  if (relPath.startsWith(".pilab/") || relPath === "plan.json" || relPath === "plan.md") {
+    return false;
+  }
+  return true;
+}
+
+function extractGeneratedFilesFromToolCall(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  details: unknown,
+  workspaceDir?: string
+): GeneratedFileRecord[] {
+  const results: GeneratedFileRecord[] = [];
+  const pushPath = (
+    rawPath: unknown,
+    meta?: { title?: string; description?: string; kind?: string; sizeBytes?: number; createdAt?: string; previewUrl?: string }
+  ) => {
+    if (typeof rawPath !== "string" || !rawPath.trim()) return;
+    const normalized = normalizeRelativePath(rawPath, workspaceDir);
+    if (!isSafeAgentFilePath(normalized)) return;
+    const name = fileNameFromPath(normalized);
+    results.push({
+      path: normalized,
+      name,
+      kind: inferGeneratedFileKind(normalized, meta?.kind),
+      title: meta?.title || name,
+      description: meta?.description,
+      sizeBytes: meta?.sizeBytes,
+      createdAt: meta?.createdAt,
+      previewUrl: meta?.previewUrl,
+    });
+  };
+
+  if (toolName === "write") {
+    pushPath(args?.path ?? args?.file_path ?? args?.filePath);
+  } else if (toolName === "register_artifact") {
+    const detailsObj =
+      details && typeof details === "object"
+        ? (details as Record<string, unknown>)
+        : undefined;
+    const artifactDetail =
+      detailsObj?.artifact && typeof detailsObj.artifact === "object"
+        ? (detailsObj.artifact as Partial<ArtifactRecord>)
+        : undefined;
+    pushPath(artifactDetail?.path ?? args?.path, {
+      title:
+        typeof artifactDetail?.title === "string"
+          ? artifactDetail.title
+          : typeof args?.title === "string"
+            ? args.title
+            : undefined,
+      description:
+        typeof artifactDetail?.description === "string"
+          ? artifactDetail.description
+          : typeof args?.description === "string"
+            ? args.description
+            : undefined,
+      kind:
+        typeof artifactDetail?.kind === "string"
+          ? artifactDetail.kind
+          : typeof args?.kind === "string"
+            ? args.kind
+            : undefined,
+      sizeBytes:
+        typeof artifactDetail?.size_bytes === "number"
+          ? artifactDetail.size_bytes
+          : undefined,
+      createdAt:
+        typeof artifactDetail?.created_at === "string"
+          ? artifactDetail.created_at
+          : undefined,
+      previewUrl:
+        typeof artifactDetail?.previewUrl === "string"
+          ? artifactDetail.previewUrl
+          : undefined,
+    });
+  } else if (toolName === "execute_python" && details && typeof details === "object") {
+    const detailsObj = details as Record<string, unknown>;
+    const candidateLists = [
+      detailsObj.artifacts,
+      detailsObj.files,
+      detailsObj.generated_files,
+      detailsObj.saved_files,
+    ];
+    for (const list of candidateLists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item === "string") {
+          pushPath(item);
+        } else if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          pushPath(rec.path, {
+            title: typeof rec.title === "string" ? rec.title : undefined,
+            description: typeof rec.description === "string" ? rec.description : undefined,
+            kind: typeof rec.kind === "string" ? rec.kind : undefined,
+            sizeBytes:
+              typeof rec.size_bytes === "number"
+                ? rec.size_bytes
+                : typeof rec.sizeBytes === "number"
+                  ? rec.sizeBytes
+                  : undefined,
+          });
+        }
+      }
+    }
+  }
+
+  return mergeGeneratedFiles([], results);
+}
+
+function hydrateRestoredMessagesWithFiles(
+  messages: ChatMessage[],
+  sessionFiles: GeneratedFileRecord[],
+  workspaceDir?: string
+): ChatMessage[] {
+  if (messages.length === 0) return messages;
+
+  const attachedPaths = new Set<string>();
+  const hydrated = messages.map((msg) => {
+    if (msg.role !== "assistant") return msg;
+    let msgFiles = msg.generatedFiles ? [...msg.generatedFiles] : [];
+    for (const tc of msg.toolCalls ?? []) {
+      if (tc.state === "output-error") continue;
+      const fromTool = extractGeneratedFilesFromToolCall(
+        tc.name,
+        tc.args,
+        tc.details,
+        workspaceDir
+      );
+      if (fromTool.length > 0) {
+        msgFiles = mergeGeneratedFiles(msgFiles, fromTool);
+      }
+    }
+    for (const f of msgFiles) attachedPaths.add(f.path);
+    return msgFiles.length > 0 ? { ...msg, generatedFiles: msgFiles } : msg;
+  });
+
+  if (sessionFiles.length === 0) return hydrated;
+
+  const unattached = sessionFiles.filter((f) => !attachedPaths.has(f.path));
+  if (unattached.length === 0) return hydrated;
+
+  // Map unattached session files to assistant messages that mention them, or fall back to the last assistant message.
+  const lastAssistantIdx = [...hydrated]
+    .map((m, idx) => ({ m, idx }))
+    .filter(({ m }) => m.role === "assistant")
+    .pop()?.idx;
+
+  if (lastAssistantIdx === undefined) return hydrated;
+
+  const extraByIdx = new Map<number, GeneratedFileRecord[]>();
+  for (const file of unattached) {
+    let targetIdx = lastAssistantIdx;
+    for (let i = hydrated.length - 1; i >= 0; i--) {
+      const m = hydrated[i];
+      if (
+        m.role === "assistant" &&
+        m.content &&
+        (m.content.includes(file.path) || m.content.includes(file.name))
+      ) {
+        targetIdx = i;
+        break;
+      }
+    }
+    const existingList = extraByIdx.get(targetIdx) ?? [];
+    existingList.push(file);
+    extraByIdx.set(targetIdx, existingList);
+  }
+
+  return hydrated.map((msg, idx) => {
+    const extras = extraByIdx.get(idx);
+    if (!extras || extras.length === 0) return msg;
+    return {
+      ...msg,
+      generatedFiles: mergeGeneratedFiles(msg.generatedFiles ?? [], extras),
+    };
+  });
+}
+
+function createEmptySessionPlaceholder(mode: Profile): SessionRecord {
+  return {
+    id: "",
+    title: "新数据科学对话",
+    workspaceDir: "未绑定目录（发送消息后自动创建临时工作区）",
+    workspaceName: "临时会话",
+    mode,
+    updatedAt: "",
+    messages: [],
+    plan: null,
+    artifacts: [],
+    experiments: [],
+    metrics: null,
+    reportMarkdown: null,
+    agentFiles: [],
+  };
+}
+
 export function PiLabWorkspace() {
-  const [sessions, setSessions] = useState<SessionRecord[]>(() =>
-    createInitialDemoSessions()
-  );
-  const [activeSessionId, setActiveSessionId] = useState<string>("demo_telco_churn");
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [defaultMode, setDefaultMode] = useState<Profile>("full");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("report");
+  const [selectedFile, setSelectedFile] = useState<GeneratedFileRecord | null>(null);
+  const [pickingProject, setPickingProject] = useState(false);
+  const [newChatCounter, setNewChatCounter] = useState(0);
   const [health, setHealth] = useState<BackendHealth | null>(null);
+  const [providersState, setProvidersState] =
+    useState<ProvidersStateResponse | null>(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const streams = useRef(new Map<string, AbortController>());
+  const creatingSessionRef = useRef(false);
+  const pickingProjectRef = useRef(false);
+  const sessionsRef = useRef<SessionRecord[]>(sessions);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+
+  useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
 
   // Open local workspace folder dialog & Settings dialog
   const [folderDialogOpen, setFolderDialogOpen] = useState(false);
   const [folderInput, setFolderInput] = useState("");
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const activeSession =
-    sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+    sessions.find((s) => s.id === activeSessionId) ?? null;
+  const inspectorSession = useMemo(
+    () => activeSession ?? createEmptySessionPlaceholder(defaultMode),
+    [activeSession, defaultMode]
+  );
 
   // Sync dark/light class onto <html>
   useEffect(() => {
@@ -120,13 +439,105 @@ export function PiLabWorkspace() {
             hour: "2-digit", minute: "2-digit",
           }),
           messages: [], plan: null, artifacts: [], experiments: [], metrics: null,
-          reportMarkdown: null, files: [],
+          reportMarkdown: null, agentFiles: [],
         })),
         ...prev,
       ]);
     }).catch(() => { /* Keep local sessions available while reconnecting. */ });
     return () => { cancelled = true; };
   }, [online]);
+
+  const handleRefreshModels = useCallback(async () => {
+    setModelsLoading(true);
+    try {
+      const [nextProviders, nextHealth] = await Promise.all([
+        fetchProvidersState().catch(() => null),
+        fetchBackendHealth(),
+      ]);
+      if (nextProviders) setProvidersState(nextProviders);
+      setHealth(nextHealth);
+    } finally {
+      setModelsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!online) return;
+    let cancelled = false;
+    setModelsLoading(true);
+    fetchProvidersState()
+      .then((resp) => {
+        if (!cancelled) setProvidersState(resp);
+      })
+      .catch(() => {
+        /* Keep existing provider list while backend reconnects. */
+      })
+      .finally(() => {
+        if (!cancelled) setModelsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [online]);
+
+  const selectedProvider =
+    providersState != null
+      ? providersState.hasConfiguredAuth
+        ? providersState.activeProvider
+        : null
+      : health?.hasConfiguredAuth
+        ? health.provider
+        : null;
+  const selectedModel =
+    providersState != null
+      ? providersState.hasConfiguredAuth
+        ? providersState.activeModel
+        : null
+      : health?.hasConfiguredAuth
+        ? health.model
+        : null;
+  const selectedModelRef = useRef<{
+    provider: string | null;
+    model: string | null;
+  }>({
+    provider: selectedProvider,
+    model: selectedModel,
+  });
+  selectedModelRef.current = {
+    provider: selectedProvider,
+    model: selectedModel,
+  };
+
+  const handleSelectModel = useCallback(
+    async (providerId: string, modelId: string) => {
+      const updated = await saveProviderConfig({
+        providerId,
+        modelId,
+        setAsDefault: true,
+      });
+      selectedModelRef.current = {
+        provider: updated.hasConfiguredAuth ? updated.activeProvider : null,
+        model: updated.hasConfiguredAuth ? updated.activeModel : null,
+      };
+      setProvidersState(updated);
+      const nextHealth = await fetchBackendHealth();
+      if (nextHealth) {
+        setHealth(nextHealth);
+      } else {
+        setHealth((prev) =>
+          prev
+            ? {
+                ...prev,
+                provider: updated.activeProvider,
+                model: updated.activeModel,
+                hasConfiguredAuth: updated.hasConfiguredAuth,
+              }
+            : prev
+        );
+      }
+    },
+    []
+  );
 
   const updateSession = useCallback(
     (sessionId: string, updater: (prev: SessionRecord) => SessionRecord) => {
@@ -138,33 +549,106 @@ export function PiLabWorkspace() {
   );
 
   const refreshSessionWorkspaceState = useCallback(
-    async (sessionId: string, workspaceDir?: string, history = false) => {
+    async (
+      sessionId: string,
+      workspaceDir?: string,
+      history = false,
+      attachNewFilesToMessageId?: string
+    ) => {
       try {
-        const [state, filesResp] = await Promise.all([
-          fetchSessionState(sessionId, workspaceDir, history),
-          fetchWorkspaceFiles(sessionId, workspaceDir),
-        ]);
+        const state = await fetchSessionState(sessionId, workspaceDir, history);
 
         const reportArtifact = state.artifacts.find((a) => a.kind === "report");
         const reportPath = reportArtifact?.path ?? "reports/analysis_report.md";
-        const reportText = !reportArtifact && state.hasDefaultReport === false ? null : await fetchSessionTextFile(
-          sessionId,
-          reportPath,
-          state.workspaceDir
-        );
+        const reportText =
+          !reportArtifact && state.hasDefaultReport === false
+            ? null
+            : await fetchSessionTextFile(
+                sessionId,
+                reportPath,
+                state.workspaceDir
+              );
 
-        updateSession(sessionId, (prev) => ({
-          ...prev,
-          workspaceDir: state.workspaceDir || prev.workspaceDir,
-          messages: prev.messages.length ? prev.messages : state.messages ?? prev.messages,
-          plan: state.plan,
-          artifacts: state.artifacts.length > 0 ? state.artifacts : prev.artifacts,
-          experiments:
-            state.experiments.length > 0 ? state.experiments : prev.experiments,
-          metrics: state.metrics ?? prev.metrics,
-          reportMarkdown: reportText ?? prev.reportMarkdown,
-          files: filesResp.entries,
-        }));
+        const artifactFiles = state.artifacts.map(artifactToGeneratedFile);
+        const reportFiles: GeneratedFileRecord[] =
+          reportText !== null || state.hasDefaultReport
+            ? [
+                {
+                  path: normalizeRelativePath(reportPath),
+                  name: fileNameFromPath(normalizeRelativePath(reportPath)),
+                  kind: "report",
+                  title: reportArtifact?.title || "分析报告",
+                  description: reportArtifact?.description,
+                  sizeBytes: reportArtifact?.size_bytes,
+                  createdAt: reportArtifact?.created_at,
+                },
+              ]
+            : [];
+
+        updateSession(sessionId, (prev) => {
+          const effectiveWorkspaceDir = state.workspaceDir || prev.workspaceDir;
+          const baseMessages = prev.messages.length
+            ? prev.messages
+            : (state.messages ?? prev.messages);
+
+          const toolDerivedFiles: GeneratedFileRecord[] = [];
+          for (const msg of baseMessages) {
+            if (msg.role !== "assistant") continue;
+            for (const tc of msg.toolCalls ?? []) {
+              if (tc.state === "output-error") continue;
+              toolDerivedFiles.push(
+                ...extractGeneratedFilesFromToolCall(
+                  tc.name,
+                  tc.args,
+                  tc.details,
+                  effectiveWorkspaceDir
+                )
+              );
+            }
+          }
+
+          const derivedFiles = mergeGeneratedFiles(
+            mergeGeneratedFiles(artifactFiles, reportFiles),
+            toolDerivedFiles
+          );
+          const prevPaths = new Set(prev.agentFiles.map((f) => f.path));
+          const mergedAgentFiles = mergeGeneratedFiles(prev.agentFiles, derivedFiles);
+          const newlyDiscovered = derivedFiles.filter((f) => !prevPaths.has(f.path));
+
+          let nextMessages = baseMessages;
+          if (!prev.messages.length && state.messages?.length) {
+            nextMessages = hydrateRestoredMessagesWithFiles(
+              state.messages,
+              mergedAgentFiles,
+              effectiveWorkspaceDir
+            );
+          } else if (attachNewFilesToMessageId && newlyDiscovered.length > 0) {
+            nextMessages = baseMessages.map((m) =>
+              m.id === attachNewFilesToMessageId
+                ? {
+                    ...m,
+                    generatedFiles: mergeGeneratedFiles(
+                      m.generatedFiles ?? [],
+                      newlyDiscovered
+                    ),
+                  }
+                : m
+            );
+          }
+
+          return {
+            ...prev,
+            workspaceDir: effectiveWorkspaceDir,
+            messages: nextMessages,
+            plan: state.plan,
+            artifacts: state.artifacts.length > 0 ? state.artifacts : prev.artifacts,
+            experiments:
+              state.experiments.length > 0 ? state.experiments : prev.experiments,
+            metrics: state.metrics ?? prev.metrics,
+            reportMarkdown: reportText ?? prev.reportMarkdown,
+            agentFiles: mergedAgentFiles,
+          };
+        });
       } catch {
         // Backend offline or session not yet materialized
       }
@@ -177,17 +661,16 @@ export function PiLabWorkspace() {
       const id = `web_${Date.now()}`;
       const mode = defaultMode;
       let resolvedDir = explicitWorkspaceDir?.trim() || "";
-      let initialFiles: SessionRecord["files"] = [];
 
       try {
+        const { provider, model } = selectedModelRef.current;
         const created = await createBackendSession({
           sessionId: id,
           ...(resolvedDir ? { workspaceDir: resolvedDir } : {}),
+          ...(provider && model ? { provider, model } : {}),
           ...capabilities(mode),
         });
         resolvedDir = created.workspaceDir;
-        const listed = await fetchWorkspaceFiles(id, resolvedDir);
-        initialFiles = listed.entries;
       } catch {
         resolvedDir = resolvedDir || `workspace/${id}`;
       }
@@ -205,22 +688,76 @@ export function PiLabWorkspace() {
         workspaceName,
         mode,
         updatedAt: nowTimeStr(),
-        isDemo: false,
         messages: [],
         plan: null,
         artifacts: [],
         experiments: [],
         metrics: null,
         reportMarkdown: null,
-        files: initialFiles,
+        agentFiles: [],
       };
 
       setSessions((prev) => [newSession, ...prev]);
       setActiveSessionId(id);
-      setInspectorTab(initialFiles.length > 0 ? "files" : "plan");
+      setSelectedFile(null);
+      setInspectorOpen(false);
     },
     [defaultMode]
   );
+
+  const handleNewChat = useCallback(() => {
+    setActiveSessionId(null);
+    setSelectedFile(null);
+    setDraft("");
+    setPendingFiles([]);
+    setInspectorOpen(false);
+    setNewChatCounter((c) => c + 1);
+  }, []);
+
+  const handleNewProject = useCallback(async () => {
+    if (pickingProjectRef.current) return;
+    pickingProjectRef.current = true;
+    setPickingProject(true);
+    setFolderError(null);
+    try {
+      const res = await pickLocalDirectory("选择工作目录");
+      if (!res.cancelled && res.path) {
+        await createNewSession(res.path);
+      } else if (!res.cancelled) {
+        setFolderError(
+          res.error || "未能打开系统文件夹选择器，请手动输入目录路径。"
+        );
+        setFolderDialogOpen(true);
+      }
+    } catch (err) {
+      setFolderError(
+        err instanceof Error && err.message
+          ? err.message
+          : "未能打开系统文件夹选择器，请手动输入目录路径。"
+      );
+      setFolderDialogOpen(true);
+    } finally {
+      pickingProjectRef.current = false;
+      setPickingProject(false);
+    }
+  }, [createNewSession]);
+
+  const handleOpenGeneratedFile = useCallback((file: GeneratedFileRecord) => {
+    setSelectedFile(file);
+    setInspectorTab("files");
+    setInspectorOpen(true);
+  }, []);
+
+  const handleClearSelectedFile = useCallback(() => {
+    setSelectedFile(null);
+  }, []);
+
+  const handleInspectorTabChange = useCallback((tab: InspectorTab) => {
+    setInspectorTab(tab);
+    if (tab !== "files") {
+      setSelectedFile(null);
+    }
+  }, []);
 
   const handleDeleteSession = useCallback(
     async (sessionId: string) => {
@@ -232,55 +769,77 @@ export function PiLabWorkspace() {
         updateSession(sessionId, (prev) => ({ ...prev, deletion: "failed" }));
         return;
       }
+      const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
+      const nextActive =
+        remaining.find((s) => s.deletion !== "pending")?.id ?? null;
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-      const next = sessions.find((s) => s.id !== sessionId && s.deletion !== "pending");
-      setActiveSessionId((current) => current === sessionId && next ? next.id : current);
+      if (activeSessionIdRef.current === sessionId) {
+        setActiveSessionId(nextActive);
+        setSelectedFile(null);
+        setInspectorOpen(false);
+      }
     },
-    [sessions, updateSession]
+    [updateSession]
   );
 
   const handleSend = useCallback(async () => {
-    if (activeSession.deletion === "pending" || streams.current.has(activeSession.id)) return;
+    if (
+      creatingSessionRef.current ||
+      (activeSession &&
+        (activeSession.deletion === "pending" ||
+          streams.current.has(activeSession.id)))
+    ) {
+      return;
+    }
     const trimmed = draft.trim();
     if (!trimmed && pendingFiles.length === 0) return;
 
-    // If user tries to chat inside the built-in showcase demo, spin up a live session seamlessly
+    // If no session exists yet, spin up a live session seamlessly
     let targetSession = activeSession;
-    if (targetSession.isDemo) {
-      const id = `web_${Date.now()}`;
-      let resolvedDir = `workspace/${id}`;
+    const controller = new AbortController();
+    if (!targetSession) {
+      creatingSessionRef.current = true;
       try {
-        const created = await createBackendSession({
-          sessionId: id,
-          ...capabilities(defaultMode),
-        });
-        resolvedDir = created.workspaceDir;
-      } catch {
-        // Fallback when backend isn't started yet
+        const id = `web_${Date.now()}`;
+        let resolvedDir = `workspace/${id}`;
+        try {
+          const { provider, model } = selectedModelRef.current;
+          const created = await createBackendSession({
+            sessionId: id,
+            ...(provider && model ? { provider, model } : {}),
+            ...capabilities(defaultMode),
+          });
+          resolvedDir = created.workspaceDir;
+        } catch {
+          // Fallback when backend isn't started yet
+        }
+        const createdSession: SessionRecord = {
+          id,
+          title: trimmed.slice(0, 18) || "新分析任务",
+          workspaceDir: resolvedDir,
+          workspaceName: "临时会话",
+          mode: defaultMode,
+          updatedAt: nowTimeStr(),
+          messages: [],
+          plan: null,
+          artifacts: [],
+          experiments: [],
+          metrics: null,
+          reportMarkdown: null,
+          agentFiles: [],
+        };
+        targetSession = createdSession;
+        streams.current.set(id, controller);
+        setSessions((prev) => [createdSession, ...prev]);
+        setActiveSessionId(id);
+      } finally {
+        creatingSessionRef.current = false;
       }
-      targetSession = {
-        id,
-        title: trimmed.slice(0, 18) || "新分析任务",
-        workspaceDir: resolvedDir,
-        workspaceName: "临时会话",
-        mode: defaultMode,
-        updatedAt: nowTimeStr(),
-        isDemo: false,
-        messages: [],
-        plan: null,
-        artifacts: [],
-        experiments: [],
-        metrics: null,
-        reportMarkdown: null,
-        files: [],
-      };
-      setSessions((prev) => [targetSession, ...prev]);
-      setActiveSessionId(id);
+    } else {
+      streams.current.set(targetSession.id, controller);
     }
 
     const sid = targetSession.id;
-    const controller = new AbortController();
-    streams.current.set(sid, controller);
     const filesToUpload = [...pendingFiles];
     setDraft("");
     setPendingFiles([]);
@@ -346,6 +905,7 @@ export function PiLabWorkspace() {
     const reasoningStartRef = { ts: 0 };
 
     try {
+      const { provider, model } = selectedModelRef.current;
       await streamSessionChat(
         {
           sessionId: sid,
@@ -353,6 +913,7 @@ export function PiLabWorkspace() {
           workspaceDir: targetSession.workspaceDir.startsWith("workspace/")
             ? undefined
             : targetSession.workspaceDir,
+          ...(provider && model ? { provider, model } : {}),
           ...capabilities(targetSession.mode),
           signal: controller.signal,
         },
@@ -412,37 +973,89 @@ export function PiLabWorkspace() {
               ),
             }));
           } else if (ev.type === "tool_end") {
-            updateSession(sid, (prev) => ({
-              ...prev,
-              messages: prev.messages.map((m) =>
-                m.id === asstId
-                  ? {
-                      ...m,
-                      toolCalls: (m.toolCalls ?? []).map((tc) =>
-                        tc.id === ev.toolCallId
-                          ? {
-                              ...tc,
-                              state: ev.isError ? "output-error" : "output-available",
-                              outputText: ev.isError ? undefined : ev.text,
-                              errorText: ev.isError ? ev.text : undefined,
-                              details: ev.details,
-                            }
-                          : tc
-                      ),
-                    }
-                  : m
-              ),
-            }));
+            updateSession(sid, (prev) => {
+              let extracted: GeneratedFileRecord[] = [];
+              const nextMessages: ChatMessage[] = prev.messages.map((m) => {
+                if (m.id !== asstId) return m;
+                const matchedTc = (m.toolCalls ?? []).find(
+                  (tc) => tc.id === ev.toolCallId
+                );
+                if (!ev.isError) {
+                  extracted = extractGeneratedFilesFromToolCall(
+                    ev.toolName,
+                    matchedTc?.args,
+                    ev.details,
+                    prev.workspaceDir
+                  );
+                }
+                return {
+                  ...m,
+                  toolCalls: (m.toolCalls ?? []).map((tc) =>
+                    tc.id === ev.toolCallId
+                      ? {
+                          ...tc,
+                          state: ev.isError
+                            ? ("output-error" as const)
+                            : ("output-available" as const),
+                          outputText: ev.isError ? undefined : ev.text,
+                          errorText: ev.isError ? ev.text : undefined,
+                          details: ev.details,
+                        }
+                      : tc
+                  ),
+                  ...(extracted.length > 0
+                    ? {
+                        generatedFiles: mergeGeneratedFiles(
+                          m.generatedFiles ?? [],
+                          extracted
+                        ),
+                      }
+                    : {}),
+                };
+              });
+              return {
+                ...prev,
+                messages: nextMessages,
+                agentFiles:
+                  extracted.length > 0
+                    ? mergeGeneratedFiles(prev.agentFiles, extracted)
+                    : prev.agentFiles,
+              };
+            });
           } else if (ev.type === "plan_update") {
             updateSession(sid, (prev) => ({ ...prev, plan: ev.plan }));
-            setInspectorTab("plan");
           } else if (ev.type === "artifact_registered") {
-            updateSession(sid, (prev) => ({ ...prev, artifacts: ev.artifacts }));
-            if (ev.artifact.kind === "report") {
-              setInspectorTab("report");
-            } else if (ev.artifact.kind === "figure") {
-              setInspectorTab("artifacts");
-            }
+            updateSession(sid, (prev) => {
+              const prevArtifactPaths = new Set(
+                prev.artifacts.map((a) => normalizeRelativePath(a.path))
+              );
+              const allGenerated = ev.artifacts.map(artifactToGeneratedFile);
+              const singleGenerated = artifactToGeneratedFile(ev.artifact);
+              const diffGenerated = allGenerated.filter(
+                (f) => !prevArtifactPaths.has(f.path)
+              );
+              const turnGenerated = mergeGeneratedFiles(
+                [singleGenerated],
+                diffGenerated
+              );
+
+              return {
+                ...prev,
+                artifacts: ev.artifacts,
+                agentFiles: mergeGeneratedFiles(prev.agentFiles, allGenerated),
+                messages: prev.messages.map((m) =>
+                  m.id === asstId
+                    ? {
+                        ...m,
+                        generatedFiles: mergeGeneratedFiles(
+                          m.generatedFiles ?? [],
+                          turnGenerated
+                        ),
+                      }
+                    : m
+                ),
+              };
+            });
           } else if (ev.type === "metrics" || ev.type === "done") {
             updateSession(sid, (prev) => ({
               ...prev,
@@ -486,7 +1099,9 @@ export function PiLabWorkspace() {
         sid,
         targetSession.workspaceDir.startsWith("workspace/")
           ? undefined
-          : targetSession.workspaceDir
+          : targetSession.workspaceDir,
+        false,
+        asstId
       );
     } catch (err) {
       const isAbort = controller.signal.aborted;
@@ -518,8 +1133,10 @@ export function PiLabWorkspace() {
   ]);
 
   const handleStop = useCallback(() => {
-    streams.current.get(activeSession.id)?.abort();
-  }, [activeSession.id]);
+    if (activeSession) {
+      streams.current.get(activeSession.id)?.abort();
+    }
+  }, [activeSession]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -527,14 +1144,16 @@ export function PiLabWorkspace() {
       {!sidebarCollapsed && (
         <SessionSidebar
           sessions={sessions}
-          activeSessionId={activeSession.id}
+          activeSessionId={activeSession?.id ?? null}
           theme={theme}
           defaultMode={defaultMode}
           health={health}
           onSelectSession={(id) => {
             setActiveSessionId(id);
+            setSelectedFile(null);
+            setInspectorOpen(false);
             const found = sessions.find((s) => s.id === id);
-            if (found && !found.isDemo) {
+            if (found) {
               refreshSessionWorkspaceState(
                 found.id,
                 found.workspaceDir.startsWith("workspace/")
@@ -544,13 +1163,15 @@ export function PiLabWorkspace() {
               );
             }
           }}
-          onNewTempSession={() => createNewSession()}
-          onOpenFolderDialog={() => setFolderDialogOpen(true)}
+          onNewTempSession={handleNewChat}
+          onNewProject={handleNewProject}
+          pickingProject={pickingProject}
           onDeleteSession={handleDeleteSession}
           onToggleTheme={handleToggleTheme}
           onToggleDefaultMode={setDefaultMode}
           onCollapse={() => setSidebarCollapsed(true)}
           onJumpToMetrics={() => {
+            setSelectedFile(null);
             setInspectorOpen(true);
             setInspectorTab("experiments");
           }}
@@ -565,9 +1186,14 @@ export function PiLabWorkspace() {
             <ChatPane
               session={activeSession}
               health={health}
-              isStreaming={activeSession.messages.some(m => m.isStreaming)}
+              providersState={providersState}
+              modelsLoading={modelsLoading}
+              isStreaming={Boolean(
+                activeSession?.messages.some((m) => m.isStreaming)
+              )}
               sidebarCollapsed={sidebarCollapsed}
               inspectorOpen={inspectorOpen}
+              greetingSeed={newChatCounter}
               pendingFiles={pendingFiles}
               draft={draft}
               onDraftChange={setDraft}
@@ -579,9 +1205,13 @@ export function PiLabWorkspace() {
               }
               onSend={handleSend}
               onStop={handleStop}
+              onSelectModel={handleSelectModel}
+              onRefreshModels={handleRefreshModels}
               onExpandSidebar={() => setSidebarCollapsed(false)}
               onToggleInspector={() => setInspectorOpen((v) => !v)}
-              onOpenFolderDialog={() => setFolderDialogOpen(true)}
+              onNewProject={handleNewProject}
+              pickingProject={pickingProject}
+              onOpenGeneratedFile={handleOpenGeneratedFile}
               onOpenSettings={() => setSettingsOpen(true)}
             />
           </ResizablePanel>
@@ -591,11 +1221,14 @@ export function PiLabWorkspace() {
               <ResizableHandle withHandle />
               <ResizablePanel defaultSize={50} minSize={28}>
                 <InspectorPane
-                  session={activeSession}
+                  session={inspectorSession}
                   activeTab={inspectorTab}
-                  onTabChange={setInspectorTab}
+                  onTabChange={handleInspectorTabChange}
+                  selectedFile={selectedFile}
+                  onSelectFile={handleOpenGeneratedFile}
+                  onClearSelectedFile={handleClearSelectedFile}
                   onRefresh={() => {
-                    if (!activeSession.isDemo) {
+                    if (activeSession) {
                       refreshSessionWorkspaceState(
                         activeSession.id,
                         activeSession.workspaceDir.startsWith("workspace/")
@@ -603,11 +1236,6 @@ export function PiLabWorkspace() {
                           : activeSession.workspaceDir
                       );
                     }
-                  }}
-                  onUseFileInPrompt={(filename) => {
-                    setDraft(
-                      `请概览 ${filename}，然后完成 EDA、防泄漏建模与带图分析报告。`
-                    );
                   }}
                 />
               </ResizablePanel>
@@ -617,7 +1245,13 @@ export function PiLabWorkspace() {
       </main>
 
       {/* Open Local Folder Dialog (Antigravity-style decoupled workspaceDir) */}
-      <Dialog open={folderDialogOpen} onOpenChange={setFolderDialogOpen}>
+      <Dialog
+        open={folderDialogOpen}
+        onOpenChange={(open) => {
+          setFolderDialogOpen(open);
+          if (!open) setFolderError(null);
+        }}
+      >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -629,6 +1263,14 @@ export function PiLabWorkspace() {
               Agent 与 Python Kernel 将直接在该目录读写文件；留空则创建隔离的临时会话目录。
             </DialogDescription>
           </DialogHeader>
+          {folderError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {folderError}
+            </div>
+          )}
           <div className="py-2">
             <Input
               value={folderInput}
@@ -638,6 +1280,7 @@ export function PiLabWorkspace() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   setFolderDialogOpen(false);
+                  setFolderError(null);
                   createNewSession(folderInput);
                 }
               }}
@@ -646,7 +1289,10 @@ export function PiLabWorkspace() {
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => setFolderDialogOpen(false)}
+              onClick={() => {
+                setFolderDialogOpen(false);
+                setFolderError(null);
+              }}
             >
               取消
             </Button>
@@ -654,6 +1300,7 @@ export function PiLabWorkspace() {
               className="bg-brand text-brand-foreground hover:bg-brand/90"
               onClick={() => {
                 setFolderDialogOpen(false);
+                setFolderError(null);
                 createNewSession(folderInput);
               }}
             >
@@ -662,12 +1309,12 @@ export function PiLabWorkspace() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {/* Settings Modal (Providers: OpenCode Go, DeepSeek) */}
+      {/* Settings Modal */}
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         onUpdated={() => {
-          fetchBackendHealth().then((h) => setHealth(h));
+          void handleRefreshModels();
         }}
       />
     </div>

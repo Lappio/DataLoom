@@ -4,10 +4,10 @@ import type {
   ChatMessage,
   BackendHealth,
   ExperimentEntry,
+  PickDirectoryResponse,
   PlanDocument,
   ProvidersStateResponse,
   RunMetricsSnapshot,
-  WorkspaceFileEntry,
 } from "./types";
 
 export const BACKEND_URL = (
@@ -40,6 +40,8 @@ export async function saveProviderConfig(params: {
   providerId: string;
   apiKey?: string;
   modelId?: string;
+  baseUrl?: string;
+  apiProtocol?: string;
   setAsDefault?: boolean;
 }): Promise<ProvidersStateResponse> {
   const resp = await fetch(`${BACKEND_URL}/api/settings/providers`, {
@@ -81,6 +83,35 @@ export function capabilities(mode: Profile) {
   };
 }
 
+export async function pickLocalDirectory(
+  prompt?: string
+): Promise<PickDirectoryResponse> {
+  try {
+    const resp = await fetch(`${BACKEND_URL}/api/system/pick-directory`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(prompt ? { prompt } : {}),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      return {
+        path: null,
+        cancelled: false,
+        supported: false,
+        error: errText || `Directory picker request failed (${resp.status})`,
+      };
+    }
+    return (await resp.json()) as PickDirectoryResponse;
+  } catch (err) {
+    return {
+      path: null,
+      cancelled: false,
+      supported: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function listSavedSessions(): Promise<{
   sessionId: string; title?: string; updatedAt: string; mode: Profile; workspaceDir: string;
 }[]> {
@@ -92,6 +123,8 @@ export async function listSavedSessions(): Promise<{
 export async function createBackendSession(params: {
   sessionId?: string;
   workspaceDir?: string;
+  provider?: string;
+  model?: string;
   enableCustomTools?: boolean;
   enableSkills?: boolean;
 }): Promise<{
@@ -160,25 +193,6 @@ export async function fetchSessionState(
   );
   if (!resp.ok) {
     throw new Error(`获取会话状态失败 (${resp.status})`);
-  }
-  return resp.json();
-}
-
-export async function fetchWorkspaceFiles(
-  sessionId: string,
-  workspaceDir?: string,
-  subPath = ""
-): Promise<{ workspaceDir: string; entries: WorkspaceFileEntry[] }> {
-  const qs = new URLSearchParams();
-  if (workspaceDir) qs.set("workspaceDir", workspaceDir);
-  if (subPath) qs.set("path", subPath);
-  const query = qs.toString() ? `?${qs.toString()}` : "";
-  const resp = await fetch(
-    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/workspace/files${query}`,
-    { cache: "no-store" }
-  );
-  if (!resp.ok) {
-    return { workspaceDir: workspaceDir ?? "", entries: [] };
   }
   return resp.json();
 }
@@ -260,6 +274,8 @@ export async function streamSessionChat(
     sessionId: string;
     prompt: string;
     workspaceDir?: string;
+    provider?: string;
+    model?: string;
     enableCustomTools?: boolean;
     enableSkills?: boolean;
     signal?: AbortSignal;
@@ -274,6 +290,8 @@ export async function streamSessionChat(
       body: JSON.stringify({
         prompt: params.prompt,
         ...(params.workspaceDir ? { workspaceDir: params.workspaceDir } : {}),
+        ...(params.provider ? { provider: params.provider } : {}),
+        ...(params.model ? { model: params.model } : {}),
         ...(params.enableCustomTools !== undefined
           ? { enableCustomTools: params.enableCustomTools }
           : {}),

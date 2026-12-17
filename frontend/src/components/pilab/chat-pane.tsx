@@ -1,22 +1,24 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  ArrowUpRight,
+  FileCode2,
   FileSpreadsheet,
+  FileText,
   FolderOpen,
+  Image as ImageIcon,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
-  Sparkles,
   Square,
   X,
 } from "lucide-react";
 import {
   Conversation,
   ConversationContent,
-  ConversationEmptyState,
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
 import {
@@ -45,11 +47,20 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { BackendHealth, SessionRecord, ToolCallItem } from "@/lib/types";
+import type {
+  BackendHealth,
+  GeneratedFileRecord,
+  ProvidersStateResponse,
+  SessionRecord,
+  ToolCallItem,
+} from "@/lib/types";
+import { ModelSelectorPopover } from "./model-selector-popover";
 
 interface ChatPaneProps {
-  session: SessionRecord;
+  session: SessionRecord | null;
   health: BackendHealth | null;
+  providersState?: ProvidersStateResponse | null;
+  modelsLoading?: boolean;
   isStreaming: boolean;
   sidebarCollapsed: boolean;
   inspectorOpen: boolean;
@@ -62,8 +73,13 @@ interface ChatPaneProps {
   onStop: () => void;
   onExpandSidebar: () => void;
   onToggleInspector: () => void;
-  onOpenFolderDialog: () => void;
+  onNewProject: () => void;
+  pickingProject?: boolean;
+  greetingSeed?: number;
+  onOpenGeneratedFile: (file: GeneratedFileRecord) => void;
   onOpenSettings: () => void;
+  onSelectModel?: (providerId: string, modelId: string) => Promise<void> | void;
+  onRefreshModels?: () => Promise<void> | void;
 }
 
 const TOOL_LABELS: Record<string, string> = {
@@ -77,11 +93,20 @@ const TOOL_LABELS: Record<string, string> = {
   bash: "bash · 终端命令",
 };
 
-function renderToolCard(tc: ToolCallItem) {
+function ToolCard({ tc }: { tc: ToolCallItem }) {
   const isPython = tc.name === "execute_python" && typeof tc.args?.code === "string";
+  const [initialOpen] = useState(
+    () => tc.state === "input-available" || tc.state === "output-error"
+  );
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const open = manualOpen ?? (tc.state === "output-error" ? true : initialOpen);
+
+  const handleOpenChange = useCallback((nextOpen: boolean) => {
+    setManualOpen(nextOpen);
+  }, []);
 
   return (
-    <Tool key={tc.id} defaultOpen={tc.state === "input-available" || tc.state === "output-error"}>
+    <Tool open={open} onOpenChange={handleOpenChange}>
       <ToolHeader
         type="dynamic-tool"
         toolName={tc.name}
@@ -116,15 +141,80 @@ function renderToolCard(tc: ToolCallItem) {
   );
 }
 
-const QUICK_PROMPTS = [
-  "先概览当前目录的数据集，然后制定完整建模计划",
-  "对数据做缺失值、异常值与类别分布 EDA，保存高质量图表并登记产物",
-  "按防数据泄漏原则划分训练/测试集，建立 Baseline 并迭代优化记录到 experiment_log.jsonl",
-];
+const EMPTY_GREETINGS = [
+  "What data are we exploring today?",
+  "Ready to uncover the story in your data?",
+  "Drop a dataset, let's find the signal.",
+  "What hypothesis shall we test first?",
+  "Turn raw numbers into clear answers.",
+  "Got a messy CSV? Hand it over.",
+  "Where shall we start investigating?",
+  "Ready for a fresh experiment?",
+  "Bring a question, we'll build the proof.",
+  "Curious about a pattern? Let's dig in.",
+  "Which dataset is on the bench today?",
+  "Let's plot something illuminating.",
+  "What are we modeling today?",
+  "Start with a question, end with a chart.",
+  "Let's slice, test, and verify.",
+  "Numbers not adding up? Let's check.",
+  "Time to test a bold hypothesis.",
+  "What should PiLab analyze next?",
+  "From raw tables to real insight.",
+  "Ready to explore a new angle?",
+  "Let's see what the data reveals.",
+  "What puzzle are we solving today?",
+  "Load a table, let's get curious.",
+  "Ready when you are — ask anything.",
+] as const;
+
+function buildShuffledGreetingIndices(
+  length: number,
+  avoidNext: number | null
+): number[] {
+  const indices = Array.from({ length }, (_, idx) => idx);
+  for (let i = indices.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [indices[i], indices[j]] = [indices[j], indices[i]];
+  }
+  // Pop occurs from the end of the array; ensure it never repeats the previous greeting
+  if (length > 1 && avoidNext !== null && indices[length - 1] === avoidNext) {
+    const swapIdx = Math.floor(Math.random() * (length - 1));
+    [indices[length - 1], indices[swapIdx]] = [
+      indices[swapIdx],
+      indices[length - 1],
+    ];
+  }
+  return indices;
+}
+
+function getGeneratedFileIcon(file: GeneratedFileRecord) {
+  if (
+    file.kind === "figure" ||
+    /\.(png|jpe?g|gif|svg|webp|bmp)$/i.test(file.path)
+  ) {
+    return ImageIcon;
+  }
+  if (
+    file.kind === "data" ||
+    /\.(csv|tsv|xlsx|xls|parquet)$/i.test(file.path)
+  ) {
+    return FileSpreadsheet;
+  }
+  if (
+    file.kind === "code" ||
+    /\.(py|js|ts|tsx|jsx|json|jsonl|yaml|yml|sh|sql)$/i.test(file.path)
+  ) {
+    return FileCode2;
+  }
+  return FileText;
+}
 
 export function ChatPane({
   session,
   health,
+  providersState,
+  modelsLoading,
   isStreaming,
   sidebarCollapsed,
   inspectorOpen,
@@ -137,12 +227,49 @@ export function ChatPane({
   onStop,
   onExpandSidebar,
   onToggleInspector,
-  onOpenFolderDialog,
+  onNewProject,
+  pickingProject,
+  greetingSeed = 0,
+  onOpenGeneratedFile,
   onOpenSettings,
+  onSelectModel,
+  onRefreshModels,
 }: ChatPaneProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const greetingBagRef = useRef<number[]>([]);
+  const lastGreetingIdxRef = useRef<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [greeting, setGreeting] = useState<string | null>(null);
+
+  const isEmptyConversation = !session || session.messages.length === 0;
+  const emptyGreetingKey = isEmptyConversation
+    ? `${session?.id ?? "__no_session__"}::${greetingSeed}`
+    : null;
+
+  useEffect(() => {
+    if (emptyGreetingKey === null) return;
+    const frameId = window.requestAnimationFrame(() => {
+      if (greetingBagRef.current.length === 0) {
+        greetingBagRef.current = buildShuffledGreetingIndices(
+          EMPTY_GREETINGS.length,
+          lastGreetingIdxRef.current
+        );
+      }
+      const next = greetingBagRef.current.pop();
+      if (next !== undefined) {
+        lastGreetingIdxRef.current = next;
+        setGreeting(EMPTY_GREETINGS[next]);
+      }
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [emptyGreetingKey]);
+
+  useEffect(() => {
+    if (greetingSeed > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [greetingSeed]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -167,10 +294,6 @@ export function ChatPane({
     },
     [onAddFiles]
   );
-
-  const tokenText = session.metrics
-    ? `${(session.metrics.tokens.total / 1000).toFixed(1)}k tokens · ${(session.metrics.durationMs / 1000).toFixed(1)}s`
-    : "就绪 · Python Kernel 懒加载";
 
   return (
     <section
@@ -200,31 +323,36 @@ export function ChatPane({
           )}
           <button
             type="button"
-            onClick={onOpenFolderDialog}
-            className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
-            title={session.workspaceDir}
+            onClick={onNewProject}
+            disabled={pickingProject}
+            className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+            title={session?.workspaceDir ?? "新建项目并选择本地数据工作区目录"}
           >
             <FolderOpen className="size-3.5 shrink-0" />
-            <span className="truncate max-w-[140px]">{session.workspaceName}</span>
+            <span className="truncate max-w-[140px]">
+              {session?.workspaceName ?? "临时会话"}
+            </span>
           </button>
           <span className="text-muted-foreground/40 text-xs">/</span>
           <h1 className="truncate text-xs font-medium text-foreground">
-            {session.title}
+            {session?.title ?? "新数据科学对话"}
           </h1>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <Badge
-            variant="outline"
-            className={cn(
-              "h-5 px-2 text-[10px] font-mono",
-              session.mode === "full"
-                ? "border-brand/40 text-brand bg-brand/10"
-                : "border-muted-foreground/30 text-muted-foreground"
-            )}
-          >
-            {session.mode.replace("-", " ").toUpperCase()}
-          </Badge>
+          {session && (
+            <Badge
+              variant="outline"
+              className={cn(
+                "h-5 px-2 text-[10px] font-mono",
+                session.mode === "full"
+                  ? "border-brand/40 text-brand bg-brand/10"
+                  : "border-muted-foreground/30 text-muted-foreground"
+              )}
+            >
+              {session.mode.replace("-", " ").toUpperCase()}
+            </Badge>
+          )}
 
           <Tooltip>
             <TooltipTrigger
@@ -258,45 +386,31 @@ export function ChatPane({
             <FileSpreadsheet className="size-10 text-brand" />
             <p className="text-sm font-medium">松开即可上传 CSV / Excel 数据集</p>
             <p className="text-xs text-muted-foreground">
-              文件将直接写入当前工作区：{session.workspaceDir}
+              {session?.workspaceDir
+                ? `文件将直接写入当前工作区：${session.workspaceDir}`
+                : "松开后将自动创建新会话并上传数据集"}
             </p>
           </div>
         </div>
       )}
 
       {/* Streaming conversation feed powered by Vercel AI Elements */}
-      <Conversation className="flex-1 min-h-0">
-        <ConversationContent className="mx-auto w-full max-w-3xl gap-6 px-5 py-6">
-          {session.messages.length === 0 ? (
-            <ConversationEmptyState className="py-16">
-              <div className="flex size-12 items-center justify-center rounded-2xl bg-brand/12 text-brand mb-2">
-                <Sparkles className="size-6" />
-              </div>
-              <h2 className="text-base font-semibold text-foreground">
-                开始新的数据科学分析任务
-              </h2>
-              <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
-                将 CSV / Excel 文件拖入此窗口，或直接分析当前本地目录（
-                <span className="font-mono text-foreground/80">
-                  {session.workspaceName}
-                </span>
-                ）中的数据集。PiLab 会自动规划步骤、在有状态 Python Kernel 中迭代建模并生成带图报告。
-              </p>
-              <div className="mt-4 grid w-full max-w-xl gap-2">
-                {QUICK_PROMPTS.map((q) => (
-                  <button
-                    key={q}
-                    type="button"
-                    onClick={() => onDraftChange(q)}
-                    className="rounded-xl border border-border bg-card/70 px-3.5 py-2.5 text-left text-xs text-foreground/85 hover:border-brand/50 hover:bg-accent/60 transition-colors"
-                  >
-                    {q}
-                  </button>
-                ))}
-              </div>
-            </ConversationEmptyState>
-          ) : (
-            session.messages.map((msg) => (
+      {isEmptyConversation ? (
+        <div className="flex flex-1 min-h-0 flex-col items-center justify-center px-6 pb-8 text-center">
+          <p
+            data-testid="empty-greeting"
+            className={cn(
+              "min-h-8 max-w-xl text-xl font-medium tracking-tight text-foreground/90 transition-opacity duration-300 sm:text-2xl",
+              greeting ? "opacity-100" : "opacity-0"
+            )}
+          >
+            {greeting ?? "\u00A0"}
+          </p>
+        </div>
+      ) : (
+        <Conversation className="flex-1 min-h-0">
+          <ConversationContent className="mx-auto w-full max-w-3xl gap-6 px-5 py-6">
+            {session.messages.map((msg) => (
               <Message key={msg.id} from={msg.role}>
                 {msg.role === "user" ? (
                   <MessageContent className="rounded-2xl border border-border/70 bg-secondary/90 px-4 py-3 text-sm leading-relaxed">
@@ -321,7 +435,6 @@ export function ChatPane({
                       <Reasoning
                         isStreaming={Boolean(msg.isReasoningStreaming)}
                         duration={msg.reasoningDurationSec}
-                        defaultOpen={Boolean(msg.isReasoningStreaming)}
                         className="mb-0"
                       >
                         <ReasoningTrigger
@@ -343,7 +456,9 @@ export function ChatPane({
 
                     {msg.toolCalls && msg.toolCalls.length > 0 && (
                       <div className="space-y-2">
-                        {msg.toolCalls.map((tc) => renderToolCard(tc))}
+                        {msg.toolCalls.map((tc) => (
+                          <ToolCard key={tc.id} tc={tc} />
+                        ))}
                       </div>
                     )}
 
@@ -354,17 +469,43 @@ export function ChatPane({
                         </MessageResponse>
                       </MessageContent>
                     )}
+
+                    {msg.generatedFiles && msg.generatedFiles.length > 0 && (
+                      <div
+                        className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-border/50 pt-2"
+                        data-testid="generated-files-links"
+                      >
+                        {msg.generatedFiles.map((file) => {
+                          const FileIcon = getGeneratedFileIcon(file);
+                          return (
+                            <button
+                              key={file.path}
+                              type="button"
+                              onClick={() => onOpenGeneratedFile(file)}
+                              title={file.path}
+                              className="group inline-flex max-w-full items-center gap-1.5 text-left text-xs text-brand hover:text-brand/85 hover:underline underline-offset-4 transition-colors cursor-pointer"
+                            >
+                              <FileIcon className="size-3.5 shrink-0 opacity-90" />
+                              <span className="truncate font-medium">
+                                {file.title || file.name}
+                              </span>
+                              <ArrowUpRight className="size-3 shrink-0 opacity-60 transition-opacity group-hover:opacity-100" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </Message>
-            ))
-          )}
-        </ConversationContent>
-        <ConversationScrollButton />
-      </Conversation>
+            ))}
+          </ConversationContent>
+          <ConversationScrollButton />
+        </Conversation>
+      )}
 
       {/* Floating rounded composer box inspired by Antigravity client */}
-      <div className="shrink-0 px-4 pb-3 pt-1">
+      <div className="shrink-0 px-4 pb-4 pt-1">
         <div className="mx-auto w-full max-w-3xl">
           <div className="rounded-2xl border border-input bg-card shadow-sm transition-colors focus-within:border-brand/60">
             {/* Pending file attachments */}
@@ -398,7 +539,7 @@ export function ChatPane({
               onChange={(e) => onDraftChange(e.target.value)}
               onKeyDown={handleKeyDown}
               rows={2}
-              placeholder="输入分析目标，或拖入 CSV / Excel 文件开始（Enter 发送，Shift+Enter 换行）..."
+              placeholder="Ask PiLab"
               className="w-full resize-none bg-transparent px-4 pt-3 pb-2 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
             />
 
@@ -434,18 +575,14 @@ export function ChatPane({
                   <TooltipContent>上传 CSV / Excel 数据集</TooltipContent>
                 </Tooltip>
 
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="inline-flex items-center gap-1 rounded-full bg-secondary/70 px-2.5 py-0.5 text-[11px] text-muted-foreground hover:bg-secondary hover:text-foreground transition-colors"
-                >
-                  <Sparkles className="size-3 text-brand" />
-                  {health?.status === "ok"
-                    ? health.hasConfiguredAuth && health.provider && health.model
-                      ? `${health.provider} / ${health.model}`
-                      : "Configure Provider..."
-                    : "PiLab Demo"}
-                </button>
+                <ModelSelectorPopover
+                  health={health}
+                  providersState={providersState}
+                  modelsLoading={modelsLoading}
+                  onSelectModel={onSelectModel}
+                  onRefreshModels={onRefreshModels}
+                  onOpenSettings={onOpenSettings}
+                />
               </div>
 
               <div className="flex items-center gap-2">
@@ -464,7 +601,10 @@ export function ChatPane({
                     type="button"
                     size="icon"
                     onClick={onSend}
-                    disabled={session.deletion === "pending" || (!draft.trim() && pendingFiles.length === 0)}
+                    disabled={
+                      session?.deletion === "pending" ||
+                      (!draft.trim() && pendingFiles.length === 0)
+                    }
                     className="size-8 rounded-full bg-brand text-brand-foreground hover:bg-brand/90 disabled:opacity-40"
                     aria-label="发送消息"
                   >
@@ -473,14 +613,6 @@ export function ChatPane({
                 )}
               </div>
             </div>
-          </div>
-
-          {/* Subtle footer telemetry bar like Antigravity */}
-          <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-muted-foreground/75">
-            <span className="font-mono">{tokenText}</span>
-            <span className="truncate max-w-[260px] font-mono">
-              {session.isDemo ? "示例会话（新建对话以连接真实后端）" : session.id}
-            </span>
           </div>
         </div>
       </div>

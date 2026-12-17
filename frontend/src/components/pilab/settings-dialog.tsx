@@ -1,15 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  CheckCircle2,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Loader2,
+  ChevronRight,
   PlugZap,
+  Plus,
   RefreshCw,
-  Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,7 +16,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   fetchProvidersState,
@@ -29,6 +24,11 @@ import {
 } from "@/lib/api";
 import type { ProviderConfigItem, ProvidersStateResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import {
+  SettingsProviderDetail,
+  type ProviderSavePayload,
+} from "./settings-provider-detail";
+import { SettingsProviderPopover } from "./settings-provider-popover";
 
 interface SettingsDialogProps {
   open: boolean;
@@ -38,24 +38,88 @@ interface SettingsDialogProps {
 
 const FALLBACK_PROVIDERS: ProviderConfigItem[] = [
   {
-    id: "opencode-go",
-    name: "OpenCode Go",
-    description: "Multi-model gateway (Claude, MiniMax, Qwen, GLM) via OpenCode Go API key",
+    id: "openai-codex",
+    name: "ChatGPT 订阅",
+    description: "OpenAI (ChatGPT Plus/Pro)",
     placeholder: "sk-...",
     configured: false,
     authSource: null,
+    supportsApiKey: false,
+    supportsOAuth: true,
+    models: [],
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic",
+    description: "Claude models via Anthropic API",
+    placeholder: "sk-ant-...",
+    configured: false,
+    authSource: null,
+    supportsApiKey: true,
+    supportsOAuth: true,
+    models: [],
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    description: "GPT and reasoning models via OpenAI API",
+    placeholder: "sk-...",
+    configured: false,
+    authSource: null,
+    supportsApiKey: true,
+    supportsOAuth: true,
+    models: [],
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    description: "Unified API across major model providers",
+    placeholder: "sk-or-...",
+    configured: false,
+    authSource: null,
+    supportsApiKey: true,
+    supportsOAuth: true,
+    models: [],
+  },
+  {
+    id: "google",
+    name: "Google",
+    description: "Gemini models via Google AI",
+    placeholder: "AIza...",
+    configured: false,
+    authSource: null,
+    supportsApiKey: true,
+    supportsOAuth: false,
+    models: [],
+  },
+  {
+    id: "opencode-go",
+    name: "OpenCode Go",
+    description: "Multi-model gateway via OpenCode Go API key",
+    placeholder: "sk-...",
+    configured: false,
+    authSource: null,
+    supportsApiKey: true,
+    supportsOAuth: false,
     models: [],
   },
   {
     id: "deepseek",
-    name: "DeepSeek (API)",
-    description: "Official DeepSeek API models with high cost efficiency",
+    name: "DeepSeek",
+    description: "Official DeepSeek API models",
     placeholder: "sk-...",
     configured: false,
     authSource: null,
+    supportsApiKey: true,
+    supportsOAuth: false,
     models: [],
   },
 ];
+
+type DetailSelection =
+  | { mode: "none" }
+  | { mode: "provider"; providerId: string }
+  | { mode: "custom" };
 
 export function SettingsDialog({
   open,
@@ -66,11 +130,13 @@ export function SettingsDialog({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [savingId, setSavingId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
-  const [apiKeys, setApiKeys] = useState<Record<string, string>>({});
-  const [selectedModels, setSelectedModels] = useState<Record<string, string>>({});
-  const [showKey, setShowKey] = useState<Record<string, boolean>>({});
+  const [detail, setDetail] = useState<DetailSelection>({ mode: "none" });
+  const [addPopoverOpen, setAddPopoverOpen] = useState(false);
+
+  const rightPanelRef = useRef<HTMLDivElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
 
   const loadProviders = useCallback(async () => {
     setLoading(true);
@@ -78,26 +144,11 @@ export function SettingsDialog({
     try {
       const resp = await fetchProvidersState();
       setData(resp);
-      setSelectedModels((prev) => {
-        const next = { ...prev };
-        for (const p of resp.providers) {
-          if (!next[p.id]) {
-            if (resp.defaultProvider === p.id && resp.defaultModel) {
-              next[p.id] = resp.defaultModel;
-            } else if (resp.activeProvider === p.id && resp.activeModel) {
-              next[p.id] = resp.activeModel;
-            } else if (p.models[0]) {
-              next[p.id] = p.models[0].id;
-            }
-          }
-        }
-        return next;
-      });
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : "Unable to reach PiLab backend (http://127.0.0.1:3001)."
+          : "无法连接 PiLab 后端服务 (http://127.0.0.1:3001)。"
       );
     } finally {
       setLoading(false);
@@ -107,98 +158,109 @@ export function SettingsDialog({
   useEffect(() => {
     if (open) {
       setStatusMsg(null);
+      setErrorMsg(null);
+      setDetail({ mode: "none" });
+      setAddPopoverOpen(false);
       loadProviders();
     }
   }, [open, loadProviders]);
 
-  const handleSave = async (provider: ProviderConfigItem) => {
-    const keyVal = (apiKeys[provider.id] ?? "").trim();
-    const modelId = selectedModels[provider.id] || provider.models[0]?.id;
+  const providers = data?.providers ?? FALLBACK_PROVIDERS;
 
-    if (!keyVal && !provider.configured) {
-      setErrorMsg(`Please enter an API key for ${provider.name}.`);
-      return;
-    }
+  const configuredProviders = useMemo(
+    () => providers.filter((p) => p.configured),
+    [providers]
+  );
 
-    setSavingId(provider.id);
+  const selectedProvider = useMemo(() => {
+    if (detail.mode !== "provider") return null;
+    return providers.find((p) => p.id === detail.providerId) ?? null;
+  }, [detail, providers]);
+
+  const handleSaveProvider = async (payload: ProviderSavePayload) => {
+    setSaving(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const updated = await saveProviderConfig({
-        providerId: provider.id,
-        ...(keyVal ? { apiKey: keyVal } : {}),
-        ...(modelId ? { modelId } : {}),
-        setAsDefault: true,
-      });
+      const updated = await saveProviderConfig(payload);
       setData(updated);
-      setApiKeys((prev) => ({ ...prev, [provider.id]: "" }));
       setStatusMsg(
-        `Saved to Pi native config & activated ${updated.activeProvider}/${updated.activeModel}.`
+        updated.activeProvider && updated.activeModel
+          ? `已保存并启用 ${updated.activeProvider} / ${updated.activeModel}`
+          : "提供商配置已保存。"
       );
+      setDetail({ mode: "none" });
       onUpdated?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingId(null);
+      setSaving(false);
     }
   };
 
-  const handleDisconnect = async (provider: ProviderConfigItem) => {
-    setSavingId(provider.id);
+  const handleDisconnectProvider = async (provider: ProviderConfigItem) => {
+    setSaving(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
       const updated = await removeProviderCredential(provider.id);
       setData(updated);
-      setStatusMsg(`Disconnected ${provider.name} from auth.json.`);
+      setStatusMsg(`已断开 ${provider.name}。`);
+      setDetail({ mode: "none" });
       onUpdated?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingId(null);
+      setSaving(false);
     }
   };
 
-  const providers = data?.providers ?? FALLBACK_PROVIDERS;
+  const getDefaultModelForProvider = (provider: ProviderConfigItem | null) => {
+    if (!provider) return "";
+    if (data?.defaultProvider === provider.id && data.defaultModel) {
+      return data.defaultModel;
+    }
+    if (data?.activeProvider === provider.id && data.activeModel) {
+      return data.activeModel;
+    }
+    return provider.models[0]?.id ?? "";
+  };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-2xl p-0 gap-0 overflow-hidden">
         <div className="flex h-[540px] max-h-[82vh]">
           {/* Left Settings Navigation */}
-          <div className="w-44 shrink-0 border-r border-border bg-sidebar p-3 flex flex-col justify-between">
+          <div className="w-44 shrink-0 border-r border-border bg-sidebar p-3 flex flex-col">
             <div className="space-y-1">
               <p className="px-2.5 pb-2 pt-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Settings
+                设置
               </p>
               <button
                 type="button"
-                className="flex w-full items-center gap-2 rounded-lg bg-sidebar-accent px-2.5 py-2 text-xs font-medium text-sidebar-accent-foreground"
+                onClick={() => {
+                  setDetail({ mode: "none" });
+                  setAddPopoverOpen(false);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg bg-sidebar-accent px-2.5 py-2 text-xs font-medium text-sidebar-accent-foreground cursor-pointer"
               >
                 <PlugZap className="size-3.5 text-brand" />
-                <span>Providers</span>
+                <span>提供商</span>
               </button>
-            </div>
-
-            <div className="px-2 text-[10px] leading-relaxed text-muted-foreground/75">
-              <p className="font-medium text-muted-foreground">Pi Native Store</p>
-              <p className="mt-0.5 font-mono break-all">
-                ~/.pilab/agent/auth.json
-              </p>
-              <p className="font-mono break-all">
-                ~/.pilab/agent/settings.json
-              </p>
             </div>
           </div>
 
           {/* Right Settings Content */}
-          <div className="flex flex-1 min-w-0 flex-col bg-background">
+          <div
+            ref={rightPanelRef}
+            className="relative flex flex-1 min-w-0 flex-col bg-background"
+          >
             <DialogHeader className="border-b border-border px-5 py-4 text-left">
               <div className="flex items-center justify-between pr-6">
                 <div>
-                  <DialogTitle className="text-base">Providers</DialogTitle>
+                  <DialogTitle className="text-base">提供商</DialogTitle>
                   <DialogDescription className="text-xs mt-0.5">
-                    Configure API keys and default models stored natively by Pi.
+                    管理已接入的模型提供商与默认模型配置。
                   </DialogDescription>
                 </div>
                 <Button
@@ -208,7 +270,7 @@ export function SettingsDialog({
                   className="size-7 text-muted-foreground"
                   onClick={loadProviders}
                   disabled={loading}
-                  aria-label="Refresh providers"
+                  aria-label="刷新提供商列表"
                 >
                   <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
                 </Button>
@@ -218,24 +280,24 @@ export function SettingsDialog({
             <ScrollArea className="flex-1 min-h-0">
               <div className="p-5 space-y-4">
                 {/* Active model summary banner */}
-                <div className="flex items-center justify-between rounded-xl border border-border bg-card px-3.5 py-2.5 text-xs">
-                  <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5 text-xs">
+                  <div className="flex min-w-0 items-center gap-2">
                     <span
                       className={cn(
-                        "size-2 rounded-full",
+                        "size-2 shrink-0 rounded-full",
                         data?.hasConfiguredAuth ? "bg-emerald-500" : "bg-amber-500"
                       )}
                     />
-                    <span className="text-muted-foreground">Active Model:</span>
-                    <span className="font-mono font-medium text-foreground">
+                    <span className="shrink-0 text-muted-foreground">当前模型：</span>
+                    <span className="truncate font-mono font-medium text-foreground">
                       {data?.activeProvider && data?.activeModel
                         ? `${data.activeProvider} / ${data.activeModel}`
-                        : "Not configured"}
+                        : "未配置"}
                     </span>
                   </div>
-                  {data?.resolutionSource && data.resolutionSource !== "none" && (
-                    <Badge variant="secondary" className="font-mono text-[10px]">
-                      via {data.resolutionSource}
+                  {configuredProviders.length > 0 && (
+                    <Badge variant="secondary" className="shrink-0 text-[10px]">
+                      {configuredProviders.length} 个已接入
                     </Badge>
                   )}
                 </div>
@@ -252,174 +314,120 @@ export function SettingsDialog({
                   </div>
                 )}
 
-                {/* Curated Provider Cards */}
-                <div className="space-y-3.5">
-                  {providers.map((provider) => {
-                    const isActive = data?.activeProvider === provider.id && provider.configured;
-                    const isSaving = savingId === provider.id;
-                    const currentModel =
-                      selectedModels[provider.id] ?? provider.models[0]?.id ?? "";
+                {detail.mode === "none" ? (
+                  <div className="space-y-2.5">
+                    <h3 className="text-sm font-medium text-foreground">提供商</h3>
 
-                    return (
-                      <div
-                        key={provider.id}
+                    {/* Clean rounded Providers card matching reference design */}
+                    <div className="rounded-xl border border-border bg-card divide-y divide-border overflow-hidden">
+                      {configuredProviders.map((provider) => {
+                        const isActive = data?.activeProvider === provider.id;
+                        const displayLabel = provider.accountLabel
+                          ? `${provider.name} (${provider.accountLabel})`
+                          : provider.name;
+
+                        return (
+                          <button
+                            key={provider.id}
+                            type="button"
+                            onClick={() => {
+                              setErrorMsg(null);
+                              setStatusMsg(null);
+                              setAddPopoverOpen(false);
+                              setDetail({
+                                mode: "provider",
+                                providerId: provider.id,
+                              });
+                            }}
+                            className="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left transition-colors hover:bg-muted/60 cursor-pointer"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="truncate text-sm text-foreground">
+                                {displayLabel}
+                              </span>
+                              {isActive && (
+                                <span className="shrink-0 rounded-full bg-brand/12 px-2 py-0.5 text-[10px] font-medium text-brand">
+                                  当前
+                                </span>
+                              )}
+                            </div>
+                            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+                          </button>
+                        );
+                      })}
+
+                      {/* + 添加提供商 row */}
+                      <button
+                        ref={addButtonRef}
+                        type="button"
+                        onClick={() => setAddPopoverOpen((prev) => !prev)}
+                        aria-expanded={addPopoverOpen}
+                        aria-haspopup="listbox"
                         className={cn(
-                          "rounded-xl border p-4 space-y-3 transition-colors",
-                          isActive
-                            ? "border-brand/50 bg-brand/5"
-                            : "border-border bg-card/70"
+                          "flex w-full items-center gap-2.5 px-4 py-3.5 text-left text-sm text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground cursor-pointer",
+                          addPopoverOpen && "bg-muted/50 text-foreground"
                         )}
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <h3 className="text-sm font-semibold">
-                                {provider.name}
-                              </h3>
-                              <span className="font-mono text-[10px] text-muted-foreground">
-                                {provider.id}
-                              </span>
-                            </div>
-                            <p className="mt-0.5 text-xs text-muted-foreground">
-                              {provider.description}
-                            </p>
-                          </div>
+                        <Plus className="size-4 shrink-0" />
+                        <span>添加提供商</span>
+                      </button>
+                    </div>
 
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {isActive && (
-                              <Badge className="bg-brand/15 text-brand border border-brand/30 text-[10px]">
-                                Active
-                              </Badge>
-                            )}
-                            {provider.configured ? (
-                              <Badge
-                                variant="secondary"
-                                className="gap-1 text-[10px] text-emerald-600 dark:text-emerald-400"
-                              >
-                                <CheckCircle2 className="size-3" />
-                                Connected
-                              </Badge>
-                            ) : (
-                              <Badge
-                                variant="outline"
-                                className="text-[10px] text-muted-foreground"
-                              >
-                                Not configured
-                              </Badge>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Model selector */}
-                        {provider.models.length > 0 && (
-                          <div className="space-y-1">
-                            <label className="text-[11px] font-medium text-muted-foreground">
-                              Model
-                            </label>
-                            <select
-                              value={currentModel}
-                              onChange={(e) =>
-                                setSelectedModels((prev) => ({
-                                  ...prev,
-                                  [provider.id]: e.target.value,
-                                }))
-                              }
-                              className="flex h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs font-mono text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-                            >
-                              {provider.models.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.id}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-
-                        {/* API Key input */}
-                        <div className="space-y-1">
-                          <label className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-                            <KeyRound className="size-3" />
-                            <span>
-                              API Key{" "}
-                              {provider.configured
-                                ? "(already stored — leave blank to keep)"
-                                : ""}
-                            </span>
-                          </label>
-                          <div className="flex items-center gap-2">
-                            <div className="relative flex-1">
-                              <Input
-                                type={showKey[provider.id] ? "text" : "password"}
-                                value={apiKeys[provider.id] ?? ""}
-                                onChange={(e) =>
-                                  setApiKeys((prev) => ({
-                                    ...prev,
-                                    [provider.id]: e.target.value,
-                                  }))
-                                }
-                                placeholder={
-                                  provider.configured
-                                    ? "•••••••••••••••• (stored in auth.json)"
-                                    : provider.placeholder
-                                }
-                                className="h-8 pr-8 font-mono text-xs"
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setShowKey((prev) => ({
-                                    ...prev,
-                                    [provider.id]: !prev[provider.id],
-                                  }))
-                                }
-                                className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                                aria-label="Toggle API key visibility"
-                              >
-                                {showKey[provider.id] ? (
-                                  <EyeOff className="size-3.5" />
-                                ) : (
-                                  <Eye className="size-3.5" />
-                                )}
-                              </button>
-                            </div>
-
-                            <Button
-                              type="button"
-                              size="sm"
-                              disabled={isSaving || !data}
-                              onClick={() => handleSave(provider)}
-                              className="h-8 bg-brand px-3 text-xs text-brand-foreground hover:bg-brand/90"
-                            >
-                              {isSaving ? (
-                                <Loader2 className="size-3.5 animate-spin" />
-                              ) : provider.configured && !(apiKeys[provider.id] ?? "").trim() ? (
-                                "Set Default"
-                              ) : (
-                                "Save & Activate"
-                              )}
-                            </Button>
-
-                            {provider.configured && (
-                              <Button
-                                type="button"
-                                size="icon"
-                                variant="ghost"
-                                disabled={isSaving}
-                                onClick={() => handleDisconnect(provider)}
-                                className="size-8 text-muted-foreground hover:text-destructive"
-                                title={`Disconnect ${provider.name}`}
-                              >
-                                <Trash2 className="size-3.5" />
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                    {configuredProviders.length === 0 && !loading && (
+                      <p className="px-1 text-xs text-muted-foreground">
+                        暂未接入任何模型提供商，点击上方「添加提供商」选择并配置 API Key 或自定义端点。
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <SettingsProviderDetail
+                    key={
+                      detail.mode === "custom"
+                        ? "custom-new"
+                        : selectedProvider?.id ?? detail.providerId
+                    }
+                    provider={detail.mode === "custom" ? null : selectedProvider}
+                    isActiveProvider={
+                      detail.mode === "provider" &&
+                      data?.activeProvider === detail.providerId
+                    }
+                    defaultModelId={
+                      detail.mode === "provider"
+                        ? getDefaultModelForProvider(selectedProvider)
+                        : ""
+                    }
+                    saving={saving}
+                    backendReady={Boolean(data)}
+                    onBack={() => {
+                      setErrorMsg(null);
+                      setDetail({ mode: "none" });
+                    }}
+                    onSave={handleSaveProvider}
+                    onDisconnect={handleDisconnectProvider}
+                    onRefresh={loadProviders}
+                  />
+                )}
               </div>
             </ScrollArea>
+
+            {/* Floating searchable Add Provider popover */}
+            <SettingsProviderPopover
+              open={addPopoverOpen && detail.mode === "none"}
+              providers={providers}
+              triggerRef={addButtonRef}
+              containerRef={rightPanelRef}
+              onSelectProvider={(provider) => {
+                setErrorMsg(null);
+                setStatusMsg(null);
+                setDetail({ mode: "provider", providerId: provider.id });
+              }}
+              onSelectCustom={() => {
+                setErrorMsg(null);
+                setStatusMsg(null);
+                setDetail({ mode: "custom" });
+              }}
+              onClose={() => setAddPopoverOpen(false)}
+            />
           </div>
         </div>
       </DialogContent>
