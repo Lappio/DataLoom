@@ -11,7 +11,7 @@ import {
 } from "./agent.js";
 import { loadConfig, type PiLabConfig, resolveSafeWorkspacePath, validateSessionId } from "./config.js";
 import { PiLabApplication } from "./core/application.js";
-import { pickLocalDirectory } from "./core/directory-picker.js";
+import { pickLocalDirectory, type PickDirectoryResult } from "./core/directory-picker.js";
 import { stateDirectory } from "./core/session-context.js";
 import { WebSessions } from "./core/web-sessions.js";
 import { loadArtifacts } from "./tools/register_artifact.js";
@@ -106,6 +106,7 @@ function readJsonlIfExists(filePath: string): unknown[] {
 
 export interface BackendServerOptions {
   pickDirectory?: typeof pickLocalDirectory;
+  createSession?: typeof createDataScienceSession;
 }
 
 export function createBackendServer(
@@ -114,6 +115,7 @@ export function createBackendServer(
 ) {
   const baseConfig = loadConfig(configOverrides);
   const pickDirectory = serverOptions.pickDirectory ?? pickLocalDirectory;
+  const createSession = serverOptions.createSession ?? createDataScienceSession;
   const agentDir = path.join(baseConfig.pilabHomeDir, "agent");
   fs.mkdirSync(agentDir, { recursive: true });
 
@@ -125,6 +127,7 @@ export function createBackendServer(
   const sessions = new Map<string, ActiveSessionEntry>();
   /** Remembers custom workspaceDir bindings per sessionId even before first prompt or after lookup. */
   const sessionWorkspaces = new Map<string, string>();
+  let inFlightPickDirectory: Promise<PickDirectoryResult> | null = null;
 
   async function inspectGlobalModelState() {
     const cfg = loadConfig(configOverrides);
@@ -285,8 +288,10 @@ export function createBackendServer(
         await entry.handle.setModel(provider, model, { forceRefresh });
       } catch {
         // Fallback: if the live runtime cannot adopt the new provider/credential in-place, drop it so next turn reopens cleanly.
-        await entry.handle.dispose();
-        sessions.delete(id);
+        if (sessions.get(id) === entry && !entry.busy && !closing.has(id)) {
+          sessions.delete(id);
+          await entry.handle.dispose();
+        }
       }
     }
   }
@@ -407,7 +412,7 @@ export function createBackendServer(
         : sessionWorkspaces.get(validId));
 
     const listeners = new Set<(ev: PiLabStreamEvent) => void>();
-    const created = createDataScienceSession({
+    const created = createSession({
       application,
       sessionId: validId,
       workspaceDir: effectiveWorkspaceDir,
@@ -487,9 +492,13 @@ export function createBackendServer(
       // 1b. System: native OS directory picker (Finder / File Explorer / zenity / kdialog)
       if (req.method === "POST" && pathname === "/api/system/pick-directory") {
         const body = await readJsonBody<{ prompt?: string }>(req);
-        const result = await pickDirectory({
-          prompt: typeof body.prompt === "string" ? body.prompt : undefined,
-        });
+        if (!inFlightPickDirectory) {
+          const prompt = typeof body.prompt === "string" ? body.prompt : undefined;
+          inFlightPickDirectory = pickDirectory({ prompt }).finally(() => {
+            inFlightPickDirectory = null;
+          });
+        }
+        const result = await inFlightPickDirectory;
         sendJson(res, 200, result);
         return;
       }
@@ -744,61 +753,75 @@ export function createBackendServer(
           sendJson(res, 409, { error: `Session "${sessionId}" is already processing a prompt.` });
           return;
         }
-
-        const explicitTarget =
-          body.provider?.trim() && body.model?.trim()
-            ? { provider: body.provider.trim(), model: body.model.trim(), forceRefresh: false }
-            : undefined;
-        const targetModel =
-          explicitTarget ??
-          entry.pendingModel ??
-          (desired ? { ...desired, forceRefresh: false } : undefined);
-        entry.pendingModel = undefined;
-
-        if (targetModel) {
-          const cur = entry.handle.resolvedModel;
-          if (
-            !cur ||
-            cur.provider !== targetModel.provider ||
-            cur.model !== targetModel.model ||
-            targetModel.forceRefresh
-          ) {
-            await entry.handle.setModel(targetModel.provider, targetModel.model, {
-              forceRefresh: targetModel.forceRefresh,
-            });
-          }
-        }
-
-        if (res.destroyed) return;
-        history.save(sessionId, entry.handle, prompt);
         entry.busy = true;
-        const disconnect = () => { if (!res.writableEnded) void entry.handle.abort(); };
-        res.once("close", disconnect);
-        res.writeHead(200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
-          Connection: "keep-alive",
-          "Access-Control-Allow-Origin": "*",
-        });
 
-        const sendSse = (ev: PiLabStreamEvent) => {
-          res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
-        };
+        let sseStarted = false;
+        let disconnect: (() => void) | undefined;
+        let sendSse: ((ev: PiLabStreamEvent) => void) | undefined;
 
-        entry.listeners.add(sendSse);
         try {
+          const explicitTarget =
+            body.provider?.trim() && body.model?.trim()
+              ? { provider: body.provider.trim(), model: body.model.trim(), forceRefresh: false }
+              : undefined;
+          const targetModel =
+            explicitTarget ??
+            entry.pendingModel ??
+            (desired ? { ...desired, forceRefresh: false } : undefined);
+          entry.pendingModel = undefined;
+
+          if (targetModel) {
+            const cur = entry.handle.resolvedModel;
+            if (
+              !cur ||
+              cur.provider !== targetModel.provider ||
+              cur.model !== targetModel.model ||
+              targetModel.forceRefresh
+            ) {
+              await entry.handle.setModel(targetModel.provider, targetModel.model, {
+                forceRefresh: targetModel.forceRefresh,
+              });
+            }
+          }
+
+          if (res.destroyed) return;
+          history.save(sessionId, entry.handle, prompt);
+          disconnect = () => { if (!res.writableEnded) void entry.handle.abort(); };
+          res.once("close", disconnect);
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+            "Access-Control-Allow-Origin": "*",
+          });
+          sseStarted = true;
+
+          sendSse = (ev: PiLabStreamEvent) => {
+            res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+          };
+
+          entry.listeners.add(sendSse);
           await entry.handle.runPrompt(prompt);
         } catch (err) {
-          sendSse({
-            type: "error",
-            message: err instanceof Error ? err.message : String(err),
-          });
+          if (sseStarted && sendSse) {
+            sendSse({
+              type: "error",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          } else {
+            throw err;
+          }
         } finally {
-          res.off("close", disconnect);
-          entry.listeners.delete(sendSse);
-          entry.busy = false;
-          await flushPendingModel(sessionId, entry);
-          res.end();
+          if (disconnect) res.off("close", disconnect);
+          if (sendSse) entry.listeners.delete(sendSse);
+          if (sseStarted && !res.writableEnded) {
+            res.end();
+          }
+          try {
+            await flushPendingModel(sessionId, entry);
+          } finally {
+            entry.busy = false;
+          }
         }
         return;
       }

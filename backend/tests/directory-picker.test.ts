@@ -13,6 +13,7 @@ import {
   type CommandRunError,
   type CommandRunner,
   DEFAULT_PICKER_TIMEOUT_MS,
+  escapePowerShellSingleQuoted,
   normalizePickedPath,
   pickLocalDirectory,
 } from "../src/core/directory-picker.js";
@@ -41,18 +42,29 @@ test("command builders generate expected platform arguments and escape prompts",
     'POSIX path of (choose folder with prompt "Pick \\"Data\\"\\\\Dir Now")',
   ]);
 
-  const win = buildWindowsPickerCommand("User's 项目");
+  const winPrompt = "User's \u2018smart\u2019 \u201Aquotes\u201B $(calc) 项目";
+  const win = buildWindowsPickerCommand(winPrompt);
   assert.equal(win.command, "powershell.exe");
   assert.equal(win.args[0], "-NoProfile");
   assert.equal(win.args[1], "-STA");
   assert.equal(win.args[2], "-Command");
   const script = win.args[3];
   assert.match(script, /System\.Windows\.Forms\.FolderBrowserDialog/);
-  assert.match(script, /UseDescriptionForTitle\s*=\s*\$true/);
+  assert.match(
+    script,
+    /if \(\$dialog\.PSObject\.Properties\['UseDescriptionForTitle'\]\) \{ \$dialog\.UseDescriptionForTitle = \$true \}/,
+  );
   assert.match(script, /\$owner\.TopMost\s*=\s*\$true/);
   assert.match(script, /ShowDialog\(\$owner\)/);
   assert.match(script, /\[System\.Text\.Encoding\]::UTF8/);
-  assert.match(script, /\$dialog\.Description\s*=\s*'User''s 项目'/);
+  assert.match(script, /\$dialog\.Description\s*=\s*\$env:PILAB_PICKER_PROMPT/);
+  assert.ok(!script.includes("$(calc)"));
+  assert.deepEqual(win.env, { PILAB_PICKER_PROMPT: winPrompt });
+
+  assert.equal(
+    escapePowerShellSingleQuoted("a'b\u2018c\u2019d\u201Ae\u201Bf"),
+    "a''b\u2018\u2018c\u2019\u2019d\u201A\u201Ae\u201B\u201Bf",
+  );
 
   const linux = buildLinuxPickerCommands();
   assert.equal(linux.length, 2);
@@ -143,10 +155,12 @@ test("pickLocalDirectory macOS success, root, cancel, and invalid path", async (
 test("pickLocalDirectory Windows success, cancel, and missing PowerShell", async () => {
   const winOk = await pickLocalDirectory({
     platform: "win32",
-    runCommand: async (command, args) => {
+    prompt: "Pick \u2018Project\u2019 'Dir'",
+    runCommand: async (command, args, opts) => {
       assert.equal(command, "powershell.exe");
       assert.equal(args[0], "-NoProfile");
       assert.equal(args[1], "-STA");
+      assert.equal(opts.env?.PILAB_PICKER_PROMPT, "Pick \u2018Project\u2019 'Dir'");
       return { stdout: "D:\\Projects\\实验目录\\\r\n", stderr: "" };
     },
     validateDirectory: (p) => p === "D:\\Projects\\实验目录",
@@ -331,4 +345,66 @@ test("POST /api/system/pick-directory handles CORS, success, cancel, and unexpec
   const errRes = await fetch(`${base}/api/system/pick-directory`, { method: "POST" });
   assert.equal(errRes.status, 500);
   assert.deepEqual(await errRes.json(), { error: "unexpected picker crash" });
+});
+
+test("POST /api/system/pick-directory coalesces concurrent requests into a single dialog", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-picker-coalesce-"));
+  let invocations = 0;
+  let release!: () => void;
+  let started!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const backend = createBackendServer(
+    {
+      pilabHomeDir: path.join(root, "home"),
+      workspaceRoot: root,
+    },
+    {
+      pickDirectory: async () => {
+        invocations += 1;
+        if (invocations === 1) {
+          started();
+          await gate;
+        }
+        return { path: root, cancelled: false, supported: true };
+      },
+    },
+  );
+
+  backend.server.listen(0, "127.0.0.1");
+  await once(backend.server, "listening");
+  const base = `http://127.0.0.1:${(backend.server.address() as AddressInfo).port}`;
+
+  t.after(async () => {
+    release();
+    backend.server.close();
+    await backend.shutdownAll();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const req1 = fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  await startedPromise;
+  const req2 = fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  const req3 = fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  // Give req2 & req3 a moment to enter the handler while req1 is still in flight
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(invocations, 1);
+
+  release();
+  const [res1, res2, res3] = await Promise.all([req1, req2, req3]);
+  assert.equal(invocations, 1);
+  for (const res of [res1, res2, res3]) {
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { path: root, cancelled: false, supported: true });
+  }
+
+  // After completion, a subsequent request invokes pickDirectory again
+  const res4 = await fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  assert.equal(res4.status, 200);
+  assert.equal(invocations, 2);
 });

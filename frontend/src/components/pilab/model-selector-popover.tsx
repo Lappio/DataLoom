@@ -50,11 +50,21 @@ export function ModelSelectorPopover({
   const activeItemRef = useRef<HTMLButtonElement>(null);
 
   const activeProvider =
-    providersState?.activeProvider ??
-    (health?.hasConfiguredAuth ? health.provider : null);
+    providersState != null
+      ? providersState.hasConfiguredAuth
+        ? providersState.activeProvider
+        : null
+      : health?.hasConfiguredAuth
+        ? health.provider
+        : null;
   const activeModel =
-    providersState?.activeModel ??
-    (health?.hasConfiguredAuth ? health.model : null);
+    providersState != null
+      ? providersState.hasConfiguredAuth
+        ? providersState.activeModel
+        : null
+      : health?.hasConfiguredAuth
+        ? health.model
+        : null;
 
   const models = useMemo<SelectableModel[]>(() => {
     const items: SelectableModel[] = [];

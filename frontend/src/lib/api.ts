@@ -8,7 +8,6 @@ import type {
   PlanDocument,
   ProvidersStateResponse,
   RunMetricsSnapshot,
-  WorkspaceFileEntry,
 } from "./types";
 
 export const BACKEND_URL = (
@@ -194,25 +193,6 @@ export async function fetchSessionState(
   );
   if (!resp.ok) {
     throw new Error(`获取会话状态失败 (${resp.status})`);
-  }
-  return resp.json();
-}
-
-export async function fetchWorkspaceFiles(
-  sessionId: string,
-  workspaceDir?: string,
-  subPath = ""
-): Promise<{ workspaceDir: string; entries: WorkspaceFileEntry[] }> {
-  const qs = new URLSearchParams();
-  if (workspaceDir) qs.set("workspaceDir", workspaceDir);
-  if (subPath) qs.set("path", subPath);
-  const query = qs.toString() ? `?${qs.toString()}` : "";
-  const resp = await fetch(
-    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/workspace/files${query}`,
-    { cache: "no-store" }
-  );
-  if (!resp.ok) {
-    return { workspaceDir: workspaceDir ?? "", entries: [] };
   }
   return resp.json();
 }

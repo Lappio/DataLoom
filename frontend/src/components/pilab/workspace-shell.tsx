@@ -341,7 +341,6 @@ function createEmptySessionPlaceholder(mode: Profile): SessionRecord {
     experiments: [],
     metrics: null,
     reportMarkdown: null,
-    files: [],
     agentFiles: [],
   };
 }
@@ -367,10 +366,21 @@ export function PiLabWorkspace() {
   const streams = useRef(new Map<string, AbortController>());
   const creatingSessionRef = useRef(false);
   const pickingProjectRef = useRef(false);
+  const sessionsRef = useRef<SessionRecord[]>(sessions);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+
+  useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
 
   // Open local workspace folder dialog & Settings dialog
   const [folderDialogOpen, setFolderDialogOpen] = useState(false);
   const [folderInput, setFolderInput] = useState("");
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const activeSession =
@@ -429,7 +439,7 @@ export function PiLabWorkspace() {
             hour: "2-digit", minute: "2-digit",
           }),
           messages: [], plan: null, artifacts: [], experiments: [], metrics: null,
-          reportMarkdown: null, files: [], agentFiles: [],
+          reportMarkdown: null, agentFiles: [],
         })),
         ...prev,
       ]);
@@ -471,11 +481,21 @@ export function PiLabWorkspace() {
   }, [online]);
 
   const selectedProvider =
-    (providersState?.hasConfiguredAuth ? providersState.activeProvider : null) ??
-    (health?.hasConfiguredAuth ? health.provider : null);
+    providersState != null
+      ? providersState.hasConfiguredAuth
+        ? providersState.activeProvider
+        : null
+      : health?.hasConfiguredAuth
+        ? health.provider
+        : null;
   const selectedModel =
-    (providersState?.hasConfiguredAuth ? providersState.activeModel : null) ??
-    (health?.hasConfiguredAuth ? health.model : null);
+    providersState != null
+      ? providersState.hasConfiguredAuth
+        ? providersState.activeModel
+        : null
+      : health?.hasConfiguredAuth
+        ? health.model
+        : null;
   const selectedModelRef = useRef<{
     provider: string | null;
     model: string | null;
@@ -674,13 +694,13 @@ export function PiLabWorkspace() {
         experiments: [],
         metrics: null,
         reportMarkdown: null,
-        files: [],
         agentFiles: [],
       };
 
       setSessions((prev) => [newSession, ...prev]);
       setActiveSessionId(id);
       setSelectedFile(null);
+      setInspectorOpen(false);
     },
     [defaultMode]
   );
@@ -698,13 +718,24 @@ export function PiLabWorkspace() {
     if (pickingProjectRef.current) return;
     pickingProjectRef.current = true;
     setPickingProject(true);
+    setFolderError(null);
     try {
       const res = await pickLocalDirectory("选择工作目录");
       if (!res.cancelled && res.path) {
         await createNewSession(res.path);
-      } else if (!res.supported) {
+      } else if (!res.cancelled) {
+        setFolderError(
+          res.error || "未能打开系统文件夹选择器，请手动输入目录路径。"
+        );
         setFolderDialogOpen(true);
       }
+    } catch (err) {
+      setFolderError(
+        err instanceof Error && err.message
+          ? err.message
+          : "未能打开系统文件夹选择器，请手动输入目录路径。"
+      );
+      setFolderDialogOpen(true);
     } finally {
       pickingProjectRef.current = false;
       setPickingProject(false);
@@ -738,17 +769,17 @@ export function PiLabWorkspace() {
         updateSession(sessionId, (prev) => ({ ...prev, deletion: "failed" }));
         return;
       }
-      const next = sessions.find((s) => s.id !== sessionId && s.deletion !== "pending");
+      const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
+      const nextActive =
+        remaining.find((s) => s.deletion !== "pending")?.id ?? null;
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-      setActiveSessionId((current) => {
-        if (current === sessionId) {
-          setSelectedFile(null);
-          return next?.id ?? null;
-        }
-        return current;
-      });
+      if (activeSessionIdRef.current === sessionId) {
+        setActiveSessionId(nextActive);
+        setSelectedFile(null);
+        setInspectorOpen(false);
+      }
     },
-    [sessions, updateSession]
+    [updateSession]
   );
 
   const handleSend = useCallback(async () => {
@@ -795,7 +826,6 @@ export function PiLabWorkspace() {
           experiments: [],
           metrics: null,
           reportMarkdown: null,
-          files: [],
           agentFiles: [],
         };
         targetSession = createdSession;
@@ -1121,6 +1151,7 @@ export function PiLabWorkspace() {
           onSelectSession={(id) => {
             setActiveSessionId(id);
             setSelectedFile(null);
+            setInspectorOpen(false);
             const found = sessions.find((s) => s.id === id);
             if (found) {
               refreshSessionWorkspaceState(
@@ -1206,11 +1237,6 @@ export function PiLabWorkspace() {
                       );
                     }
                   }}
-                  onUseFileInPrompt={(filename) => {
-                    setDraft(
-                      `请概览 ${filename}，然后完成 EDA、防泄漏建模与带图分析报告。`
-                    );
-                  }}
                 />
               </ResizablePanel>
             </>
@@ -1219,7 +1245,13 @@ export function PiLabWorkspace() {
       </main>
 
       {/* Open Local Folder Dialog (Antigravity-style decoupled workspaceDir) */}
-      <Dialog open={folderDialogOpen} onOpenChange={setFolderDialogOpen}>
+      <Dialog
+        open={folderDialogOpen}
+        onOpenChange={(open) => {
+          setFolderDialogOpen(open);
+          if (!open) setFolderError(null);
+        }}
+      >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -1231,6 +1263,14 @@ export function PiLabWorkspace() {
               Agent 与 Python Kernel 将直接在该目录读写文件；留空则创建隔离的临时会话目录。
             </DialogDescription>
           </DialogHeader>
+          {folderError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {folderError}
+            </div>
+          )}
           <div className="py-2">
             <Input
               value={folderInput}
@@ -1240,6 +1280,7 @@ export function PiLabWorkspace() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   setFolderDialogOpen(false);
+                  setFolderError(null);
                   createNewSession(folderInput);
                 }
               }}
@@ -1248,7 +1289,10 @@ export function PiLabWorkspace() {
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => setFolderDialogOpen(false)}
+              onClick={() => {
+                setFolderDialogOpen(false);
+                setFolderError(null);
+              }}
             >
               取消
             </Button>
@@ -1256,6 +1300,7 @@ export function PiLabWorkspace() {
               className="bg-brand text-brand-foreground hover:bg-brand/90"
               onClick={() => {
                 setFolderDialogOpen(false);
+                setFolderError(null);
                 createNewSession(folderInput);
               }}
             >

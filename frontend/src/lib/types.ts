@@ -77,13 +77,6 @@ export interface RunMetricsSnapshot {
   estimatedCostUsd: number;
 }
 
-export interface WorkspaceFileEntry {
-  name: string;
-  path: string;
-  type: "file" | "directory";
-  size_bytes?: number;
-}
-
 export interface ToolCallItem {
   id: string;
   name: string;
@@ -136,14 +129,12 @@ export interface SessionRecord {
   workspaceName: string;
   mode: Profile;
   updatedAt: string;
-  isDemo?: boolean;
   messages: ChatMessage[];
   plan: PlanDocument | null;
   artifacts: ArtifactRecord[];
   experiments: ExperimentEntry[];
   metrics: RunMetricsSnapshot | null;
   reportMarkdown: string | null;
-  files: WorkspaceFileEntry[];
   agentFiles: GeneratedFileRecord[];
 }
 

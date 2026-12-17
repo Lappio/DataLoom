@@ -14,6 +14,7 @@ export interface PickDirectoryResult {
 export interface PickerCommand {
   command: string;
   args: string[];
+  env?: Record<string, string>;
 }
 
 export interface CommandRunResult {
@@ -32,7 +33,7 @@ export interface CommandRunError extends Error {
 export type CommandRunner = (
   command: string,
   args: string[],
-  options: { timeoutMs: number },
+  options: { timeoutMs: number; env?: Record<string, string> },
 ) => Promise<CommandRunResult>;
 
 export type DirectoryValidator = (dirPath: string) => boolean;
@@ -55,7 +56,7 @@ export function escapeAppleScriptString(value: string): string {
 }
 
 export function escapePowerShellSingleQuoted(value: string): string {
-  return value.replace(/'/g, "''");
+  return value.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&");
 }
 
 export function buildMacOsPickerCommand(prompt?: string): PickerCommand {
@@ -67,7 +68,7 @@ export function buildMacOsPickerCommand(prompt?: string): PickerCommand {
 }
 
 export function buildWindowsPickerCommand(prompt?: string): PickerCommand {
-  const safePrompt = escapePowerShellSingleQuoted(sanitizePrompt(prompt));
+  const safePrompt = sanitizePrompt(prompt);
   const script = [
     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
     "$OutputEncoding = [System.Text.Encoding]::UTF8",
@@ -77,8 +78,8 @@ export function buildWindowsPickerCommand(prompt?: string): PickerCommand {
     "$owner.ShowInTaskbar = $false",
     "$owner.WindowState = [System.Windows.Forms.FormWindowState]::Minimized",
     "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
-    `$dialog.Description = '${safePrompt}'`,
-    "$dialog.UseDescriptionForTitle = $true",
+    "$dialog.Description = $env:PILAB_PICKER_PROMPT",
+    "if ($dialog.PSObject.Properties['UseDescriptionForTitle']) { $dialog.UseDescriptionForTitle = $true }",
     "try {",
     "  $result = $dialog.ShowDialog($owner)",
     "  if ($result -eq [System.Windows.Forms.DialogResult]::OK) {",
@@ -93,6 +94,7 @@ export function buildWindowsPickerCommand(prompt?: string): PickerCommand {
   return {
     command: "powershell.exe",
     args: ["-NoProfile", "-STA", "-Command", script],
+    env: { PILAB_PICKER_PROMPT: safePrompt },
   };
 }
 
@@ -163,7 +165,7 @@ export function isLinuxDisplayUnavailableError(error: unknown): boolean {
 function defaultRunCommand(
   command: string,
   args: string[],
-  options: { timeoutMs: number },
+  options: { timeoutMs: number; env?: Record<string, string> },
 ): Promise<CommandRunResult> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -174,6 +176,7 @@ function defaultRunCommand(
         encoding: "utf8",
         windowsHide: true,
         maxBuffer: 1024 * 1024,
+        env: options.env ? { ...process.env, ...options.env } : process.env,
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -238,7 +241,10 @@ export async function pickLocalDirectory(
   if (platform === "darwin") {
     const cmd = buildMacOsPickerCommand(options.prompt);
     try {
-      const { stdout } = await runCommand(cmd.command, cmd.args, { timeoutMs });
+      const { stdout } = await runCommand(cmd.command, cmd.args, {
+        timeoutMs,
+        ...(cmd.env ? { env: cmd.env } : {}),
+      });
       return finalizePickedOutput(stdout, platform, validateDirectory);
     } catch (err) {
       if (isMacOsCancelError(err)) {
@@ -272,7 +278,10 @@ export async function pickLocalDirectory(
   if (platform === "win32") {
     const cmd = buildWindowsPickerCommand(options.prompt);
     try {
-      const { stdout } = await runCommand(cmd.command, cmd.args, { timeoutMs });
+      const { stdout } = await runCommand(cmd.command, cmd.args, {
+        timeoutMs,
+        ...(cmd.env ? { env: cmd.env } : {}),
+      });
       return finalizePickedOutput(stdout, platform, validateDirectory);
     } catch (err) {
       if (isCommandNotFoundError(err)) {
@@ -304,7 +313,10 @@ export async function pickLocalDirectory(
     const commands = buildLinuxPickerCommands(options.prompt);
     for (const cmd of commands) {
       try {
-        const { stdout } = await runCommand(cmd.command, cmd.args, { timeoutMs });
+        const { stdout } = await runCommand(cmd.command, cmd.args, {
+        timeoutMs,
+        ...(cmd.env ? { env: cmd.env } : {}),
+      });
         return finalizePickedOutput(stdout, platform, validateDirectory);
       } catch (err) {
         if (isCommandNotFoundError(err) || isLinuxDisplayUnavailableError(err)) {

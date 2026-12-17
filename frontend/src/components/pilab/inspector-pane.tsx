@@ -50,7 +50,6 @@ interface InspectorPaneProps {
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
   onRefresh: () => void;
-  onUseFileInPrompt: (filename: string) => void;
   selectedFile: GeneratedFileRecord | null;
   onSelectFile: (file: GeneratedFileRecord) => void;
   onClearSelectedFile: () => void;
@@ -199,7 +198,6 @@ export function InspectorPane({
   const needsRemoteTextFetch = Boolean(
     selectedFile &&
       (previewMode === "markdown" || previewMode === "text") &&
-      !session.isDemo &&
       session.id
   );
   const previewRequestKey =
@@ -292,7 +290,7 @@ export function InspectorPane({
       (a) => a.path === normalized || a.path.endsWith(`/${normalized}`)
     );
     if (matched?.previewUrl) return matched.previewUrl;
-    if (session.isDemo || !session.id) return "";
+    if (!session.id) return "";
     return getSessionFileUrl(session.id, normalized, effectiveWorkspaceDir);
   };
 
@@ -303,7 +301,7 @@ export function InspectorPane({
 
   const getSelectedFileUrl = (file: GeneratedFileRecord): string => {
     if (file.previewUrl) return file.previewUrl;
-    if (session.isDemo || !session.id) return "";
+    if (!session.id) return "";
     return getSessionFileUrl(session.id, file.path, effectiveWorkspaceDir);
   };
 
