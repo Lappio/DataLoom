@@ -14,7 +14,7 @@ Compute comprehensive metrics on the untouched hold-out test set (and compare ag
 - **Regression**: MAE, RMSE, $R^2$, MAPE (if target is strictly positive).
 
 ## 2. Mandatory Diagnostic Visualizations
-Save charts under `figures/` (dpi=120, `bbox_inches="tight"`) and, if enabled, register every chart with `register_artifact`:
+Save charts under `figures/` (`dpi=120`, `bbox_inches="tight"`, `layout="constrained"` for multi-panel plots, and at least 15% top/right headroom such as `ax.margins(y=0.15)` when annotating bars so labels never clip or overlap titles) and, if enabled, register every chart with `register_artifact`:
 - **Classification**:
   - `figures/05_confusion_matrix.png`: Annotated confusion matrix on the test set.
   - `figures/06_roc_curve.png` (binary) or per-class precision/recall bar chart (multiclass).

@@ -42,6 +42,7 @@ Follow these strict engineering guardrails to prevent data leakage and avoid rep
 ```
 - Before starting a new iteration, inspect `experiment_log.jsonl` so you never repeat previously tried configurations or re-hit resolved bugs after context compaction.
 
-## 4. Persist Best Model
-- Refit the winning pipeline on the full training set, serialize it to `models/best_model.joblib` using `joblib.dump`, and, if enabled, register it via `register_artifact` (`kind: "model"`).
-- Update `plan.md` via `update_plan` if enabled.
+## 4. Persist & Verify Best Model
+- **Modularize Custom Transformers**: Never serialize a `Pipeline` containing custom `BaseEstimator`/`TransformerMixin` classes or functions defined inline in `__main__` (kernel globals), as `joblib.load` will fail outside the live kernel. Put custom transformers in an importable workspace module (e.g., `src/transformers.py`), import them from that module (adding workspace root to `sys.path` if needed), and build the final `Pipeline` with the imported class — or use built-in scikit-learn transformers only.
+- **Save & Subprocess Verification**: Refit the winning pipeline on the full training set and serialize it to `models/best_model.joblib` using `joblib.dump`. Before registering, verify in a **clean Python subprocess** (outside the interactive kernel, with workspace root on `PYTHONPATH`) that `joblib.load("models/best_model.joblib")` succeeds and runs `.predict()` on a sample row without error.
+- If enabled, register the verified model via `register_artifact` (`kind: "model"`), and update `plan.md` via `update_plan`.

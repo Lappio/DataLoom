@@ -31,6 +31,8 @@ Run structured Python checks and report exact numbers:
   - `figures/04_correlation_heatmap.png`
 - Plotting standards:
   - Set clear titles, axis labels, and legends.
+  - Reserve top headroom whenever adding bar/point value annotations (e.g., `ax.margins(y=0.15)` or `ax.set_ylim(top=max_val * 1.15)`) so labels never collide with borders or subplot titles.
+  - Use `layout="constrained"` (or generous `wspace`/`hspace`) on multi-panel figures so adjacent axis labels and ticks never overlap.
   - Save with `plt.savefig("figures/...", dpi=120, bbox_inches="tight")` and call `plt.close()` to avoid figure overlap.
 - If the registration tool is enabled: After saving each meaningful chart, call `register_artifact` with `kind: "figure"`, its workspace-relative `path`, a concise `title`, and a 1-sentence `description` summarizing the insight.
 
