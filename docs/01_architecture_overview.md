@@ -1,6 +1,6 @@
 # PiLab 数据科学智能体：总体架构与核心设计思想
 
-> 本文档面向课程报告撰写与 PPT 汇报，系统提炼 PiLab 的设计动机、分层架构、Tool vs Skill 划分原则以及即插即用消融架构。
+> 适用于 PiLab 0.2.0。其他 Phase 文档保留早期实现背景，当前运行方式以本文与 README 为准。
 
 ---
 
@@ -36,7 +36,10 @@
 
 ### 2.4 核心抽象：`sessionId` 与 `workspaceDir` 正交解耦（统一全入口）
 将“会话隔离”与“文件目录”彻底拆为两个独立维度，并用 `~/.pilab/` 集中存放全局配置与认证状态，让源码仓库保持彻底干净：
-- **`sessionId`**：只负责 Jupyter Kernel 内存隔离、对话历史隔离与指标日志归档；
+- **`sessionId`**：来自 Pi SessionManager，标识原生对话和私有计划；
+- **`kernelId` 和 `generation`**：前者作为 Runtime 的 `session_id`，后者由 Jupyter 启动时分配，每次重启均改变；
+- **`runId`**：标识一次分析请求，指标只计算本次新增用量；
+- **`workspaceId`**：工作区的真实路径，多个会话可共享；
 - **`workspaceDir`**：只负责文件读写与 Python `os.getcwd()` 工作目录。
 
 | 入口形态 | `workspaceDir` 来源 | 体验效果 |
@@ -44,7 +47,7 @@
 | **本地 TUI (`pilab`)** | 默认取 `process.cwd()`（支持 `-w/--dir` 或 `--isolated`） | 和 Codex / Pi 一样，在哪敲就在哪干活 |
 | **Phase 4 网页前端 (`server.ts`)** | `POST /api/sessions { workspaceDir }` 选定本地目录；未传时回退默认临时会话目录 | 和 Antigravity 一样：既能打开本地数据项目，也能随手拖个 CSV 立即分析 |
 | **Phase 3 消融实验 (`cli.ts`)** | 显式传 `--dir evals/runs/group2_bare` 与 `--dir evals/runs/group3_full` | 两组实验物理隔离、互不污染 |
-| **全局配置 (`~/.pilab/`)** | 统一存放 `.env`、`agent/auth.json`、`runtime/`、`metrics/` | `PiLab/` 源码仓库保持彻底干净 |
+| **全局配置 (`~/.pilab/`)** | 统一存放 `agent/auth.json`、`runtime/`、`metrics/` | `PiLab/` 源码仓库保持彻底干净 |
 
 ---
 
@@ -58,7 +61,7 @@ flowchart TB
     end
 
     subgraph L2["2. 应用服务层 (Node.js + TS + Pi Coding Agent SDK)"]
-        Agent["agent.ts：Pi Session / 插件开关 / 指标采集"]
+        Agent["core/agent-factory.ts：统一创建 SDK Session，装配内部扩展"]
         SSE["server.ts：HTTP & SSE 流式事件推送"]
         CLI["cli.ts：命令行端到端运行入口"]
     end
@@ -73,8 +76,8 @@ flowchart TB
         KM["kernel_manager.py\n按 session_id 隔离多实例 Jupyter Kernel"]
     end
 
-    subgraph L5["5. 工作区与存储 (workspace/<session_id>/)"]
-        WS["原始数据 / plan.md / experiment_log.jsonl\nartifacts.json / figures/ / models/ / reports/"]
+    subgraph L5["5. 会话状态与项目存储"]
+        WS["项目数据 / experiment_log.jsonl\nartifacts.json / figures/ / models/ / reports/"]
     end
 
     L1 <-->|"HTTP / SSE"| L2
@@ -93,9 +96,42 @@ flowchart TB
 1. **`plan.md`（任务规划记忆）**：由 `update_plan` 工具维护结构化任务清单与状态（`pending` / `in_progress` / `completed` / `blocked`），既约束 Agent 不漏步，又直接驱动前端进度条渲染。
 2. **`experiment_log.jsonl`（跨轮实验记忆）**：由 `modeling/SKILL.md` 强制要求每次建模后追加一行 JSON（模型、特征、超参、CV 指标、问题备注），以极低 Token 成本防止上下文压缩后重复踩坑。
 
-### 4.2 零代码修改的三组对照消融架构
-通过环境变量/配置文件切换插件组合，**代码零改动**即可复现课程实验所需的 3 组对照：
-- **组 1（传统基线）**：手写标准 Python 脚本（零 API 成本性能下限）。
-- **组 2（裸奔版 Pi 消融组）**：`PILAB_ENABLE_CUSTOM_TOOLS=false` + `PILAB_ENABLE_SKILLS=false`（仅启用 Pi 内置工具）。
-- **组 3（完整版 Agent）**：全部 Tools + Skills + `plan.md` + `experiment_log.jsonl` 启用。
-- **零额外开销指标采集**：后端直接在事件订阅循环中统计总耗时、Token 消耗、工具调用次数、代码一次成功率与自主纠错次数，自动落盘 `run_metrics.json`。
+### 4.2 运行与恢复
+
+三个入口使用同一个工厂。Web 和批处理直接操作 AgentSession，TUI 由 InteractiveMode 维护 AgentSessionRuntime。Pi SDK 负责选择模型、会话历史和上下文压缩。PiLab 的内置扩展注册工具、监听生命周期、生成能力提示并记录指标。普通模式允许 `~/.pilab/skills/` 下的用户技能，正式实验仅加载内置技能。
+
+- **会话**：`~/.pilab/agent/sessions/` 保存原生历史。`~/.pilab/state/sessions/<id>/` 保存计划、内核绑定与 Web 最新指标。用原工作区和旧 ID 打开 0.1 会话时，尝试读取旧目录内最近的匹配历史。只在独占目录或旧指标标识相符时复制旧计划，不删除原文件。
+- **内核**：Web 后端共享一个按需启动的 Python 服务，CLI 和 TUI 各自申请空闲端口。连接已有服务可设置 `PILAB_RUNTIME_URL` 和 `PILAB_AUTO_START_RUNTIME=false`，应用退出只回收自己的内核。外部服务应同步升级至 0.2.0。
+- **切换**：新建、恢复、分叉和树导航都使用新内核；重载扩展保留同一内核。遇到代次变化，Runtime 拒绝执行依赖旧状态的请求并返回 `KernelReset`。需要重新加载数据。持久内核不提供权限沙箱。
+- **Web**：`GET /api/sessions?history=1` 列出已保存记录，`GET /api/sessions/:id/state?history=1` 返回当前分支的用户与助手文本。发送下一条消息时按 ID 恢复。断开 SSE 或 `POST /api/sessions/:id/abort` 会取消计算。`DELETE /api/sessions/:id` 关闭内核并移除侧栏记录，不删除项目或原生历史。
+- **归档**：`~/.pilab/metrics/<runId>/` 中的 `run_metrics.json`、`trajectory.jsonl` 是按次记录。旧版 CLI 工作目录的指标文件仍可读取。共享项目的 `artifacts.json` 按路径更新，记录最近登记的会话和运行 ID。多个任务应使用不同产物文件名；共享文件并不随会话隔离。
+
+<a id="experiment"></a>
+### 4.3 四组对照
+
+将已有的训练集与测试集放在清单旁，使用支持的模型与推理级别。例如 `experiment.json`：
+
+```json
+{
+  "provider": "deepseek",
+  "model": "deepseek-chat",
+  "thinkingLevel": "off",
+  "goal": "预测客户是否流失，在独立测试集报告 F1。",
+  "train": "train.csv",
+  "test": "test.csv",
+  "budgetSeconds": 600
+}
+```
+
+在仓库根目录运行，以下相对路径以 npm 脚本工作目录 `backend/` 为起点：
+
+```bash
+npm --prefix backend run cli -- --experiment ../experiment.json --dir runs/bare --bare
+npm --prefix backend run cli -- --experiment ../experiment.json --dir runs/tools --no-skills
+npm --prefix backend run cli -- --experiment ../experiment.json --dir runs/skills --no-tools
+npm --prefix backend run cli -- --experiment ../experiment.json --dir runs/full
+```
+
+每组需要空输出目录。CLI 复制指定的两份数据，检查模型和推理级别，按墙钟时间中止超时请求，并将有效清单保存到运行归档的 `experiment.json`。固定输入并不能保证模型遵守划分；仍需核查实际训练代码和结果。实验日志由 Agent 按提示追加，来源字段取决于实际执行。
+
+**指标口径**：`successRate` 为成功次数除以所有已完成的 bash 和 execute_python 调用数。`firstTrySuccessRate` 只统计每轮 Agent 首条代码调用；没有对应执行时返回 null。`selfCorrectionCount` 表示同一工具在本轮失败后再次成功的次数，不能据此认定两次调用解决了同一个问题。

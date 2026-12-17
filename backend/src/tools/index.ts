@@ -7,6 +7,9 @@ import { createUpdatePlanTool, type PlanDocument } from "./update_plan.js";
 
 export interface CustomToolsFactoryOptions {
   sessionId: string;
+  planDir?: string;
+  runId?: string;
+  kernelId?: string;
   sessionWorkspace: string;
   runtimeClient: PythonRuntimeClient;
   enableCustomTools: boolean;
@@ -29,21 +32,31 @@ export function buildCustomTools(options: CustomToolsFactoryOptions): ToolDefini
 
   const allTools: ToolDefinition<any, any, any>[] = [
     createExecutePythonTool({
-      sessionId: options.sessionId,
+      get sessionId() {
+        return options.kernelId ?? options.sessionId;
+      },
       sessionWorkspace: options.sessionWorkspace,
       runtimeClient: options.runtimeClient,
     }),
     createInspectDatasetTool({
-      sessionId: options.sessionId,
+      get sessionId() {
+        return options.kernelId ?? options.sessionId;
+      },
       sessionWorkspace: options.sessionWorkspace,
       runtimeClient: options.runtimeClient,
     }),
     createUpdatePlanTool({
-      sessionWorkspace: options.sessionWorkspace,
+      get sessionWorkspace() {
+        return options.planDir ?? options.sessionWorkspace;
+      },
       onPlanUpdate: options.onPlanUpdate,
     }),
     createRegisterArtifactTool({
       sessionWorkspace: options.sessionWorkspace,
+      sessionId: options.sessionId,
+      get runId() {
+        return options.runId;
+      },
       onArtifactRegistered: options.onArtifactRegistered,
     }),
   ];

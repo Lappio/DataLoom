@@ -1,6 +1,6 @@
 [project]
 name = "pilab-runtime"
-version = "0.1.0"
+version = "0.2.0"
 description = "Stateful Jupyter Kernel computation runtime for PiLab Data Science Agent"
 requires-python = ">=3.11"
 dependencies = [

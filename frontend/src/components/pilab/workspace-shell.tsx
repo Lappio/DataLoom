@@ -19,6 +19,8 @@ import {
 } from "@/components/ui/resizable";
 import {
   createBackendSession,
+  capabilities,
+  listSavedSessions,
   deleteBackendSession,
   fetchBackendHealth,
   fetchSessionState,
@@ -28,7 +30,7 @@ import {
   uploadSessionFile,
 } from "@/lib/api";
 import { createInitialDemoSessions } from "@/lib/demo-session";
-import type { BackendHealth, ChatMessage, SessionRecord } from "@/lib/types";
+import type { BackendHealth, ChatMessage, Profile, SessionRecord } from "@/lib/types";
 import { ChatPane } from "./chat-pane";
 import { InspectorPane, type InspectorTab } from "./inspector-pane";
 import { SessionSidebar } from "./session-sidebar";
@@ -51,7 +53,7 @@ export function PiLabWorkspace() {
   );
   const [activeSessionId, setActiveSessionId] = useState<string>("demo_telco_churn");
   const [theme, setTheme] = useState<"dark" | "light">("dark");
-  const [defaultMode, setDefaultMode] = useState<"full" | "bare">("full");
+  const [defaultMode, setDefaultMode] = useState<Profile>("full");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("report");
@@ -59,8 +61,7 @@ export function PiLabWorkspace() {
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
-  const [isStreaming, setIsStreaming] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
+  const streams = useRef(new Map<string, AbortController>());
 
   // Open local workspace folder dialog & Settings dialog
   const [folderDialogOpen, setFolderDialogOpen] = useState(false);
@@ -105,6 +106,28 @@ export function PiLabWorkspace() {
     };
   }, []);
 
+  const online = health?.status === "ok";
+  useEffect(() => {
+    if (!online) return;
+    let cancelled = false;
+    listSavedSessions().then(records => {
+      if (cancelled) return;
+      setSessions(prev => [
+        ...records.filter(item => !prev.some(s => s.id === item.sessionId)).map(item => ({
+          id: item.sessionId, title: item.title || "新数据科学对话",
+          workspaceDir: item.workspaceDir, workspaceName: basenameFromPath(item.workspaceDir) === item.sessionId ? "临时会话" : basenameFromPath(item.workspaceDir),
+          mode: item.mode, updatedAt: new Date(item.updatedAt).toLocaleTimeString("zh-CN", {
+            hour: "2-digit", minute: "2-digit",
+          }),
+          messages: [], plan: null, artifacts: [], experiments: [], metrics: null,
+          reportMarkdown: null, files: [],
+        })),
+        ...prev,
+      ]);
+    }).catch(() => { /* Keep local sessions available while reconnecting. */ });
+    return () => { cancelled = true; };
+  }, [online]);
+
   const updateSession = useCallback(
     (sessionId: string, updater: (prev: SessionRecord) => SessionRecord) => {
       setSessions((list) =>
@@ -115,16 +138,16 @@ export function PiLabWorkspace() {
   );
 
   const refreshSessionWorkspaceState = useCallback(
-    async (sessionId: string, workspaceDir?: string) => {
+    async (sessionId: string, workspaceDir?: string, history = false) => {
       try {
         const [state, filesResp] = await Promise.all([
-          fetchSessionState(sessionId, workspaceDir),
+          fetchSessionState(sessionId, workspaceDir, history),
           fetchWorkspaceFiles(sessionId, workspaceDir),
         ]);
 
         const reportArtifact = state.artifacts.find((a) => a.kind === "report");
         const reportPath = reportArtifact?.path ?? "reports/analysis_report.md";
-        const reportText = await fetchSessionTextFile(
+        const reportText = !reportArtifact && state.hasDefaultReport === false ? null : await fetchSessionTextFile(
           sessionId,
           reportPath,
           state.workspaceDir
@@ -133,7 +156,8 @@ export function PiLabWorkspace() {
         updateSession(sessionId, (prev) => ({
           ...prev,
           workspaceDir: state.workspaceDir || prev.workspaceDir,
-          plan: state.plan ?? prev.plan,
+          messages: prev.messages.length ? prev.messages : state.messages ?? prev.messages,
+          plan: state.plan,
           artifacts: state.artifacts.length > 0 ? state.artifacts : prev.artifacts,
           experiments:
             state.experiments.length > 0 ? state.experiments : prev.experiments,
@@ -159,8 +183,7 @@ export function PiLabWorkspace() {
         const created = await createBackendSession({
           sessionId: id,
           ...(resolvedDir ? { workspaceDir: resolvedDir } : {}),
-          enableCustomTools: mode === "full",
-          enableSkills: mode === "full",
+          ...capabilities(mode),
         });
         resolvedDir = created.workspaceDir;
         const listed = await fetchWorkspaceFiles(id, resolvedDir);
@@ -225,8 +248,7 @@ export function PiLabWorkspace() {
       try {
         const created = await createBackendSession({
           sessionId: id,
-          enableCustomTools: defaultMode === "full",
-          enableSkills: defaultMode === "full",
+          ...capabilities(defaultMode),
         });
         resolvedDir = created.workspaceDir;
       } catch {
@@ -310,8 +332,7 @@ export function PiLabWorkspace() {
     }));
 
     const controller = new AbortController();
-    abortRef.current = controller;
-    setIsStreaming(true);
+    streams.current.set(sid, controller);
 
     const reasoningStartRef = { ts: 0 };
 
@@ -323,8 +344,7 @@ export function PiLabWorkspace() {
           workspaceDir: targetSession.workspaceDir.startsWith("workspace/")
             ? undefined
             : targetSession.workspaceDir,
-          enableCustomTools: targetSession.mode === "full",
-          enableSkills: targetSession.mode === "full",
+          ...capabilities(targetSession.mode),
           signal: controller.signal,
         },
         (ev) => {
@@ -476,8 +496,7 @@ export function PiLabWorkspace() {
         ),
       }));
     } finally {
-      setIsStreaming(false);
-      abortRef.current = null;
+      streams.current.delete(sid);
     }
   }, [
     activeSession,
@@ -489,8 +508,8 @@ export function PiLabWorkspace() {
   ]);
 
   const handleStop = useCallback(() => {
-    abortRef.current?.abort();
-  }, []);
+    streams.current.get(activeSession.id)?.abort();
+  }, [activeSession.id]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -510,7 +529,8 @@ export function PiLabWorkspace() {
                 found.id,
                 found.workspaceDir.startsWith("workspace/")
                   ? undefined
-                  : found.workspaceDir
+                  : found.workspaceDir,
+                !found.messages.length
               );
             }
           }}
@@ -535,7 +555,7 @@ export function PiLabWorkspace() {
             <ChatPane
               session={activeSession}
               health={health}
-              isStreaming={isStreaming}
+              isStreaming={activeSession.messages.some(m => m.isStreaming)}
               sidebarCollapsed={sidebarCollapsed}
               inspectorOpen={inspectorOpen}
               pendingFiles={pendingFiles}
@@ -576,7 +596,7 @@ export function PiLabWorkspace() {
                   }}
                   onUseFileInPrompt={(filename) => {
                     setDraft(
-                      `请使用 inspect_dataset 概览 ${filename}，然后完成 EDA、防泄漏建模与带图分析报告。`
+                      `请概览 ${filename}，然后完成 EDA、防泄漏建模与带图分析报告。`
                     );
                   }}
                 />
@@ -612,15 +632,7 @@ export function PiLabWorkspace() {
                 }
               }}
             />
-            {/* Settings Modal (Providers: OpenCode Go, DeepSeek) */}
-      <SettingsDialog
-        open={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        onUpdated={() => {
-          fetchBackendHealth().then((h) => setHealth(h));
-        }}
-      />
-    </div>
+          </div>
           <DialogFooter>
             <Button
               variant="outline"

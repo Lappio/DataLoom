@@ -143,6 +143,8 @@ export function loadConfig(overrides: Partial<PiLabConfig> = {}): PiLabConfig {
     ? path.resolve(BACKEND_ROOT, workspaceEnv)
     : path.join(REPO_ROOT, "workspace");
 
+  // Port zero asks the managed runtime to reserve its own OS-assigned port.
+  const defaultPort = parseBool(process.env.PILAB_AUTO_START_RUNTIME, true) ? 0 : 8000;
   const pilabHomeDir = overrides.pilabHomeDir
     ? path.resolve(overrides.pilabHomeDir)
     : resolvePiLabHomeDir(workspaceRoot);
@@ -161,7 +163,7 @@ export function loadConfig(overrides: Partial<PiLabConfig> = {}): PiLabConfig {
     baseUrl,
     apiProtocol,
     thinkingLevel,
-    runtimeUrl: (overrides.runtimeUrl ?? process.env.PILAB_RUNTIME_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, ""),
+    runtimeUrl: (overrides.runtimeUrl ?? process.env.PILAB_RUNTIME_URL ?? "http://127.0.0.1:" + defaultPort).replace(/\/+$/, ""),
     pilabHomeDir,
     workspaceRoot,
     skillsDir,

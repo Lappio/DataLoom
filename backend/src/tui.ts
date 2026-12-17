@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { initTheme, InteractiveMode } from "@earendil-works/pi-coding-agent";
 import { createDataScienceInteractiveRuntime } from "./agent.js";
-import { loadConfig } from "./config.js";
+import { profile } from "./metrics.js";
+import { loadConfig, validateSessionId } from "./config.js";
 
 interface TuiCliOptions {
   dataset?: string;
@@ -32,7 +33,7 @@ function defaultSessionId(): string {
     pad(now.getMinutes()),
     pad(now.getSeconds()),
   ].join("");
-  return `tui_${stamp}`;
+  return "tui_" + stamp + "_" + process.pid;
 }
 
 export function parseTuiArgs(argv: string[]): TuiCliOptions {
@@ -132,7 +133,7 @@ Options:
   --isolated              Use isolated PiLab/workspace/<session_id> instead of current directory
   -d, --dataset <path>    Focus on a CSV/Excel file (referenced directly if inside cwd, else copied)
   -g, --goal <text>       Optional initial prompt to send automatically on TUI startup
-  -s, --session <id>      Custom session_id (default: tui_YYYYMMDD_HHMMSS)
+  -s, --session <id>      Custom session_id (default: tui_YYYYMMDD_HHMMSS_PID)
   --bare                  Ablation Group 2 mode: disable all 4 custom tools & 4 skills
   --no-tools              Disable custom tools only
   --no-skills             Disable domain SKILL.md files only
@@ -164,6 +165,7 @@ export async function runTui(argv: string[] = process.argv.slice(2)): Promise<vo
     return;
   }
 
+  validateSessionId(opts.sessionId);
   const enableCustomTools = !opts.bare && !opts.noTools;
   const enableSkills = !opts.bare && !opts.noSkills;
   const overrides = {
@@ -218,8 +220,7 @@ export async function runTui(argv: string[] = process.argv.slice(2)): Promise<vo
         : opts.goal
       : undefined;
 
-  const modeTag =
-    enableCustomTools && enableSkills ? "FULL" : !enableCustomTools && !enableSkills ? "BARE" : "CUSTOM";
+  const modeTag = profile(enableCustomTools, enableSkills).toUpperCase();
 
   const startupDiagnostics = [
     ...runtime.takeUnreportedDiagnostics(),

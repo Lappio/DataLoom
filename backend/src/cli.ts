@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createDataScienceSession } from "./agent.js";
-import { loadConfig } from "./config.js";
+import { readExperiment, stageExperiment } from "./core/experiment.js";
+import { profile } from "./metrics.js";
+import { loadConfig, validateSessionId } from "./config.js";
 import { loadArtifacts } from "./tools/register_artifact.js";
 
 export interface CliOptions {
   dataset?: string;
+  experiment?: string;
   goal: string;
   sessionId: string;
   dir?: string;
@@ -36,6 +39,11 @@ export function parseCliArgs(argv: string[]): CliOptions {
       case "--cwd":
       case "-w":
         opts.dir = next;
+        i++;
+        break;
+      case "--experiment":
+        if (!next || next.startsWith("-")) throw new Error("--experiment requires a JSON manifest");
+        opts.experiment = next;
         i++;
         break;
       case "--dataset":
@@ -121,17 +129,28 @@ async function main(): Promise<void> {
     return;
   }
 
+  validateSessionId(opts.sessionId);
+  const experiment = opts.experiment ? readExperiment(opts.experiment) : undefined;
+  if (experiment && (opts.dataset || opts.provider || opts.model ||
+      process.argv.some(arg => ["--goal", "-g", "--prompt", "-p"].includes(arg)))) {
+    throw new Error("Set dataset, provider, model and goal in the experiment manifest only.");
+  }
   const enableCustomTools = !opts.bare && !opts.noTools;
   const enableSkills = !opts.bare && !opts.noSkills;
-  const config = loadConfig({
+  const configOverrides = {
     ...(opts.provider ? { provider: opts.provider } : {}),
     ...(opts.model ? { model: opts.model } : {}),
     ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
-    enableCustomTools,
-    enableSkills,
-  });
+    ...(experiment && {
+      provider: experiment.provider, model: experiment.model, thinkingLevel: experiment.thinkingLevel,
+      enabledTools: [], enabledSkills: ["eda", "modeling", "evaluation", "reporting"],
+    }),
+    enableCustomTools, enableSkills,
+  };
+  const config = loadConfig(configOverrides);
 
-  const targetWorkspaceDir = opts.dir ? path.resolve(opts.dir) : undefined;
+  const targetWorkspaceDir = opts.dir ? path.resolve(opts.dir) :
+    experiment ? path.join(config.workspaceRoot, opts.sessionId) : undefined;
   const effectiveWorkspace =
     targetWorkspaceDir ?? path.join(config.workspaceRoot, opts.sessionId);
   fs.mkdirSync(effectiveWorkspace, { recursive: true });
@@ -158,13 +177,9 @@ async function main(): Promise<void> {
   const handle = await createDataScienceSession({
     sessionId: opts.sessionId,
     workspaceDir: targetWorkspaceDir,
-    configOverrides: {
-      ...(opts.provider ? { provider: opts.provider } : {}),
-      ...(opts.model ? { model: opts.model } : {}),
-      ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}),
-      enableCustomTools,
-      enableSkills,
-    },
+    configOverrides,
+    inMemorySession: Boolean(experiment),
+    experiment,
     onEvent(event) {
       switch (event.type) {
         case "session_ready":
@@ -212,7 +227,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    `[PiLab] Session=${opts.sessionId} | Workspace=${effectiveWorkspace} | Mode=${enableCustomTools && enableSkills ? "FULL" : !enableCustomTools && !enableSkills ? "BARE (Ablation)" : "CUSTOM"} | Model=${handle.resolvedModel.provider}/${handle.resolvedModel.model} (${handle.resolutionSource})`,
+    `[PiLab] Session=${opts.sessionId} | Workspace=${effectiveWorkspace} | Mode=${profile(enableCustomTools, enableSkills).toUpperCase()} | Model=${handle.resolvedModel.provider}/${handle.resolvedModel.model} (${handle.resolutionSource})`,
   );
 
   const userPrompt = datasetRelPath
@@ -220,18 +235,19 @@ async function main(): Promise<void> {
     : opts.goal;
 
   try {
-    const { metrics } = await handle.runPrompt(userPrompt);
+    const prompt = experiment ? stageExperiment(experiment, effectiveWorkspace) : userPrompt;
+    const { metrics } = await handle.runPrompt(prompt);
     const artifacts = loadArtifacts(handle.sessionWorkspace);
 
     console.log("\n\n================ PiLab Run Summary ================");
     console.log(`Session Workspace : ${handle.sessionWorkspace}`);
-    console.log(`Metrics Directory : ${handle.metricsDir}`);
+    console.log(`Run archive       : ${handle.metricsTracker.archiveDir}`);
     console.log(`Mode              : ${metrics.mode}`);
     console.log(`Duration          : ${(metrics.durationMs / 1000).toFixed(2)}s`);
     console.log(`Total Tool Calls  : ${metrics.totalToolCalls} (${JSON.stringify(metrics.toolCallsByName)})`);
     console.log(
       `Code Executions   : ${metrics.codeExecutions.succeeded}/${metrics.codeExecutions.total} succeeded ` +
-        `(rate=${(metrics.codeExecutions.firstTrySuccessRate * 100).toFixed(1)}%, self-corrections=${metrics.codeExecutions.selfCorrectionCount})`,
+        `(rate=${((metrics.codeExecutions.successRate ?? 0) * 100).toFixed(1)}%, self-corrections=${metrics.codeExecutions.selfCorrectionCount})`,
     );
     console.log(
       `Tokens            : input=${metrics.tokens.input}, output=${metrics.tokens.output}, total=${metrics.tokens.total} (est. $${metrics.estimatedCostUsd.toFixed(5)})`,

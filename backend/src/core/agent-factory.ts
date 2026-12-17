@@ -1,0 +1,257 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  createAgentSessionFromServices,
+  createAgentSessionRuntime,
+  createAgentSessionServices,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { loadConfig, validateSessionId, type PiLabConfig } from "../config.js";
+import { forwardEvent, type PiLabStreamEvent } from "../events.js";
+import { domainExtensions } from "../extensions/domain.js";
+import { profile } from "../metrics.js";
+import { createPiLabAuthExtension } from "../tui-auth-extension.js";
+import type { Experiment } from "./experiment.js";
+import { PiLabApplication } from "./application.js";
+import { createNativeModelRuntime, resolveModelAndRuntime, type ModelResolutionSource } from "./model-service.js";
+import { importLegacyState, resolveSessionPaths } from "./paths.js";
+import { discoverSkills, isolatedResources } from "./resources.js";
+import { SessionContext, stateDirectory } from "./session-context.js";
+
+export interface SessionOptions {
+  sessionId: string;
+  workspaceDir?: string;
+  metricsDir?: string;
+  configOverrides?: Partial<PiLabConfig>;
+  inMemorySession?: boolean;
+  onEvent?: (event: PiLabStreamEvent) => void;
+  datasetFilename?: string;
+  application?: PiLabApplication;
+  experiment?: Experiment;
+}
+
+async function openSession(cwd: string, dir: string, id: string, memory?: boolean) {
+  // PiLab 0.1 accepted trailing '-' and '_', which Pi disallows.
+  const nativeId = /[-_]$/.test(id) ? undefined : { id };
+  if (memory) return SessionManager.inMemory(cwd, nativeId);
+  const file = SessionManager.findById(cwd, id, dir);
+  if (file) return SessionManager.open(file, dir);
+  const legacy = path.join(dir, id);
+  if (fs.existsSync(legacy)) {
+    const [recent] = await SessionManager.list(cwd, legacy);
+    if (recent) return SessionManager.open(recent.path, dir);
+  }
+  return SessionManager.create(cwd, nativeId ? dir : legacy, nativeId);
+}
+
+export async function createPiLabAgent(options: SessionOptions, interactive: boolean) {
+  const { experiment } = options;
+  const id = validateSessionId(options.sessionId);
+  const config = loadConfig(options.configOverrides);
+  const app = options.application ?? new PiLabApplication(config);
+  const paths = resolveSessionPaths(config, id, {
+    workspaceDir: options.workspaceDir,
+    metricsDir: options.metricsDir,
+    archiveMetricsInHome: interactive,
+  });
+  const { agentDir, sessionHistoryDir, sessionWorkspace } = paths;
+  const manager = await openSession(sessionWorkspace, sessionHistoryDir, id, options.inMemorySession);
+  const emit = (event: PiLabStreamEvent) => options.onEvent?.(event);
+  const explicit = config.provider || config.model || config.baseUrl;
+  const override = explicit ? await resolveModelAndRuntime(config, agentDir) : undefined;
+  const modelRuntime = override?.modelRuntime ?? (await createNativeModelRuntime(agentDir));
+  let current!: SessionContext;
+  let source: ModelResolutionSource = "none";
+
+  const runtime = await createAgentSessionRuntime(
+    async ({ cwd, sessionManager, sessionStartEvent }) => {
+      const sessionId = validateSessionId(sessionManager.getSessionId());
+      const metricsDir = options.application
+        ? (options.metricsDir ?? stateDirectory(config.pilabHomeDir, sessionId))
+        : sessionManager === manager
+          ? paths.metricsDir
+          : path.join(config.pilabHomeDir, "metrics", sessionId);
+      const context = new SessionContext(config, sessionId, cwd, metricsDir, app.client);
+      const historyFile = sessionManager.getSessionFile();
+      if (
+        historyFile &&
+        path.dirname(historyFile) === path.join(sessionHistoryDir, id) &&
+        fs.existsSync(historyFile)
+      )
+        importLegacyState(cwd, id, context.stateDir, config.workspaceRoot);
+      const skills = discoverSkills(config, Boolean(options.experiment));
+      const { activeTools, factories } = domainExtensions(context, skills, emit);
+      const settingsManager = SettingsManager.create(cwd, agentDir);
+      if (interactive)
+        factories.push(
+          createPiLabAuthExtension({
+            modelRuntime,
+            settingsManager,
+            agentDir,
+            thinkingLevel: config.thinkingLevel,
+          }),
+        );
+      const services = await createAgentSessionServices({
+        cwd,
+        agentDir,
+        modelRuntime,
+        settingsManager,
+        resourceLoaderOptions: {
+          ...isolatedResources,
+          extensionFactories: factories,
+          skillsOverride: () => ({ skills, diagnostics: [] }),
+          appendSystemPrompt:
+            options.datasetFilename && manager === sessionManager
+              ? ["Target dataset: " + options.datasetFilename]
+              : [],
+        },
+      });
+      const created = await createAgentSessionFromServices({
+        services,
+        sessionManager,
+        sessionStartEvent,
+        tools: activeTools,
+        model: override?.model,
+        thinkingLevel:
+          options.configOverrides?.thinkingLevel ??
+          (process.env.PILAB_THINKING_LEVEL ? config.thinkingLevel : undefined),
+      });
+      const { session } = created;
+      if (
+        experiment &&
+        (session.thinkingLevel !== experiment.thinkingLevel ||
+          session.model?.provider !== experiment.provider ||
+          session.model.id !== experiment.model)
+      ) {
+        session.dispose();
+        throw new Error("The SDK could not honor the experiment model or thinking level.");
+      }
+      const model = session.model?.provider === "unknown" ? undefined : session.model;
+      source =
+        override?.resolutionSource ??
+        (!model
+          ? "none"
+          : model.provider === settingsManager.getDefaultProvider() &&
+              model.id === settingsManager.getDefaultModel()
+            ? "settings"
+            : "available");
+      context.bind(
+        session,
+        session.subscribe((event) => {
+          if (event.type === "agent_end") context.tracker.handleEvent(event);
+          forwardEvent(event, emit);
+        }),
+      );
+      current = context;
+      if (!interactive) await session.bindExtensions({});
+      if (interactive) context.save();
+      return { ...created, services, diagnostics: services.diagnostics };
+    },
+    { cwd: sessionWorkspace, agentDir, sessionManager: manager },
+  );
+
+  const mode = profile(config.enableCustomTools, config.enableSkills);
+  const activeSkills = () => runtime.session.resourceLoader.getSkills().skills.map((s) => s.name);
+  emit({
+    type: "session_ready",
+    sessionId: current.sessionId,
+    mode,
+    activeTools: runtime.session.getActiveToolNames(),
+    activeSkills: activeSkills(),
+  });
+
+  const hasAuth = () => {
+    const model = runtime.session.model;
+    return !!model && (override?.hasConfiguredAuth ?? modelRuntime.hasConfiguredAuth(model.provider));
+  };
+  const close = async () => {
+    try {
+      await runtime.dispose();
+      return await current.close();
+    } finally {
+      if (!options.application) await app.close();
+    }
+  };
+  let closing: ReturnType<typeof close> | undefined;
+  const cleanup = () => (closing ??= close());
+  return {
+    runtime,
+    config,
+    agentDir,
+    runtimeClient: app.client,
+    get session() {
+      return runtime.session;
+    },
+    get sessionId() {
+      return current.sessionId;
+    },
+    get sessionWorkspace() {
+      return current.cwd;
+    },
+    get kernelId() {
+      return current.kernelId;
+    },
+    get planDir() {
+      return current.planDir;
+    },
+    get metricsDir() {
+      return current.metricsDir;
+    },
+    get metricsTracker() {
+      return current.tracker;
+    },
+    get activeTools() {
+      return runtime.session.getActiveToolNames();
+    },
+    get activeSkills() {
+      return activeSkills();
+    },
+    get resolutionSource() {
+      return source;
+    },
+    get hasConfiguredAuth() {
+      return hasAuth();
+    },
+    get resolvedModel() {
+      const model = runtime.session.model;
+      return model && model.provider !== "unknown" ? { provider: model.provider, model: model.id } : null;
+    },
+    async runPrompt(prompt: string) {
+      if (!hasAuth()) throw new Error("No authenticated LLM provider configured. Open Settings → Providers.");
+      let timedOut = false;
+      const timer =
+        experiment &&
+        setTimeout(() => {
+          timedOut = true;
+          void runtime.session.abort();
+        }, experiment.budgetSeconds * 1000);
+      try {
+        await runtime.session.prompt(prompt);
+      } finally {
+        clearTimeout(timer);
+        if (experiment) {
+          current.save(true);
+          fs.writeFileSync(
+            path.join(current.tracker.archiveDir, "experiment.json"),
+            JSON.stringify({ ...experiment, mode, timedOut }, null, 2),
+          );
+        }
+      }
+      if (timedOut) throw new Error("Experiment time budget exceeded.");
+      const metrics = current.save(true);
+      const last = runtime.session.messages.at(-1);
+      if (last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted"))
+        throw new Error(last.errorMessage || last.stopReason);
+      const finalText = runtime.session.getLastAssistantText() ?? "";
+      emit({ type: "metrics", metrics });
+      emit({ type: "done", finalText, metrics });
+      return { finalText, metrics };
+    },
+    abort: () => runtime.session.abort(),
+    cleanup,
+    async dispose() {
+      await cleanup();
+    },
+  };
+}

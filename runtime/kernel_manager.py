@@ -7,6 +7,7 @@ import re
 import sys
 import threading
 import time
+from uuid import uuid4
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,6 +71,7 @@ class CapturedImage:
 @dataclass
 class ExecutionResult:
     session_id: str
+    generation: str
     status: Literal["ok", "error", "timeout"]
     execution_count: int | None = None
     stdout: str = ""
@@ -86,6 +88,7 @@ class ExecutionResult:
 @dataclass
 class SessionInfo:
     session_id: str
+    generation: str
     alive: bool
     workspace_dir: str
     created_at: str
@@ -101,6 +104,7 @@ class _KernelSession:
 
     def __init__(self, session_id: str, workspace_dir: Path, runtime_dir: Path) -> None:
         self.session_id = session_id
+        self.generation = ""
         self.workspace_dir = workspace_dir
         self.figures_dir = workspace_dir / "figures"
         self.runtime_dir = runtime_dir
@@ -153,13 +157,17 @@ class _KernelSession:
         km._kernel_spec = kernel_spec
         km.start_kernel(cwd=str(self.workspace_dir), env=env)
 
-        client = km.client()
-        client.start_channels()
-        client.wait_for_ready(timeout=startup_timeout)
-
         self.km = km
-        self.client = client
-        self._bootstrap()
+        try:
+            self.client = km.client()
+            self.client.start_channels()
+            self.client.wait_for_ready(timeout=startup_timeout)
+            self._bootstrap()
+            self.generation = uuid4().hex
+            self.execution_count = 0
+        except Exception:
+            self.shutdown()
+            raise
 
     def _bootstrap(self) -> None:
         """Configure headless inline matplotlib plotting and UTF-8 / CJK font fallbacks."""
@@ -302,6 +310,8 @@ class StatefulKernelManager:
                     runtime_dir=runtime_dir,
                 )
                 self._sessions[session_id] = session
+            elif workspace_dir and session.workspace_dir != Path(workspace_dir).resolve():
+                raise ValueError("Kernel already bound to a different workspace")
         return session
 
     def _ensure_started(self, session: _KernelSession) -> None:
@@ -360,6 +370,8 @@ class StatefulKernelManager:
         timeout: float = 60.0,
         include_image_base64: bool = False,
         workspace_dir: str | Path | None = None,
+        cancel: threading.Event | None = None,
+        expected_generation: str | None = None,
     ) -> ExecutionResult:
         """Execute Python code in the session's persistent kernel and capture outputs & figures."""
         session = self._get_or_create_session(session_id, workspace_dir=workspace_dir)
@@ -368,6 +380,12 @@ class StatefulKernelManager:
         with session.lock:
             self._ensure_started(session)
             assert session.client is not None and session.km is not None
+            if expected_generation and session.generation != expected_generation:
+                return ExecutionResult(session_id, session.generation, "error", error=ExecutionError(
+                    "KernelReset", "Kernel restarted. No code ran; reload data and rebuild variables.", []))
+            if cancel and cancel.is_set():
+                return ExecutionResult(session_id, session.generation, "error", error=ExecutionError(
+                    "Cancelled", "Cancelled before execution.", []))
 
             before_images = self._snapshot_images(session.workspace_dir)
             stdout_chunks: list[str] = []
@@ -383,16 +401,26 @@ class StatefulKernelManager:
             deadline = time.monotonic() + timeout
             inline_idx = 0
 
+            interrupted = False
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    status = "timeout"
-                    try:
-                        session.km.interrupt_kernel()
-                    except Exception:
-                        pass
-                    stderr_chunks.append(f"\nExecution timed out after {timeout:.1f}s.")
+                if interrupted and remaining <= 0:
+                    # User code can swallow KeyboardInterrupt. Never leave it running.
+                    session.km.shutdown_kernel(now=True)
+                    session.shutdown()
+                    stderr_chunks.append("Kernel stopped; in-memory variables lost.")
                     break
+                if not interrupted and (remaining <= 0 or (cancel and cancel.is_set())):
+                    interrupted = True
+                    status = "timeout" if remaining <= 0 else "error"
+                    error_obj = ExecutionError(
+                        "Timeout" if status == "timeout" else "Cancelled",
+                        f"Execution timed out after {timeout:.1f}s." if status == "timeout" else "Execution cancelled.",
+                        [],
+                    )
+                    session.km.interrupt_kernel()
+                    deadline = time.monotonic() + 2.0
+                    continue
 
                 try:
                     msg = session.client.get_iopub_msg(timeout=min(remaining, 0.5))
@@ -440,7 +468,7 @@ class StatefulKernelManager:
                         img_bytes = base64.b64decode(raw_b64)
                         count_tag = exec_count if exec_count is not None else session.execution_count + 1
                         ts_tag = int(time.time() * 1000)
-                        filename = f"plot_{count_tag}_{inline_idx}_{ts_tag}.png"
+                        filename = f"plot_{session.generation[:10]}_{count_tag}_{inline_idx}_{ts_tag}.png"
                         session.figures_dir.mkdir(parents=True, exist_ok=True)
                         out_path = (session.figures_dir / filename).resolve()
                         out_path.write_bytes(img_bytes)
@@ -457,7 +485,7 @@ class StatefulKernelManager:
                             )
                         )
 
-                elif msg_type == "error":
+                elif msg_type == "error" and not interrupted:
                     status = "error"
                     tb_lines = [strip_ansi(line) for line in content.get("traceback", [])]
                     error_obj = ExecutionError(
@@ -470,7 +498,7 @@ class StatefulKernelManager:
                     break
 
             # Drain corresponding shell reply to keep shell channel clean
-            if status != "timeout":
+            if session.client is not None and session.is_alive:
                 try:
                     reply = session.client.get_shell_msg(timeout=2.0)
                     reply_content = reply.get("content", {})
@@ -515,6 +543,7 @@ class StatefulKernelManager:
             duration_ms = int((time.perf_counter() - start_time) * 1000)
             return ExecutionResult(
                 session_id=session.session_id,
+                generation=session.generation,
                 status=status,
                 execution_count=exec_count,
                 stdout=self._truncate("".join(stdout_chunks)),
@@ -568,6 +597,7 @@ class StatefulKernelManager:
     def _to_session_info(self, session: _KernelSession) -> SessionInfo:
         return SessionInfo(
             session_id=session.session_id,
+            generation=session.generation,
             alive=session.is_alive,
             workspace_dir=str(session.workspace_dir),
             created_at=session.created_at,

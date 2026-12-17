@@ -1,0 +1,244 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { createBackendServer } from "../src/server.js";
+
+async function listen(server: http.Server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+}
+
+test("SSE, private plans and native Web history survive backend restart", { timeout: 30000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-web-"));
+  const workspaceDir = path.join(root, "workspace");
+  let calls = 0;
+  const model = http.createServer(async (req, res) => {
+    let input = "";
+    for await (const chunk of req) input += chunk;
+    const { messages } = JSON.parse(input);
+    const plan = { goal: "EDA", steps: [{ id: "eda", title: "inspect", status: "pending" }] };
+    const useTool = calls++ === 0;
+    const delta = useTool
+      ? {
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "plan1",
+              type: "function",
+              function: { name: "update_plan", arguments: JSON.stringify(plan) },
+            },
+          ],
+        }
+      : {
+          role: "assistant",
+          content: "report " + messages.filter((m: { role: string }) => m.role === "user").length,
+        };
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    for (const choice of [
+      { delta, finish_reason: null },
+      { delta: {}, finish_reason: useTool ? "tool_calls" : "stop" },
+    ]) {
+      res.write(
+        "data: " +
+          JSON.stringify({
+            id: "local",
+            object: "chat.completion.chunk",
+            created: 1,
+            model: "mock",
+            choices: [{ index: 0, ...choice }],
+          }) +
+          "\n\n",
+      );
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  const config = {
+    pilabHomeDir: path.join(root, "home"),
+    workspaceRoot: root,
+    provider: "local",
+    model: "mock",
+    baseUrl: (await listen(model)) + "/v1",
+  };
+  let backend = createBackendServer(config);
+  let base = await listen(backend.server);
+  async function shutdown() {
+    backend.server.close();
+    await backend.shutdownAll();
+  }
+  t.after(async () => {
+    await shutdown();
+    model.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const post = (url: string, data: object) =>
+    fetch(base + "/api/sessions" + url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(data),
+    });
+  const state = async (id: string) =>
+    (await fetch(base + "/api/sessions/" + id + "/state?history=1")).json() as any;
+  const result = await (await post("/A/chat", { prompt: "start", workspaceDir })).text();
+  assert.match(result, /event: plan_update/);
+  assert.match(result, /report 1/);
+  const a = await state("A");
+  assert.equal(a.plan.goal, "EDA");
+  assert.equal(a.metrics.totalToolCalls, 1);
+  assert.equal(a.metrics.toolCallsByName.update_plan, 1);
+  assert.ok(!fs.existsSync(path.join(workspaceDir, "plan.json")));
+  await post("", { sessionId: "B", workspaceDir, enableCustomTools: false });
+  assert.equal((await state("B")).plan, null);
+  await shutdown();
+  backend = createBackendServer(config);
+  base = await listen(backend.server);
+  const saved = await state("A");
+  assert.equal(saved.messages[0].content, "start");
+  assert.equal(saved.messages.at(-1).content, "report 1");
+  assert.equal(saved.metrics.runId, a.metrics.runId);
+  const resumed = await (await post("/A/chat", { prompt: "resume" })).text();
+  assert.match(resumed, /report 2/);
+  const next = await state("A");
+  assert.notEqual(next.metrics.runId, a.metrics.runId);
+  assert.notEqual(next.metrics.kernelId, a.metrics.kernelId);
+  assert.equal(next.metrics.totalToolCalls, 0);
+  assert.equal(next.plan.goal, "EDA");
+  assert.ok(fs.existsSync(path.join(config.pilabHomeDir, "metrics", a.metrics.runId, "trajectory.jsonl")));
+});
+
+test("CLI manifest fixes inputs and budget across all four real SDK requests", { timeout: 30000 }, async (t) => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-cli-"));
+  const requests: { messages: { content: string }[]; tools: { function: { name: string } }[] }[] = [];
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.end(
+      'data: {"id":"mock","model":"mock","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    );
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const url = await listen(server);
+  for (const name of ["train", "test"]) fs.writeFileSync(path.join(root, name + ".csv"), "label\n" + name);
+  const spec = {
+    provider: "local",
+    model: "mock",
+    thinkingLevel: "off",
+    goal: "compare",
+    train: "train.csv",
+    test: "test.csv",
+    budgetSeconds: 20,
+  };
+  const file = path.join(root, "experiment.json");
+  fs.writeFileSync(file, JSON.stringify(spec));
+  for (const [mode, flags] of Object.entries({
+    full: [],
+    bare: ["--bare"],
+    "tools-only": ["--no-skills"],
+    "skills-only": ["--no-tools"],
+  })) {
+    const cwd = path.join(root, mode);
+    await promisify(execFile)(
+      process.execPath,
+      ["--import", "tsx", "src/cli.ts", "--experiment", file, "--dir", cwd, "--base-url", url + "/v1", ...flags],
+      {
+        env: { ...process.env, PILAB_HOME: path.join(root, "home") },
+      },
+    );
+    const metrics = JSON.parse(fs.readFileSync(path.join(cwd, "run_metrics.json"), "utf8"));
+    assert.equal(metrics.mode, mode);
+    assert.equal(metrics.thinkingLevel, "off");
+    assert.equal(metrics.model, "local/mock");
+    const archive = path.join(root, "home", "metrics", metrics.runId);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(archive, "experiment.json"), "utf8")).budgetSeconds, 20);
+    const request = requests.at(-1)!;
+    const system = JSON.stringify(request.messages[0].content);
+    assert.equal(
+      request.tools.some((tool) => tool.function.name === "execute_python"),
+      metrics.enableCustomTools,
+    );
+    assert.equal(system.includes("inspect_dataset"), metrics.enableCustomTools);
+    assert.equal(system.includes("SKILL.md"), metrics.enableSkills);
+    assert.equal(fs.readFileSync(path.join(cwd, "test.csv"), "utf8"), "label\ntest");
+  }
+  assert.equal(requests.length, 4);
+});
+
+test(
+  "Web Abort reaches the running Jupyter call, and Close releases only its kernel",
+  { timeout: 60000 },
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-abort-"));
+    const model = http.createServer(async (req, res) => {
+      for await (const _chunk of req) {
+        /* drain request */
+      }
+      const code = 'import time; open("running", "w").close(); time.sleep(30); open("late", "w").close()';
+      const delta = {
+        role: "assistant",
+        tool_calls: [
+          {
+            index: 0,
+            id: "wait1",
+            type: "function",
+            function: { name: "execute_python", arguments: JSON.stringify({ code }) },
+          },
+        ],
+      };
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end(
+        "data: " +
+          JSON.stringify({
+            id: "test",
+            model: "mock",
+            choices: [{ index: 0, delta, finish_reason: "tool_calls" }],
+          }) +
+          "\n\ndata: [DONE]\n\n",
+      );
+    });
+    const backend = createBackendServer({
+      pilabHomeDir: path.join(root, "home"),
+      workspaceRoot: root,
+      runtimeUrl: "http://127.0.0.1:0",
+      provider: "local",
+      model: "mock",
+      baseUrl: (await listen(model)) + "/v1",
+    });
+    const base = await listen(backend.server);
+    t.after(async () => {
+      backend.server.close();
+      await backend.shutdownAll();
+      model.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const url = base + "/api/sessions/test";
+    const chat = fetch(url + "/chat", { method: "POST", body: JSON.stringify({ prompt: "wait" }) }).then((resp) =>
+      resp.text(),
+    );
+    const marker = path.join(root, "test", "running");
+    for (let i = 0; i < 300 && !fs.existsSync(marker); i++)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(fs.existsSync(marker));
+    const start = Date.now();
+    const response = await fetch(url + "/abort", { method: "POST" });
+    assert.deepEqual(await response.json(), { aborted: true });
+    await chat;
+    await fetch(url, { method: "DELETE" });
+    assert.ok(Date.now() - start < 10000);
+    assert.ok(!fs.existsSync(path.join(root, "test", "late")));
+    const health = (await (await fetch(base + "/api/health")).json()) as { runtime: { active_sessions: number } };
+    assert.equal(health.runtime.active_sessions, 0);
+  },
+);

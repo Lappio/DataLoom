@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -14,7 +16,11 @@ from kernel_manager import StatefulKernelManager, validate_session_id
 
 def _create_kernel_manager() -> StatefulKernelManager:
     workspace_env = os.environ.get("PILAB_WORKSPACE_ROOT")
-    return StatefulKernelManager(workspace_root=workspace_env if workspace_env else None)
+    home = os.environ.get("PILAB_HOME")
+    return StatefulKernelManager(
+        workspace_root=workspace_env or None,
+        runtime_root=Path(home) / "runtime" if home else None,
+    )
 
 
 kernel_manager = _create_kernel_manager()
@@ -30,7 +36,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="PiLab Stateful Python Kernel Runtime",
-    version="0.1.0",
+    version="0.2.0",
     description="Isolated stateful Jupyter Kernel execution service for PiLab Data Science Agent.",
     lifespan=lifespan,
 )
@@ -38,6 +44,8 @@ app = FastAPI(
 
 class ExecuteRequest(BaseModel):
     session_id: str = Field(..., description="Unique session identifier for kernel isolation")
+    execution_id: str | None = None
+    expected_generation: str | None = None
     code: str = Field(..., description="Python source code to execute")
     timeout: float = Field(default=60.0, ge=1.0, le=600.0, description="Execution timeout in seconds")
     include_image_base64: bool = Field(
@@ -67,10 +75,31 @@ def health() -> dict[str, Any]:
     }
 
 
+# Both endpoints run on the ASGI loop; only blocking kernel work enters a worker.
+executions: dict[tuple[str, str], threading.Event] = {}
+
+
+@app.post("/sessions/{session_id}/interrupt/{execution_id}")
+async def interrupt(session_id: str, execution_id: str) -> dict[str, bool]:
+    cancel = executions.get((session_id, execution_id))
+    if cancel:
+        cancel.set()
+    return {"interrupted": cancel is not None}
+
+
 @app.post("/execute")
-def execute_code(req: ExecuteRequest) -> dict[str, Any]:
+async def execute_code(req: ExecuteRequest) -> dict[str, Any]:
+    cancel = threading.Event()
+    key = (req.session_id, req.execution_id or "")
+    if req.execution_id:
+        if key in executions:
+            raise HTTPException(status_code=409, detail="Duplicate execution ID")
+        executions[key] = cancel
     try:
-        result = kernel_manager.execute(
+        result = await run_in_threadpool(
+            kernel_manager.execute,
+            cancel=cancel,
+            expected_generation=req.expected_generation,
             session_id=req.session_id,
             code=req.code,
             timeout=req.timeout,
@@ -82,6 +111,10 @@ def execute_code(req: ExecuteRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Kernel execution failed: {exc}") from exc
+
+    finally:
+        if req.execution_id:
+            executions.pop(key, None)
 
 
 @app.get("/sessions")
@@ -140,4 +173,11 @@ if __name__ == "__main__":
 
     host = os.environ.get("PILAB_RUNTIME_HOST", "127.0.0.1")
     port = int(os.environ.get("PILAB_RUNTIME_PORT", "8000"))
-    uvicorn.run(app, host=host, port=port)
+    if port == 0:
+        # Reserve the ephemeral port until uvicorn takes ownership (no probe/bind race).
+        config = uvicorn.Config(app, host=host, port=0, log_level="warning")
+        with config.bind_socket() as sock:
+            print(f"PILAB_PORT={sock.getsockname()[1]}", flush=True)
+            uvicorn.Server(config).run(sockets=[sock])
+    else:
+        uvicorn.run(app, host=host, port=port)

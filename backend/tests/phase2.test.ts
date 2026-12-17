@@ -182,6 +182,7 @@ test("createDataScienceSession cleanly switches between Full mode and Bare ablat
       sessionId: "sess_full_test",
       inMemorySession: true,
       configOverrides: {
+        pilabHomeDir: path.join(tmpWorkspace, "home"),
         workspaceRoot: tmpWorkspace,
         provider: "mock-provider",
         model: "mock-model",
@@ -203,6 +204,7 @@ test("createDataScienceSession cleanly switches between Full mode and Bare ablat
       sessionId: "sess_bare_test",
       inMemorySession: true,
       configOverrides: {
+        pilabHomeDir: path.join(tmpWorkspace, "home"),
         workspaceRoot: tmpWorkspace,
         provider: "mock-provider",
         model: "mock-model",
@@ -273,7 +275,8 @@ test("SessionMetricsTracker computes code success rate and self-corrections accu
     assert.equal(saved.codeExecutions.total, 2);
     assert.equal(saved.codeExecutions.succeeded, 1);
     assert.equal(saved.codeExecutions.failed, 1);
-    assert.equal(saved.codeExecutions.firstTrySuccessRate, 0.5);
+    assert.equal(saved.codeExecutions.successRate, 0.5);
+    assert.equal(saved.codeExecutions.firstTrySuccessRate, 0);
     assert.equal(saved.codeExecutions.selfCorrectionCount, 1);
     assert.equal(fs.existsSync(path.join(tmpDir, "run_metrics.json")), true);
     assert.equal(fs.existsSync(path.join(tmpDir, "trajectory.jsonl")), true);
@@ -288,6 +291,7 @@ test("createDataScienceInteractiveRuntime stays lazy (no Python spawn on init) a
     const handle = await createDataScienceInteractiveRuntime({
       sessionId: "tui_unit_test",
       configOverrides: {
+        pilabHomeDir: path.join(tmpWorkspace, "home"),
         workspaceRoot: tmpWorkspace,
         runtimeUrl: "http://127.0.0.1:18799",
         provider: "mock-provider",

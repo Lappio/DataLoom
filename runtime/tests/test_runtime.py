@@ -157,3 +157,18 @@ print(int(df["qty"].sum()))
     assert lines[1] == "8"
     # Runtime metadata must NOT pollute the external user directory
     assert not (external_dir / ".runtime").exists()
+
+
+def test_generation_guard(client: TestClient, tmp_path: Path) -> None:
+    sid = "generation"
+    first = client.post("/execute", json={"session_id": sid, "code": "x = 42"}).json()
+    second = client.post(f"/sessions/{sid}/restart").json()
+    assert first["generation"] != second["generation"]
+    stale = client.post("/execute", json={
+        "session_id": sid, "code": "x = 1", "expected_generation": first["generation"],
+    }).json()
+    assert stale["error"]["ename"] == "KernelReset"
+    assert client.post("/execute", json={"session_id": sid, "code": "x"}).json()["error"]["ename"] == "NameError"
+    assert client.post("/execute", json={
+        "session_id": sid, "code": "x = 1", "workspace_dir": str(tmp_path / "wrong"),
+    }).status_code == 400

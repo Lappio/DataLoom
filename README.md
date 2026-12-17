@@ -2,7 +2,7 @@
 
 ![PiLab banner](./assets/banner.jpg)
 
-# PiLab
+# PiLab 0.2.0
 
 **Autonomous Data Science Agent Workbench — Stateful Jupyter Kernel, Plug-and-Play Skills & Dual-Theme UI**
 
@@ -42,8 +42,8 @@ flowchart TB
     end
 
     subgraph L2["2. Control Plane (Node.js + TS + Pi SDK)"]
-        Agent["agent.ts: 4-Level Model Resolution\nPi Native ~/.pilab/agent/{auth,settings,models}.json"]
-        Metrics["metrics.ts: Zero-Overhead Telemetry\nrun_metrics.json + trajectory.jsonl"]
+        Agent["core/agent-factory.ts: SDK-native model and session restore\nPi Native ~/.pilab/agent/{auth,settings,models}.json"]
+        Metrics["metrics.ts: Per-run telemetry\nrun_metrics.json + trajectory.jsonl"]
         Server["server.ts: HTTP / SSE + Providers API"]
     end
 
@@ -81,7 +81,7 @@ flowchart TB
   <img src="./assets/ui-light.png" alt="PiLab Light Mode Workbench" width="49%" />
 </p>
 
-- **Left Sidebar**: Project-grouped session history, local folder picker (`workspaceDir`), Full/Bare ablation switch, dark/light theme toggle, and bottom-left **Settings** gear (`Providers`: OpenCode Go & DeepSeek API backed natively by Pi `auth.json` + `settings.json`).
+- **Left Sidebar**: Project-grouped session history, local folder picker (`workspaceDir`), Full / Tools Only / Skills Only / Bare selector, dark/light theme toggle, and bottom-left **Settings** gear (`Providers`: OpenCode Go & DeepSeek API backed natively by Pi `auth.json` + `settings.json`).
 - **Center Chat Pane**: Built on **Vercel AI Elements** (`<Conversation />`, `<Reasoning />`, `<Tool />`, `<CodeBlock />`, `<MessageResponse />`) with drag-and-drop CSV/Excel upload.
 - **Right Resizable Inspector**: 5 live tabs — **Analysis Report** (illustrated Markdown + export), **Plan Progress**, **Artifacts Gallery** (click-to-zoom lightbox), **Experiments & Telemetry KPIs**, and **Workspace Files**.
 
@@ -92,7 +92,7 @@ flowchart TB
 ### 4 Custom Tools (on top of Pi built-ins `read`, `write`, `edit`, `bash`)
 - **`execute_python`**: Runs code in a persistent session Jupyter Kernel (`DataFrame`s and models stay in RAM); automatically captures both `plt.show()` (`display_data`) and `plt.savefig()` (disk diff) figures plus ANSI-stripped tracebacks.
 - **`inspect_dataset`**: Safely profiles CSV/TSV/Excel/Parquet schema, shape, missing rates, basic stats, and head samples without blowing up context.
-- **`update_plan`**: Writes `plan.md` & `plan.json` and streams live progress updates to the UI.
+- **`update_plan`**: Writes private per-session `plan.md` & `plan.json` and streams live progress updates to the UI.
 - **`register_artifact`**: Validates file existence & workspace bounds before registering figures, models, and reports in `artifacts.json`.
 
 ### 4 Domain `SKILL.md` Modules & Lightweight Memory
@@ -159,6 +159,10 @@ npm --prefix frontend run dev
 Open `http://127.0.0.1:3000`, click the bottom-left **Settings** gear → **Providers** to configure **OpenCode Go** or **DeepSeek (API)**, then open a local folder or drop in a CSV file.
 
 #### Run Zero-Code Ablation Experiments (CLI)
+
+Full is the default. Use `--no-skills` for Tools Only, `--no-tools` for Skills Only, or `--bare` for neither. For controlled comparisons, pass [a fixed manifest](./docs/01_architecture_overview.md#experiment) with `--experiment` and an empty output directory for each profile.
+
+**Upgrading:** select saved sessions in the Web sidebar, or run `pilab --session <id>` in the original workspace. A resumed session has its history and plan, but starts with fresh Python memory. Run archives live in `~/.pilab/metrics/<runId>/`.
 ```bash
 # Group 2: Bare Pi ablation (disables all 4 custom tools & 4 skills)
 npm --prefix backend run cli -- --dir evals/runs/group2_bare -d evals/data/train.csv --bare
@@ -172,7 +176,7 @@ npm --prefix backend run cli -- --dir evals/runs/group3_full -d evals/data/train
 ## Troubleshooting
 
 - **Web UI shows `404 Route not found: GET /api/settings/providers`**: An older backend process is still listening on port `3001`. Restart `npm --prefix backend run dev` and refresh the browser.
-- **`No authenticated LLM provider configured`**: Open Web **Settings → Providers** or run `/login` / `/apikey` in `pilab` TUI. PiLab resolves models in strict 4-level priority: explicit override → `~/.pilab/agent/settings.json` → `modelRuntime.getAvailable()` (`auth.json` + env vars) → none.
+- **`No authenticated LLM provider configured`**: Open Web **Settings → Providers** or run `/login` / `/apikey` in `pilab` TUI. Explicit overrides take precedence. Otherwise Pi restores the session model or selects an authenticated default.
 - **Python packages missing in kernel**: Ensure `uv --directory runtime sync` succeeded so `runtime/.venv` contains `ipykernel`, `pandas`, `scikit-learn`, and `matplotlib`.
 
 ---
@@ -180,11 +184,13 @@ npm --prefix backend run cli -- --dir evals/runs/group3_full -d evals/data/train
 ## Development, Testing & Project Structure
 
 ```bash
-# Backend unit tests (12 tests covering tools, skills, ablation, 4-level auth & workspace decoupling)
+# Includes real Jupyter integration and local mock model tests
+uv --directory runtime sync --locked
+npm --prefix backend run build
 npm --prefix backend test
 
 # Python runtime unit tests (stateful kernel, dual chart capture, isolation, custom workspace_dir)
-runtime/.venv/Scripts/python.exe -m pytest runtime/tests -c runtime/pyproject.toml -v
+uv --directory runtime run --locked pytest -q
 ```
 
 ```text
