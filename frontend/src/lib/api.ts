@@ -115,7 +115,8 @@ export async function createBackendSession(params: {
 export async function uploadSessionFile(
   sessionId: string,
   file: File,
-  workspaceDir?: string
+  workspaceDir?: string,
+  signal?: AbortSignal
 ): Promise<{ filename: string; size_bytes: number; workspaceDir: string }> {
   const qs = new URLSearchParams({ filename: file.name });
   if (workspaceDir) qs.set("workspaceDir", workspaceDir);
@@ -126,6 +127,7 @@ export async function uploadSessionFile(
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: await file.arrayBuffer(),
+      signal,
     }
   );
   if (!resp.ok) {
@@ -215,13 +217,10 @@ export async function fetchSessionTextFile(
 }
 
 export async function deleteBackendSession(sessionId: string): Promise<void> {
-  try {
-    await fetch(`${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "DELETE",
-    });
-  } catch {
-    // ignore cleanup failures
-  }
+  const response = await fetch(`${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) throw new Error(`删除会话失败 (${response.status})`);
 }
 
 export type PiLabSseEvent =

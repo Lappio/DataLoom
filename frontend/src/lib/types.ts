@@ -109,6 +109,7 @@ export interface ChatMessage {
 
 export interface SessionRecord {
   id: string;
+  deletion?: "pending" | "failed";
   title: string;
   workspaceDir: string;
   workspaceName: string;

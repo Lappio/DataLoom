@@ -22,6 +22,8 @@ interface ActiveSessionEntry {
   busy: boolean;
 }
 
+class SessionClosingError extends Error {}
+
 const IGNORED_LIST_ENTRIES = new Set([
   ".git",
   ".hg",
@@ -109,6 +111,7 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
   const runtimeClient = application.client;
   const history = new WebSessions(baseConfig.pilabHomeDir);
   const opening = new Map<string, Promise<ActiveSessionEntry>>();
+  const closing = new Map<string, Promise<boolean>>();
   const sessions = new Map<string, ActiveSessionEntry>();
   /** Remembers custom workspaceDir bindings per sessionId even before first prompt or after lookup. */
   const sessionWorkspaces = new Map<string, string>();
@@ -159,11 +162,44 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
 
   async function invalidateIdleSessions() {
     for (const [id, entry] of sessions.entries()) {
-      if (!entry.busy) {
+      if (!entry.busy && !closing.has(id)) {
         await entry.handle.dispose();
         sessions.delete(id);
       }
     }
+  }
+
+  function deleteSession(id: string): Promise<boolean> {
+    const pending = closing.get(id);
+    if (pending) return pending;
+
+    const deletion = closeAndForget(id).finally(() => closing.delete(id));
+    closing.set(id, deletion);
+    return deletion;
+  }
+
+  async function closeAndForget(id: string) {
+    // A failed open still reports its error to its caller. DELETE has no
+    // handle to release in that case, but must still remove the saved record.
+    const entry = sessions.get(id) ?? await opening.get(id)?.catch(() => undefined);
+    try {
+      if (entry) {
+        try {
+          if (entry.busy) await entry.handle.abort();
+        } finally {
+          await entry.handle.dispose();
+        }
+      }
+      history.forget(id);
+      return Boolean(entry);
+    } finally {
+      sessions.delete(id);
+      sessionWorkspaces.delete(id);
+    }
+  }
+
+  function assertNotClosing(id: string) {
+    if (closing.has(id)) throw new SessionClosingError(`Session "${id}" is closing.`);
   }
 
   function resolveSessionDirs(
@@ -205,6 +241,7 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
     } = {},
   ): Promise<ActiveSessionEntry> {
     const validId = validateSessionId(sessionId);
+    assertNotClosing(validId);
     const existing = sessions.get(validId);
     if (existing) return existing;
     const pending = opening.get(validId);
@@ -235,11 +272,19 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           listener(ev);
         }
       },
-    }).then(handle => {
-      history.save(validId, handle);
-      sessionWorkspaces.set(validId, handle.sessionWorkspace);
+    }).then(async handle => {
       const entry = { handle, listeners, busy: false };
-      sessions.set(validId, entry);
+      // A concurrent DELETE owns this handle. Don't publish it for a new chat.
+      if (!closing.has(validId)) {
+        try {
+          history.save(validId, handle);
+        } catch (error) {
+          await handle.dispose();
+          throw error;
+        }
+        sessionWorkspaces.set(validId, handle.sessionWorkspace);
+        sessions.set(validId, entry);
+      }
       return entry;
     }).finally(() => opening.delete(validId));
     opening.set(validId, created);
@@ -386,6 +431,7 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           enableCustomTools: body.enableCustomTools,
           enableSkills: body.enableSkills,
         });
+        assertNotClosing(sessionId);
         sendJson(res, 200, {
           sessionId,
           workspace: entry.handle.sessionWorkspace,
@@ -474,6 +520,7 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
       const chatMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/chat$/);
       if (req.method === "POST" && chatMatch) {
         const sessionId = validateSessionId(decodeURIComponent(chatMatch[1]));
+        assertNotClosing(sessionId);
         const body = await readJsonBody<{
           prompt?: string;
           message?: string;
@@ -497,6 +544,7 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           enableSkills: body.enableSkills,
         });
 
+        assertNotClosing(sessionId);
         if (entry.busy) {
           sendJson(res, 409, { error: `Session "${sessionId}" is already processing a prompt.` });
           return;
@@ -625,20 +673,14 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
       const deleteMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (req.method === "DELETE" && deleteMatch) {
         const sessionId = validateSessionId(decodeURIComponent(deleteMatch[1]));
-        const entry = sessions.get(sessionId) ?? await opening.get(sessionId);
-        if (entry) {
-          await entry.handle.dispose();
-          sessions.delete(sessionId);
-        }
-        sessionWorkspaces.delete(sessionId);
-        history.forget(sessionId);
-        sendJson(res, 200, { sessionId, disposed: Boolean(entry) });
+        const disposed = await deleteSession(sessionId);
+        sendJson(res, 200, { sessionId, disposed });
         return;
       }
 
       sendJson(res, 404, { error: `Route not found: ${req.method} ${pathname}` });
     } catch (err) {
-      sendJson(res, 500, {
+      sendJson(res, err instanceof SessionClosingError ? 409 : 500, {
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -647,7 +689,7 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
   return {
     server,
     async shutdownAll() {
-      await Promise.allSettled(opening.values());
+      await Promise.allSettled([...opening.values(), ...closing.values()]);
       for (const entry of sessions.values()) {
         await entry.handle.dispose();
       }

@@ -227,25 +227,34 @@ export function SessionSidebar({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      <span
-                        className={cn(
-                          "text-[10px] text-muted-foreground/70",
-                          !session.isDemo && "group-hover:hidden"
-                        )}
-                      >
-                        {session.updatedAt}
-                      </span>
-                      {!session.isDemo && (
+                      {session.deletion === "pending" ? (
+                        <span role="status" className="text-muted-foreground">删除中…</span>
+                      ) : session.deletion === "failed" ? (
+                        <span role="alert" className="text-destructive">删除失败</span>
+                      ) : (
+                        <span
+                          className={cn(
+                            "text-[10px] text-muted-foreground/70",
+                            !session.isDemo && "group-hover:hidden"
+                          )}
+                        >
+                          {session.updatedAt}
+                        </span>
+                      )}
+                      {!session.isDemo && session.deletion !== "pending" && (
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             onDeleteSession(session.id);
                           }}
-                          className="hidden group-hover:inline-flex items-center justify-center rounded p-0.5 text-muted-foreground hover:text-destructive"
-                          aria-label="删除会话"
+                          className={session.deletion === "failed"
+                            ? "underline underline-offset-2"
+                            : "hidden group-hover:inline-flex items-center justify-center rounded p-0.5 text-muted-foreground hover:text-destructive"
+                          }
+                          aria-label={session.deletion === "failed" ? "重试删除会话" : "删除会话"}
                         >
-                          <Trash2 className="size-3" />
+                          {session.deletion === "failed" ? "重试" : <Trash2 className="size-3" />}
                         </button>
                       )}
                     </div>

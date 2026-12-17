@@ -464,7 +464,7 @@ export function ChatPane({
                     type="button"
                     size="icon"
                     onClick={onSend}
-                    disabled={!draft.trim() && pendingFiles.length === 0}
+                    disabled={session.deletion === "pending" || (!draft.trim() && pendingFiles.length === 0)}
                     className="size-8 rounded-full bg-brand text-brand-foreground hover:bg-brand/90 disabled:opacity-40"
                     aria-label="发送消息"
                   >

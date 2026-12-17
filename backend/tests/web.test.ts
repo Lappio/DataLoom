@@ -5,7 +5,9 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { WebSessions } from "../src/core/web-sessions.js";
 import { createBackendServer } from "../src/server.js";
 
 async function listen(server: http.Server) {
@@ -176,10 +178,9 @@ test("CLI manifest fixes inputs and budget across all four real SDK requests", {
   assert.equal(requests.length, 4);
 });
 
-test(
-  "Web Abort reaches the running Jupyter call, and Close releases only its kernel",
-  { timeout: 60000 },
-  async (t) => {
+for (const abortFirst of [true, false]) {
+  const action = abortFirst ? "Web Abort then DELETE" : "Web DELETE without a prior Abort";
+  test(`${action} stops running Python and releases the kernel`, { timeout: 60000 }, async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-abort-"));
     const model = http.createServer(async (req, res) => {
       for await (const _chunk of req) {
@@ -232,13 +233,119 @@ test(
       await new Promise((resolve) => setTimeout(resolve, 100));
     assert.ok(fs.existsSync(marker));
     const start = Date.now();
-    const response = await fetch(url + "/abort", { method: "POST" });
-    assert.deepEqual(await response.json(), { aborted: true });
+    if (abortFirst) {
+      const response = await fetch(url + "/abort", { method: "POST" });
+      assert.deepEqual(await response.json(), { aborted: true });
+      await chat;
+    }
+    const deletion = await fetch(url, { method: "DELETE" });
+    assert.equal(deletion.status, 200);
+    assert.deepEqual(await deletion.json(), { sessionId: "test", disposed: true });
     await chat;
-    await fetch(url, { method: "DELETE" });
     assert.ok(Date.now() - start < 10000);
     assert.ok(!fs.existsSync(path.join(root, "test", "late")));
     const health = (await (await fetch(base + "/api/health")).json()) as { runtime: { active_sessions: number } };
     assert.equal(health.runtime.active_sessions, 0);
-  },
-);
+    assert.deepEqual(await (await fetch(base + "/api/sessions")).json(), { sessions: [] });
+    assert.deepEqual(await (await fetch(base + "/api/sessions?history=1")).json(), { sessions: [] });
+  });
+}
+
+async function startWebServer(t: TestContext) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-delete-"));
+  const home = path.join(root, "home");
+  const backend = createBackendServer({
+    pilabHomeDir: home,
+    workspaceRoot: root,
+    provider: "local",
+    model: "mock",
+    baseUrl: "http://127.0.0.1:9999/v1",
+  });
+  const sessions = (await listen(backend.server)) + "/api/sessions";
+  t.after(async () => {
+    backend.server.close();
+    await backend.shutdownAll();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return { root, home, server: backend.server, sessions };
+}
+
+for (const failOpen of [true, false]) {
+  test(`DELETE during a ${failOpen ? "failed" : "successful"} open owns cleanup and blocks new prompts`, {
+    timeout: 15000,
+  }, async (t) => {
+    const { root, home, server, sessions } = await startWebServer(t);
+    const url = sessions + "/example";
+    const workspaceDir = path.join(root, "custom");
+    // Bind a workspace independently of the saved Web record so both must be cleared.
+    await fetch(url + "/state?workspaceDir=" + encodeURIComponent(workspaceDir));
+    fs.writeFileSync(path.join(home, "state", "web", "example.json"), JSON.stringify({
+      sessionId: "example", nativeId: "example", workspaceDir, mode: "full",
+      enableCustomTools: true, enableSkills: true, updatedAt: new Date().toISOString(),
+    }));
+    const forget = t.mock.method(WebSessions.prototype, "forget");
+
+    // Pause the SDK's legacy session lookup until both DELETEs reach the server.
+    fs.mkdirSync(path.join(home, "agent", "sessions", "example"), { recursive: true });
+    let entered!: () => void;
+    let release!: () => void;
+    const opening = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    t.mock.method(SessionManager, "list", async () => {
+      entered();
+      await gate;
+      if (failOpen) throw new Error("session lookup failed");
+      return [];
+    });
+    const chat = () => fetch(url + "/chat", {
+      method: "POST", body: JSON.stringify({ prompt: "wait" }), signal: AbortSignal.timeout(10000),
+    });
+    const original = chat();
+    const deletions: Promise<Response>[] = [];
+    try {
+      await opening;
+      for (let i = 0; i < 2; i++) {
+        const received = once(server, "request");
+        deletions.push(fetch(url, { method: "DELETE" }));
+        await received;
+      }
+      assert.equal((await chat()).status, 409);
+      const create = await fetch(sessions, {
+        method: "POST", body: JSON.stringify({ sessionId: "example" }), signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(create.status, 409);
+    } finally {
+      release();
+    }
+
+    const response = await original;
+    assert.equal(response.status, failOpen ? 500 : 409);
+    if (failOpen) assert.match(await response.text(), /session lookup failed/);
+    for (const deletion of await Promise.all(deletions)) {
+      assert.equal(deletion.status, 200);
+      assert.deepEqual(await deletion.json(), { sessionId: "example", disposed: !failOpen });
+    }
+    assert.equal(forget.mock.callCount(), 1);
+    assert.deepEqual(await (await fetch(sessions)).json(), { sessions: [] });
+    assert.deepEqual(await (await fetch(sessions + "?history=1")).json(), { sessions: [] });
+    const state = await (await fetch(url + "/state")).json() as { workspaceDir: string };
+    assert.equal(state.workspaceDir, path.join(root, "example"));
+    const repeat = await fetch(url, { method: "DELETE" });
+    assert.deepEqual(await repeat.json(), { sessionId: "example", disposed: false });
+  });
+}
+
+test("DELETE reports a history removal failure and allows retry", async (t) => {
+  const { sessions } = await startWebServer(t);
+  const create = await fetch(sessions, { method: "POST", body: JSON.stringify({ sessionId: "retry" }) });
+  assert.equal(create.status, 200);
+  t.mock.method(WebSessions.prototype, "forget", () => { throw new Error("cannot remove history"); }, { times: 1 });
+  const remove = () => fetch(sessions + "/retry", { method: "DELETE" });
+  const failed = await remove();
+  assert.equal(failed.status, 500);
+  assert.match(await failed.text(), /cannot remove history/);
+  const saved = await (await fetch(sessions + "?history=1")).json() as { sessions: { sessionId: string }[] };
+  assert.deepEqual(saved.sessions.map((item) => item.sessionId), ["retry"]);
+  assert.equal((await remove()).status, 200);
+  assert.deepEqual(await (await fetch(sessions + "?history=1")).json(), { sessions: [] });
+});

@@ -224,19 +224,23 @@ export function PiLabWorkspace() {
 
   const handleDeleteSession = useCallback(
     async (sessionId: string) => {
-      await deleteBackendSession(sessionId);
-      setSessions((prev) => {
-        const next = prev.filter((s) => s.id !== sessionId);
-        if (activeSessionId === sessionId && next.length > 0) {
-          setActiveSessionId(next[0].id);
-        }
-        return next;
-      });
+      updateSession(sessionId, (prev) => ({ ...prev, deletion: "pending" }));
+      streams.current.get(sessionId)?.abort();
+      try {
+        await deleteBackendSession(sessionId);
+      } catch {
+        updateSession(sessionId, (prev) => ({ ...prev, deletion: "failed" }));
+        return;
+      }
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      const next = sessions.find((s) => s.id !== sessionId && s.deletion !== "pending");
+      setActiveSessionId((current) => current === sessionId && next ? next.id : current);
     },
-    [activeSessionId]
+    [sessions, updateSession]
   );
 
   const handleSend = useCallback(async () => {
+    if (activeSession.deletion === "pending" || streams.current.has(activeSession.id)) return;
     const trimmed = draft.trim();
     if (!trimmed && pendingFiles.length === 0) return;
 
@@ -275,6 +279,8 @@ export function PiLabWorkspace() {
     }
 
     const sid = targetSession.id;
+    const controller = new AbortController();
+    streams.current.set(sid, controller);
     const filesToUpload = [...pendingFiles];
     setDraft("");
     setPendingFiles([]);
@@ -288,11 +294,17 @@ export function PiLabWorkspace() {
           file,
           targetSession.workspaceDir.startsWith("workspace/")
             ? undefined
-            : targetSession.workspaceDir
+            : targetSession.workspaceDir,
+          controller.signal
         );
         uploadedNames.push(res.filename);
       } catch {
         uploadedNames.push(file.name);
+      }
+      // A deletion during upload must not start a new chat after DELETE completes.
+      if (controller.signal.aborted) {
+        if (streams.current.get(sid) === controller) streams.current.delete(sid);
+        return;
       }
     }
 
@@ -330,9 +342,6 @@ export function PiLabWorkspace() {
       updatedAt: nowTimeStr(),
       messages: [...prev.messages, userMsg, asstMsg],
     }));
-
-    const controller = new AbortController();
-    streams.current.set(sid, controller);
 
     const reasoningStartRef = { ts: 0 };
 
@@ -472,14 +481,15 @@ export function PiLabWorkspace() {
         }
       );
 
-      await refreshSessionWorkspaceState(
+      if (controller.signal.aborted) return;
+      void refreshSessionWorkspaceState(
         sid,
         targetSession.workspaceDir.startsWith("workspace/")
           ? undefined
           : targetSession.workspaceDir
       );
     } catch (err) {
-      const isAbort = err instanceof DOMException && err.name === "AbortError";
+      const isAbort = controller.signal.aborted;
       updateSession(sid, (prev) => ({
         ...prev,
         messages: prev.messages.map((m) =>
@@ -496,7 +506,7 @@ export function PiLabWorkspace() {
         ),
       }));
     } finally {
-      streams.current.delete(sid);
+      if (streams.current.get(sid) === controller) streams.current.delete(sid);
     }
   }, [
     activeSession,
