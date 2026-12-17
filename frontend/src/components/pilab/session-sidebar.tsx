@@ -1,11 +1,11 @@
 "use client";
 
 import { version } from "../../../package.json";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   Activity,
-  FlaskConical,
   FolderOpen,
+  FolderPlus,
   Layers,
   Moon,
   PanelLeftClose,
@@ -16,6 +16,14 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import {
@@ -34,7 +42,8 @@ interface SessionSidebarProps {
   health: BackendHealth | null;
   onSelectSession: (id: string) => void;
   onNewTempSession: () => void;
-  onOpenFolderDialog: () => void;
+  onNewProject: () => void;
+  pickingProject?: boolean;
   onDeleteSession: (id: string) => void;
   onToggleTheme: () => void;
   onToggleDefaultMode: (mode: Profile) => void;
@@ -51,7 +60,8 @@ export function SessionSidebar({
   health,
   onSelectSession,
   onNewTempSession,
-  onOpenFolderDialog,
+  onNewProject,
+  pickingProject = false,
   onDeleteSession,
   onToggleTheme,
   onToggleDefaultMode,
@@ -59,6 +69,8 @@ export function SessionSidebar({
   onJumpToMetrics,
   onOpenSettings,
 }: SessionSidebarProps) {
+  const [deleteTarget, setDeleteTarget] = useState<SessionRecord | null>(null);
+
   const grouped = useMemo(() => {
     const map = new Map<string, { workspaceDir: string; items: SessionRecord[] }>();
     for (const s of sessions) {
@@ -74,15 +86,28 @@ export function SessionSidebar({
   }, [sessions]);
 
   const backendOnline = health?.status === "ok";
+  const backendReady = backendOnline && Boolean(health.hasConfiguredAuth);
+  const backendStatusLabel = backendOnline
+    ? health.hasConfiguredAuth
+      ? "Backend Ready"
+      : "No Provider"
+    : "Backend Offline";
+  const activeKernelSessions =
+    backendOnline && health.runtime?.status === "ok"
+      ? health.runtime.active_sessions ?? 0
+      : 0;
 
   return (
     <aside className="flex h-full w-[256px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground select-none">
       {/* Top window / brand bar */}
       <div className="flex h-11 items-center justify-between px-3 border-b border-sidebar-border/80">
         <div className="flex items-center gap-2">
-          <div className="flex size-6 items-center justify-center rounded-md bg-brand text-brand-foreground shadow-xs">
-            <FlaskConical className="size-3.5" />
-          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/pilab-icon.png"
+            alt="PiLab"
+            className="size-6 rounded-md object-cover ring-1 ring-border/60 shadow-xs"
+          />
           <span className="font-semibold text-sm tracking-tight">PiLab</span>
           <Badge
             variant="secondary"
@@ -148,15 +173,6 @@ export function SessionSidebar({
 
         <button
           type="button"
-          onClick={onOpenFolderDialog}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground transition-colors"
-        >
-          <FolderOpen className="size-3.5 shrink-0" />
-          <span>打开本地文件夹</span>
-        </button>
-
-        <button
-          type="button"
           onClick={onJumpToMetrics}
           className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground transition-colors"
         >
@@ -185,12 +201,33 @@ export function SessionSidebar({
 
       {/* Grouped workspace / session list */}
       <div className="flex items-center justify-between px-3.5 pt-3 pb-1.5">
-        <span className="text-[11px] font-medium text-muted-foreground">
-          项目管理
-        </span>
-        <span className="text-[10px] font-mono text-muted-foreground/70">
-          {sessions.length}
-        </span>
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            项目管理
+          </span>
+          <span className="text-[10px] font-mono text-muted-foreground/70">
+            {sessions.length}
+          </span>
+        </div>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="size-6 text-muted-foreground hover:text-foreground"
+                onClick={onNewProject}
+                disabled={pickingProject}
+                aria-label="新建项目"
+              >
+                <FolderPlus
+                  className={cn("size-3.5", pickingProject && "animate-pulse")}
+                />
+              </Button>
+            }
+          />
+          <TooltipContent side="top">新建项目</TooltipContent>
+        </Tooltip>
       </div>
 
       <ScrollArea className="flex-1 px-2">
@@ -242,7 +279,11 @@ export function SessionSidebar({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onDeleteSession(session.id);
+                              if (session.deletion === "failed") {
+                                onDeleteSession(session.id);
+                              } else {
+                                setDeleteTarget(session);
+                              }
                             }}
                             className={session.deletion === "failed"
                               ? "underline underline-offset-2"
@@ -267,26 +308,38 @@ export function SessionSidebar({
       <div className="border-t border-sidebar-border/80 px-2.5 py-2 text-[11px] space-y-1.5">
         <div className="px-1 space-y-1">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <span
-                className={cn(
-                  "size-2 rounded-full",
-                  backendOnline
-                    ? health.hasConfiguredAuth
-                      ? "bg-emerald-500"
-                      : "bg-amber-500"
-                    : "bg-muted-foreground/50"
-                )}
-              />
-              <span className="text-muted-foreground">
-                {backendOnline
-                  ? health.hasConfiguredAuth
-                    ? "Backend Ready"
-                    : "No Provider"
-                  : "Backend Offline"}
-              </span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span
+                      className={cn(
+                        "inline-block size-2 shrink-0 rounded-full",
+                        backendOnline
+                          ? health.hasConfiguredAuth
+                            ? "bg-emerald-500"
+                            : "bg-amber-500"
+                          : "bg-muted-foreground/50"
+                      )}
+                      role="status"
+                      aria-label={backendStatusLabel}
+                    />
+                  }
+                />
+                <TooltipContent side="top">{backendStatusLabel}</TooltipContent>
+              </Tooltip>
+              {!backendReady && (
+                <span className="text-muted-foreground truncate">
+                  {backendStatusLabel}
+                </span>
+              )}
             </div>
-            <span className="font-mono text-[10px] text-muted-foreground/80 truncate max-w-[115px]">
+            <span
+              className={cn(
+                "font-mono text-[10px] text-muted-foreground/80 truncate",
+                backendReady ? "max-w-[180px]" : "max-w-[115px]"
+              )}
+            >
               {backendOnline
                 ? health.model ?? "unconfigured"
                 : "offline"}
@@ -294,13 +347,15 @@ export function SessionSidebar({
           </div>
           <div className="flex items-center justify-between text-[10px] text-muted-foreground/75">
             <span>Python Kernel</span>
-            <span className="font-mono">
-              {backendOnline
-                ? health.runtime?.status === "ok"
-                  ? `active (${health.runtime.active_sessions ?? 0})`
-                  : "lazy idle"
-                : "offline"}
-            </span>
+            {backendOnline ? (
+              activeKernelSessions > 0 ? (
+                <span className="font-mono">
+                  {`active (${activeKernelSessions})`}
+                </span>
+              ) : null
+            ) : (
+              <span className="font-mono">offline</span>
+            )}
           </div>
         </div>
 
@@ -319,6 +374,51 @@ export function SessionSidebar({
           )}
         </button>
       </div>
+
+      {/* Delete confirmation dialog */}
+      <Dialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>确认删除项目会话</DialogTitle>
+            <DialogDescription>
+              确定要删除会话「
+              <span className="font-medium text-foreground">
+                {deleteTarget?.title}
+              </span>
+              」
+              {deleteTarget?.workspaceName &&
+              deleteTarget.workspaceName !== "临时会话"
+                ? `（工作区：${deleteTarget.workspaceName}）`
+                : ""}
+              吗？此操作无法撤销。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setDeleteTarget(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                if (!deleteTarget) return;
+                const targetId = deleteTarget.id;
+                setDeleteTarget(null);
+                onDeleteSession(targetId);
+              }}
+            >
+              确认删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </aside>
   );
 }

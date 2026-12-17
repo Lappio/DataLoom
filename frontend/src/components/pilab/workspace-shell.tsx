@@ -26,14 +26,17 @@ import {
   fetchProvidersState,
   fetchSessionState,
   fetchSessionTextFile,
-  fetchWorkspaceFiles,
+  pickLocalDirectory,
   saveProviderConfig,
   streamSessionChat,
   uploadSessionFile,
 } from "@/lib/api";
 import type {
+  ArtifactRecord,
   BackendHealth,
   ChatMessage,
+  GeneratedFileKind,
+  GeneratedFileRecord,
   Profile,
   ProvidersStateResponse,
   SessionRecord,
@@ -54,6 +57,276 @@ function nowTimeStr(): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+function normalizeRelativePath(rawPath: string, workspaceDir?: string): string {
+  let cleaned = rawPath.trim().replace(/\\/g, "/");
+  if (workspaceDir) {
+    const normWs = workspaceDir.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normWs && cleaned.startsWith(`${normWs}/`)) {
+      cleaned = cleaned.slice(normWs.length + 1);
+    }
+  }
+  cleaned = cleaned.replace(/^\.\/+/, "").replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+  return cleaned;
+}
+
+function fileNameFromPath(filePath: string): string {
+  const parts = filePath.split("/");
+  return parts[parts.length - 1] || filePath;
+}
+
+function inferGeneratedFileKind(
+  filePath: string,
+  explicitKind?: ArtifactRecord["kind"] | string
+): GeneratedFileKind {
+  if (explicitKind === "report") return "report";
+  if (explicitKind === "figure") return "figure";
+  if (explicitKind === "data") return "data";
+
+  const lower = filePath.toLowerCase();
+  if (/\.(md|markdown)$/.test(lower)) return "report";
+  if (/\.(png|jpe?g|gif|svg|webp)$/.test(lower)) return "figure";
+  if (/\.(csv|tsv|xlsx|xls|parquet|json|jsonl|pkl|joblib)$/.test(lower)) return "data";
+  if (/\.(py|ts|tsx|js|jsx|sh|sql|r|ipynb|ya?ml|toml|html)$/.test(lower)) return "code";
+  return "file";
+}
+
+function artifactToGeneratedFile(art: ArtifactRecord): GeneratedFileRecord {
+  const normalizedPath = normalizeRelativePath(art.path);
+  const name = fileNameFromPath(normalizedPath);
+  return {
+    path: normalizedPath,
+    name,
+    kind: inferGeneratedFileKind(normalizedPath, art.kind),
+    title: art.title || name,
+    description: art.description || undefined,
+    sizeBytes: art.size_bytes,
+    createdAt: art.created_at,
+    previewUrl: art.previewUrl,
+  };
+}
+
+function mergeGeneratedFiles(
+  existing: GeneratedFileRecord[],
+  incoming: GeneratedFileRecord[]
+): GeneratedFileRecord[] {
+  if (incoming.length === 0) return existing;
+  const byPath = new Map<string, GeneratedFileRecord>();
+  const order: string[] = [];
+
+  for (const item of existing) {
+    const key = normalizeRelativePath(item.path);
+    if (!key) continue;
+    byPath.set(key, { ...item, path: key, name: item.name || fileNameFromPath(key) });
+    order.push(key);
+  }
+
+  for (const item of incoming) {
+    const key = normalizeRelativePath(item.path);
+    if (!key) continue;
+    const prev = byPath.get(key);
+    if (!prev) {
+      byPath.set(key, { ...item, path: key, name: item.name || fileNameFromPath(key) });
+      order.push(key);
+    } else {
+      byPath.set(key, {
+        ...prev,
+        ...item,
+        path: key,
+        name: item.name || prev.name || fileNameFromPath(key),
+        kind: item.kind !== "file" ? item.kind : prev.kind,
+        title: item.title || prev.title,
+        description: item.description || prev.description,
+        sizeBytes: item.sizeBytes ?? prev.sizeBytes,
+        createdAt: item.createdAt || prev.createdAt,
+        previewUrl: item.previewUrl || prev.previewUrl,
+      });
+    }
+  }
+
+  return order.map((key) => byPath.get(key)!);
+}
+
+function isSafeAgentFilePath(relPath: string): boolean {
+  if (!relPath || relPath.includes("..")) return false;
+  if (relPath.startsWith(".pilab/") || relPath === "plan.json" || relPath === "plan.md") {
+    return false;
+  }
+  return true;
+}
+
+function extractGeneratedFilesFromToolCall(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  details: unknown,
+  workspaceDir?: string
+): GeneratedFileRecord[] {
+  const results: GeneratedFileRecord[] = [];
+  const pushPath = (
+    rawPath: unknown,
+    meta?: { title?: string; description?: string; kind?: string; sizeBytes?: number; createdAt?: string; previewUrl?: string }
+  ) => {
+    if (typeof rawPath !== "string" || !rawPath.trim()) return;
+    const normalized = normalizeRelativePath(rawPath, workspaceDir);
+    if (!isSafeAgentFilePath(normalized)) return;
+    const name = fileNameFromPath(normalized);
+    results.push({
+      path: normalized,
+      name,
+      kind: inferGeneratedFileKind(normalized, meta?.kind),
+      title: meta?.title || name,
+      description: meta?.description,
+      sizeBytes: meta?.sizeBytes,
+      createdAt: meta?.createdAt,
+      previewUrl: meta?.previewUrl,
+    });
+  };
+
+  if (toolName === "write") {
+    pushPath(args?.path ?? args?.file_path ?? args?.filePath);
+  } else if (toolName === "register_artifact") {
+    const detailsObj =
+      details && typeof details === "object"
+        ? (details as Record<string, unknown>)
+        : undefined;
+    const artifactDetail =
+      detailsObj?.artifact && typeof detailsObj.artifact === "object"
+        ? (detailsObj.artifact as Partial<ArtifactRecord>)
+        : undefined;
+    pushPath(artifactDetail?.path ?? args?.path, {
+      title:
+        typeof artifactDetail?.title === "string"
+          ? artifactDetail.title
+          : typeof args?.title === "string"
+            ? args.title
+            : undefined,
+      description:
+        typeof artifactDetail?.description === "string"
+          ? artifactDetail.description
+          : typeof args?.description === "string"
+            ? args.description
+            : undefined,
+      kind:
+        typeof artifactDetail?.kind === "string"
+          ? artifactDetail.kind
+          : typeof args?.kind === "string"
+            ? args.kind
+            : undefined,
+      sizeBytes:
+        typeof artifactDetail?.size_bytes === "number"
+          ? artifactDetail.size_bytes
+          : undefined,
+      createdAt:
+        typeof artifactDetail?.created_at === "string"
+          ? artifactDetail.created_at
+          : undefined,
+      previewUrl:
+        typeof artifactDetail?.previewUrl === "string"
+          ? artifactDetail.previewUrl
+          : undefined,
+    });
+  } else if (toolName === "execute_python" && details && typeof details === "object") {
+    const detailsObj = details as Record<string, unknown>;
+    const candidateLists = [
+      detailsObj.artifacts,
+      detailsObj.files,
+      detailsObj.generated_files,
+      detailsObj.saved_files,
+    ];
+    for (const list of candidateLists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (typeof item === "string") {
+          pushPath(item);
+        } else if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          pushPath(rec.path, {
+            title: typeof rec.title === "string" ? rec.title : undefined,
+            description: typeof rec.description === "string" ? rec.description : undefined,
+            kind: typeof rec.kind === "string" ? rec.kind : undefined,
+            sizeBytes:
+              typeof rec.size_bytes === "number"
+                ? rec.size_bytes
+                : typeof rec.sizeBytes === "number"
+                  ? rec.sizeBytes
+                  : undefined,
+          });
+        }
+      }
+    }
+  }
+
+  return mergeGeneratedFiles([], results);
+}
+
+function hydrateRestoredMessagesWithFiles(
+  messages: ChatMessage[],
+  sessionFiles: GeneratedFileRecord[],
+  workspaceDir?: string
+): ChatMessage[] {
+  if (messages.length === 0) return messages;
+
+  const attachedPaths = new Set<string>();
+  const hydrated = messages.map((msg) => {
+    if (msg.role !== "assistant") return msg;
+    let msgFiles = msg.generatedFiles ? [...msg.generatedFiles] : [];
+    for (const tc of msg.toolCalls ?? []) {
+      if (tc.state === "output-error") continue;
+      const fromTool = extractGeneratedFilesFromToolCall(
+        tc.name,
+        tc.args,
+        tc.details,
+        workspaceDir
+      );
+      if (fromTool.length > 0) {
+        msgFiles = mergeGeneratedFiles(msgFiles, fromTool);
+      }
+    }
+    for (const f of msgFiles) attachedPaths.add(f.path);
+    return msgFiles.length > 0 ? { ...msg, generatedFiles: msgFiles } : msg;
+  });
+
+  if (sessionFiles.length === 0) return hydrated;
+
+  const unattached = sessionFiles.filter((f) => !attachedPaths.has(f.path));
+  if (unattached.length === 0) return hydrated;
+
+  // Map unattached session files to assistant messages that mention them, or fall back to the last assistant message.
+  const lastAssistantIdx = [...hydrated]
+    .map((m, idx) => ({ m, idx }))
+    .filter(({ m }) => m.role === "assistant")
+    .pop()?.idx;
+
+  if (lastAssistantIdx === undefined) return hydrated;
+
+  const extraByIdx = new Map<number, GeneratedFileRecord[]>();
+  for (const file of unattached) {
+    let targetIdx = lastAssistantIdx;
+    for (let i = hydrated.length - 1; i >= 0; i--) {
+      const m = hydrated[i];
+      if (
+        m.role === "assistant" &&
+        m.content &&
+        (m.content.includes(file.path) || m.content.includes(file.name))
+      ) {
+        targetIdx = i;
+        break;
+      }
+    }
+    const existingList = extraByIdx.get(targetIdx) ?? [];
+    existingList.push(file);
+    extraByIdx.set(targetIdx, existingList);
+  }
+
+  return hydrated.map((msg, idx) => {
+    const extras = extraByIdx.get(idx);
+    if (!extras || extras.length === 0) return msg;
+    return {
+      ...msg,
+      generatedFiles: mergeGeneratedFiles(msg.generatedFiles ?? [], extras),
+    };
+  });
+}
+
 function createEmptySessionPlaceholder(mode: Profile): SessionRecord {
   return {
     id: "",
@@ -69,6 +342,7 @@ function createEmptySessionPlaceholder(mode: Profile): SessionRecord {
     metrics: null,
     reportMarkdown: null,
     files: [],
+    agentFiles: [],
   };
 }
 
@@ -78,8 +352,10 @@ export function PiLabWorkspace() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [defaultMode, setDefaultMode] = useState<Profile>("full");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("report");
+  const [selectedFile, setSelectedFile] = useState<GeneratedFileRecord | null>(null);
+  const [pickingProject, setPickingProject] = useState(false);
   const [health, setHealth] = useState<BackendHealth | null>(null);
   const [providersState, setProvidersState] =
     useState<ProvidersStateResponse | null>(null);
@@ -89,6 +365,7 @@ export function PiLabWorkspace() {
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const streams = useRef(new Map<string, AbortController>());
   const creatingSessionRef = useRef(false);
+  const pickingProjectRef = useRef(false);
 
   // Open local workspace folder dialog & Settings dialog
   const [folderDialogOpen, setFolderDialogOpen] = useState(false);
@@ -151,7 +428,7 @@ export function PiLabWorkspace() {
             hour: "2-digit", minute: "2-digit",
           }),
           messages: [], plan: null, artifacts: [], experiments: [], metrics: null,
-          reportMarkdown: null, files: [],
+          reportMarkdown: null, files: [], agentFiles: [],
         })),
         ...prev,
       ]);
@@ -251,33 +528,106 @@ export function PiLabWorkspace() {
   );
 
   const refreshSessionWorkspaceState = useCallback(
-    async (sessionId: string, workspaceDir?: string, history = false) => {
+    async (
+      sessionId: string,
+      workspaceDir?: string,
+      history = false,
+      attachNewFilesToMessageId?: string
+    ) => {
       try {
-        const [state, filesResp] = await Promise.all([
-          fetchSessionState(sessionId, workspaceDir, history),
-          fetchWorkspaceFiles(sessionId, workspaceDir),
-        ]);
+        const state = await fetchSessionState(sessionId, workspaceDir, history);
 
         const reportArtifact = state.artifacts.find((a) => a.kind === "report");
         const reportPath = reportArtifact?.path ?? "reports/analysis_report.md";
-        const reportText = !reportArtifact && state.hasDefaultReport === false ? null : await fetchSessionTextFile(
-          sessionId,
-          reportPath,
-          state.workspaceDir
-        );
+        const reportText =
+          !reportArtifact && state.hasDefaultReport === false
+            ? null
+            : await fetchSessionTextFile(
+                sessionId,
+                reportPath,
+                state.workspaceDir
+              );
 
-        updateSession(sessionId, (prev) => ({
-          ...prev,
-          workspaceDir: state.workspaceDir || prev.workspaceDir,
-          messages: prev.messages.length ? prev.messages : state.messages ?? prev.messages,
-          plan: state.plan,
-          artifacts: state.artifacts.length > 0 ? state.artifacts : prev.artifacts,
-          experiments:
-            state.experiments.length > 0 ? state.experiments : prev.experiments,
-          metrics: state.metrics ?? prev.metrics,
-          reportMarkdown: reportText ?? prev.reportMarkdown,
-          files: filesResp.entries,
-        }));
+        const artifactFiles = state.artifacts.map(artifactToGeneratedFile);
+        const reportFiles: GeneratedFileRecord[] =
+          reportText !== null || state.hasDefaultReport
+            ? [
+                {
+                  path: normalizeRelativePath(reportPath),
+                  name: fileNameFromPath(normalizeRelativePath(reportPath)),
+                  kind: "report",
+                  title: reportArtifact?.title || "分析报告",
+                  description: reportArtifact?.description,
+                  sizeBytes: reportArtifact?.size_bytes,
+                  createdAt: reportArtifact?.created_at,
+                },
+              ]
+            : [];
+
+        updateSession(sessionId, (prev) => {
+          const effectiveWorkspaceDir = state.workspaceDir || prev.workspaceDir;
+          const baseMessages = prev.messages.length
+            ? prev.messages
+            : (state.messages ?? prev.messages);
+
+          const toolDerivedFiles: GeneratedFileRecord[] = [];
+          for (const msg of baseMessages) {
+            if (msg.role !== "assistant") continue;
+            for (const tc of msg.toolCalls ?? []) {
+              if (tc.state === "output-error") continue;
+              toolDerivedFiles.push(
+                ...extractGeneratedFilesFromToolCall(
+                  tc.name,
+                  tc.args,
+                  tc.details,
+                  effectiveWorkspaceDir
+                )
+              );
+            }
+          }
+
+          const derivedFiles = mergeGeneratedFiles(
+            mergeGeneratedFiles(artifactFiles, reportFiles),
+            toolDerivedFiles
+          );
+          const prevPaths = new Set(prev.agentFiles.map((f) => f.path));
+          const mergedAgentFiles = mergeGeneratedFiles(prev.agentFiles, derivedFiles);
+          const newlyDiscovered = derivedFiles.filter((f) => !prevPaths.has(f.path));
+
+          let nextMessages = baseMessages;
+          if (!prev.messages.length && state.messages?.length) {
+            nextMessages = hydrateRestoredMessagesWithFiles(
+              state.messages,
+              mergedAgentFiles,
+              effectiveWorkspaceDir
+            );
+          } else if (attachNewFilesToMessageId && newlyDiscovered.length > 0) {
+            nextMessages = baseMessages.map((m) =>
+              m.id === attachNewFilesToMessageId
+                ? {
+                    ...m,
+                    generatedFiles: mergeGeneratedFiles(
+                      m.generatedFiles ?? [],
+                      newlyDiscovered
+                    ),
+                  }
+                : m
+            );
+          }
+
+          return {
+            ...prev,
+            workspaceDir: effectiveWorkspaceDir,
+            messages: nextMessages,
+            plan: state.plan,
+            artifacts: state.artifacts.length > 0 ? state.artifacts : prev.artifacts,
+            experiments:
+              state.experiments.length > 0 ? state.experiments : prev.experiments,
+            metrics: state.metrics ?? prev.metrics,
+            reportMarkdown: reportText ?? prev.reportMarkdown,
+            agentFiles: mergedAgentFiles,
+          };
+        });
       } catch {
         // Backend offline or session not yet materialized
       }
@@ -290,7 +640,6 @@ export function PiLabWorkspace() {
       const id = `web_${Date.now()}`;
       const mode = defaultMode;
       let resolvedDir = explicitWorkspaceDir?.trim() || "";
-      let initialFiles: SessionRecord["files"] = [];
 
       try {
         const { provider, model } = selectedModelRef.current;
@@ -301,8 +650,6 @@ export function PiLabWorkspace() {
           ...capabilities(mode),
         });
         resolvedDir = created.workspaceDir;
-        const listed = await fetchWorkspaceFiles(id, resolvedDir);
-        initialFiles = listed.entries;
       } catch {
         resolvedDir = resolvedDir || `workspace/${id}`;
       }
@@ -326,15 +673,50 @@ export function PiLabWorkspace() {
         experiments: [],
         metrics: null,
         reportMarkdown: null,
-        files: initialFiles,
+        files: [],
+        agentFiles: [],
       };
 
       setSessions((prev) => [newSession, ...prev]);
       setActiveSessionId(id);
-      setInspectorTab(initialFiles.length > 0 ? "files" : "plan");
+      setSelectedFile(null);
     },
     [defaultMode]
   );
+
+  const handleNewProject = useCallback(async () => {
+    if (pickingProjectRef.current) return;
+    pickingProjectRef.current = true;
+    setPickingProject(true);
+    try {
+      const res = await pickLocalDirectory("选择工作目录");
+      if (!res.cancelled && res.path) {
+        await createNewSession(res.path);
+      } else if (!res.supported) {
+        setFolderDialogOpen(true);
+      }
+    } finally {
+      pickingProjectRef.current = false;
+      setPickingProject(false);
+    }
+  }, [createNewSession]);
+
+  const handleOpenGeneratedFile = useCallback((file: GeneratedFileRecord) => {
+    setSelectedFile(file);
+    setInspectorTab("files");
+    setInspectorOpen(true);
+  }, []);
+
+  const handleClearSelectedFile = useCallback(() => {
+    setSelectedFile(null);
+  }, []);
+
+  const handleInspectorTabChange = useCallback((tab: InspectorTab) => {
+    setInspectorTab(tab);
+    if (tab !== "files") {
+      setSelectedFile(null);
+    }
+  }, []);
 
   const handleDeleteSession = useCallback(
     async (sessionId: string) => {
@@ -348,9 +730,13 @@ export function PiLabWorkspace() {
       }
       const next = sessions.find((s) => s.id !== sessionId && s.deletion !== "pending");
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-      setActiveSessionId((current) =>
-        current === sessionId ? (next?.id ?? null) : current
-      );
+      setActiveSessionId((current) => {
+        if (current === sessionId) {
+          setSelectedFile(null);
+          return next?.id ?? null;
+        }
+        return current;
+      });
     },
     [sessions, updateSession]
   );
@@ -400,6 +786,7 @@ export function PiLabWorkspace() {
           metrics: null,
           reportMarkdown: null,
           files: [],
+          agentFiles: [],
         };
         targetSession = createdSession;
         streams.current.set(id, controller);
@@ -546,37 +933,89 @@ export function PiLabWorkspace() {
               ),
             }));
           } else if (ev.type === "tool_end") {
-            updateSession(sid, (prev) => ({
-              ...prev,
-              messages: prev.messages.map((m) =>
-                m.id === asstId
-                  ? {
-                      ...m,
-                      toolCalls: (m.toolCalls ?? []).map((tc) =>
-                        tc.id === ev.toolCallId
-                          ? {
-                              ...tc,
-                              state: ev.isError ? "output-error" : "output-available",
-                              outputText: ev.isError ? undefined : ev.text,
-                              errorText: ev.isError ? ev.text : undefined,
-                              details: ev.details,
-                            }
-                          : tc
-                      ),
-                    }
-                  : m
-              ),
-            }));
+            updateSession(sid, (prev) => {
+              let extracted: GeneratedFileRecord[] = [];
+              const nextMessages: ChatMessage[] = prev.messages.map((m) => {
+                if (m.id !== asstId) return m;
+                const matchedTc = (m.toolCalls ?? []).find(
+                  (tc) => tc.id === ev.toolCallId
+                );
+                if (!ev.isError) {
+                  extracted = extractGeneratedFilesFromToolCall(
+                    ev.toolName,
+                    matchedTc?.args,
+                    ev.details,
+                    prev.workspaceDir
+                  );
+                }
+                return {
+                  ...m,
+                  toolCalls: (m.toolCalls ?? []).map((tc) =>
+                    tc.id === ev.toolCallId
+                      ? {
+                          ...tc,
+                          state: ev.isError
+                            ? ("output-error" as const)
+                            : ("output-available" as const),
+                          outputText: ev.isError ? undefined : ev.text,
+                          errorText: ev.isError ? ev.text : undefined,
+                          details: ev.details,
+                        }
+                      : tc
+                  ),
+                  ...(extracted.length > 0
+                    ? {
+                        generatedFiles: mergeGeneratedFiles(
+                          m.generatedFiles ?? [],
+                          extracted
+                        ),
+                      }
+                    : {}),
+                };
+              });
+              return {
+                ...prev,
+                messages: nextMessages,
+                agentFiles:
+                  extracted.length > 0
+                    ? mergeGeneratedFiles(prev.agentFiles, extracted)
+                    : prev.agentFiles,
+              };
+            });
           } else if (ev.type === "plan_update") {
             updateSession(sid, (prev) => ({ ...prev, plan: ev.plan }));
-            setInspectorTab("plan");
           } else if (ev.type === "artifact_registered") {
-            updateSession(sid, (prev) => ({ ...prev, artifacts: ev.artifacts }));
-            if (ev.artifact.kind === "report") {
-              setInspectorTab("report");
-            } else if (ev.artifact.kind === "figure") {
-              setInspectorTab("artifacts");
-            }
+            updateSession(sid, (prev) => {
+              const prevArtifactPaths = new Set(
+                prev.artifacts.map((a) => normalizeRelativePath(a.path))
+              );
+              const allGenerated = ev.artifacts.map(artifactToGeneratedFile);
+              const singleGenerated = artifactToGeneratedFile(ev.artifact);
+              const diffGenerated = allGenerated.filter(
+                (f) => !prevArtifactPaths.has(f.path)
+              );
+              const turnGenerated = mergeGeneratedFiles(
+                [singleGenerated],
+                diffGenerated
+              );
+
+              return {
+                ...prev,
+                artifacts: ev.artifacts,
+                agentFiles: mergeGeneratedFiles(prev.agentFiles, allGenerated),
+                messages: prev.messages.map((m) =>
+                  m.id === asstId
+                    ? {
+                        ...m,
+                        generatedFiles: mergeGeneratedFiles(
+                          m.generatedFiles ?? [],
+                          turnGenerated
+                        ),
+                      }
+                    : m
+                ),
+              };
+            });
           } else if (ev.type === "metrics" || ev.type === "done") {
             updateSession(sid, (prev) => ({
               ...prev,
@@ -620,7 +1059,9 @@ export function PiLabWorkspace() {
         sid,
         targetSession.workspaceDir.startsWith("workspace/")
           ? undefined
-          : targetSession.workspaceDir
+          : targetSession.workspaceDir,
+        false,
+        asstId
       );
     } catch (err) {
       const isAbort = controller.signal.aborted;
@@ -669,6 +1110,7 @@ export function PiLabWorkspace() {
           health={health}
           onSelectSession={(id) => {
             setActiveSessionId(id);
+            setSelectedFile(null);
             const found = sessions.find((s) => s.id === id);
             if (found) {
               refreshSessionWorkspaceState(
@@ -681,12 +1123,14 @@ export function PiLabWorkspace() {
             }
           }}
           onNewTempSession={() => createNewSession()}
-          onOpenFolderDialog={() => setFolderDialogOpen(true)}
+          onNewProject={handleNewProject}
+          pickingProject={pickingProject}
           onDeleteSession={handleDeleteSession}
           onToggleTheme={handleToggleTheme}
           onToggleDefaultMode={setDefaultMode}
           onCollapse={() => setSidebarCollapsed(true)}
           onJumpToMetrics={() => {
+            setSelectedFile(null);
             setInspectorOpen(true);
             setInspectorTab("experiments");
           }}
@@ -723,7 +1167,9 @@ export function PiLabWorkspace() {
               onRefreshModels={handleRefreshModels}
               onExpandSidebar={() => setSidebarCollapsed(false)}
               onToggleInspector={() => setInspectorOpen((v) => !v)}
-              onOpenFolderDialog={() => setFolderDialogOpen(true)}
+              onNewProject={handleNewProject}
+              pickingProject={pickingProject}
+              onOpenGeneratedFile={handleOpenGeneratedFile}
               onOpenSettings={() => setSettingsOpen(true)}
             />
           </ResizablePanel>
@@ -735,7 +1181,10 @@ export function PiLabWorkspace() {
                 <InspectorPane
                   session={inspectorSession}
                   activeTab={inspectorTab}
-                  onTabChange={setInspectorTab}
+                  onTabChange={handleInspectorTabChange}
+                  selectedFile={selectedFile}
+                  onSelectFile={handleOpenGeneratedFile}
+                  onClearSelectedFile={handleClearSelectedFile}
                   onRefresh={() => {
                     if (activeSession) {
                       refreshSessionWorkspaceState(

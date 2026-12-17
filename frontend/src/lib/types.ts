@@ -94,6 +94,26 @@ export interface ToolCallItem {
   details?: unknown;
 }
 
+export interface PickDirectoryResponse {
+  path: string | null;
+  cancelled: boolean;
+  supported: boolean;
+  error?: string;
+}
+
+export type GeneratedFileKind = "report" | "figure" | "data" | "code" | "file";
+
+export interface GeneratedFileRecord {
+  path: string;
+  name: string;
+  kind: GeneratedFileKind;
+  title?: string;
+  description?: string;
+  sizeBytes?: number;
+  createdAt?: string;
+  previewUrl?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -103,6 +123,7 @@ export interface ChatMessage {
   reasoningDurationSec?: number;
   toolCalls?: ToolCallItem[];
   attachments?: string[];
+  generatedFiles?: GeneratedFileRecord[];
   createdAt: string;
   isStreaming?: boolean;
 }
@@ -123,6 +144,7 @@ export interface SessionRecord {
   metrics: RunMetricsSnapshot | null;
   reportMarkdown: string | null;
   files: WorkspaceFileEntry[];
+  agentFiles: GeneratedFileRecord[];
 }
 
 export interface BackendHealth {

@@ -7,11 +7,11 @@ import {
   Loader2,
   RotateCw,
   Settings2,
-  Sparkles,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { BackendHealth, ProvidersStateResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { ModelProviderIcon } from "./model-provider-icon";
 
 export interface ModelSelectorPopoverProps {
   health: BackendHealth | null;
@@ -29,16 +29,6 @@ interface SelectableModel {
   modelId: string;
   modelName: string;
   isActive: boolean;
-}
-
-function getProviderAccentClass(providerId: string): string {
-  const id = providerId.toLowerCase();
-  if (id.includes("deepseek")) return "text-sky-500";
-  if (id.includes("google") || id.includes("gemini")) return "text-blue-500";
-  if (id.includes("openai") || id.includes("codex")) return "text-emerald-500";
-  if (id.includes("anthropic") || id.includes("claude")) return "text-brand";
-  if (id.includes("openrouter") || id.includes("groq")) return "text-violet-500";
-  return "text-brand";
 }
 
 export function ModelSelectorPopover({
@@ -226,7 +216,11 @@ export function ModelSelectorPopover({
           open && "bg-secondary text-foreground ring-1 ring-border"
         )}
       >
-        <Sparkles className="size-3 shrink-0 text-brand" />
+        <ModelProviderIcon
+          providerId={activeProvider}
+          modelId={activeModel}
+          className="size-3.5"
+        />
         <span className="truncate">{pillLabel}</span>
       </button>
 
@@ -326,11 +320,10 @@ export function ModelSelectorPopover({
                     )}
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                      <Sparkles
-                        className={cn(
-                          "size-4 shrink-0",
-                          getProviderAccentClass(item.providerId)
-                        )}
+                      <ModelProviderIcon
+                        providerId={item.providerId}
+                        modelId={item.modelId}
+                        className="size-4"
                       />
                       <div className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span

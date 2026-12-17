@@ -3,20 +3,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  ArrowUpRight,
+  FileCode2,
   FileSpreadsheet,
+  FileText,
   FolderOpen,
+  Image as ImageIcon,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
-  Sparkles,
   Square,
   X,
 } from "lucide-react";
 import {
   Conversation,
   ConversationContent,
-  ConversationEmptyState,
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
 import {
@@ -47,6 +49,7 @@ import {
 import { cn } from "@/lib/utils";
 import type {
   BackendHealth,
+  GeneratedFileRecord,
   ProvidersStateResponse,
   SessionRecord,
   ToolCallItem,
@@ -70,7 +73,9 @@ interface ChatPaneProps {
   onStop: () => void;
   onExpandSidebar: () => void;
   onToggleInspector: () => void;
-  onOpenFolderDialog: () => void;
+  onNewProject: () => void;
+  pickingProject?: boolean;
+  onOpenGeneratedFile: (file: GeneratedFileRecord) => void;
   onOpenSettings: () => void;
   onSelectModel?: (providerId: string, modelId: string) => Promise<void> | void;
   onRefreshModels?: () => Promise<void> | void;
@@ -89,21 +94,14 @@ const TOOL_LABELS: Record<string, string> = {
 
 function ToolCard({ tc }: { tc: ToolCallItem }) {
   const isPython = tc.name === "execute_python" && typeof tc.args?.code === "string";
-  const [open, setOpen] = useState(
+  const [initialOpen] = useState(
     () => tc.state === "input-available" || tc.state === "output-error"
   );
-  const userToggledRef = useRef(false);
-
-  useEffect(() => {
-    if (userToggledRef.current) return;
-    if (tc.state === "output-error") {
-      setOpen(true);
-    }
-  }, [tc.state]);
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const open = manualOpen ?? (tc.state === "output-error" ? true : initialOpen);
 
   const handleOpenChange = useCallback((nextOpen: boolean) => {
-    userToggledRef.current = true;
-    setOpen(nextOpen);
+    setManualOpen(nextOpen);
   }, []);
 
   return (
@@ -142,11 +140,44 @@ function ToolCard({ tc }: { tc: ToolCallItem }) {
   );
 }
 
-const QUICK_PROMPTS = [
-  "先概览当前目录的数据集，然后制定完整建模计划",
-  "对数据做缺失值、异常值与类别分布 EDA，保存高质量图表并登记产物",
-  "按防数据泄漏原则划分训练/测试集，建立 Baseline 并迭代优化记录到 experiment_log.jsonl",
-];
+const EMPTY_GREETINGS = [
+  "今天想从哪份数据开始探索？",
+  "准备好发现数据里的故事了吗？",
+  "把数据交给我，我们来找规律吧",
+  "新的一轮实验，从什么假设开始？",
+  "随时待命，今天要分析什么？",
+  "有想验证的想法吗？丢给我就好",
+  "手头有新的数据想聊聊吗？",
+  "今天想挖掘哪块指标背后的原因？",
+  "想先看分布、画图，还是直接建模？",
+  "数据已经就位，随时可以出发",
+  "这次想解开什么数据谜题？",
+  "把问题抛过来，我们一起拆解",
+  "从一份干净的探索性分析开始？",
+  "有什么想验证的猜想，尽管说",
+] as const;
+
+function getGeneratedFileIcon(file: GeneratedFileRecord) {
+  if (
+    file.kind === "figure" ||
+    /\.(png|jpe?g|gif|svg|webp|bmp)$/i.test(file.path)
+  ) {
+    return ImageIcon;
+  }
+  if (
+    file.kind === "data" ||
+    /\.(csv|tsv|xlsx|xls|parquet)$/i.test(file.path)
+  ) {
+    return FileSpreadsheet;
+  }
+  if (
+    file.kind === "code" ||
+    /\.(py|js|ts|tsx|jsx|json|jsonl|yaml|yml|sh|sql)$/i.test(file.path)
+  ) {
+    return FileCode2;
+  }
+  return FileText;
+}
 
 export function ChatPane({
   session,
@@ -165,14 +196,41 @@ export function ChatPane({
   onStop,
   onExpandSidebar,
   onToggleInspector,
-  onOpenFolderDialog,
+  onNewProject,
+  pickingProject,
+  onOpenGeneratedFile,
   onOpenSettings,
   onSelectModel,
   onRefreshModels,
 }: ChatPaneProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const lastGreetingIdxRef = useRef<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [greeting, setGreeting] = useState<string | null>(null);
+
+  const isEmptyConversation = !session || session.messages.length === 0;
+  const emptyGreetingKey = isEmptyConversation
+    ? (session?.id ?? "__no_session__")
+    : null;
+
+  useEffect(() => {
+    if (emptyGreetingKey === null) return;
+    const frameId = window.requestAnimationFrame(() => {
+      const prev = lastGreetingIdxRef.current;
+      let next = Math.floor(Math.random() * EMPTY_GREETINGS.length);
+      if (EMPTY_GREETINGS.length > 1 && next === prev) {
+        next =
+          (next +
+            1 +
+            Math.floor(Math.random() * (EMPTY_GREETINGS.length - 1))) %
+          EMPTY_GREETINGS.length;
+      }
+      lastGreetingIdxRef.current = next;
+      setGreeting(EMPTY_GREETINGS[next]);
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [emptyGreetingKey]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -226,9 +284,10 @@ export function ChatPane({
           )}
           <button
             type="button"
-            onClick={onOpenFolderDialog}
-            className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
-            title={session?.workspaceDir ?? "点击打开本地数据工作区目录"}
+            onClick={onNewProject}
+            disabled={pickingProject}
+            className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+            title={session?.workspaceDir ?? "新建项目并选择本地数据工作区目录"}
           >
             <FolderOpen className="size-3.5 shrink-0" />
             <span className="truncate max-w-[140px]">
@@ -297,38 +356,22 @@ export function ChatPane({
       )}
 
       {/* Streaming conversation feed powered by Vercel AI Elements */}
-      <Conversation className="flex-1 min-h-0">
-        <ConversationContent className="mx-auto w-full max-w-3xl gap-6 px-5 py-6">
-          {!session || session.messages.length === 0 ? (
-            <ConversationEmptyState className="py-16">
-              <div className="flex size-12 items-center justify-center rounded-2xl bg-brand/12 text-brand mb-2">
-                <Sparkles className="size-6" />
-              </div>
-              <h2 className="text-base font-semibold text-foreground">
-                开始新的数据科学分析任务
-              </h2>
-              <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
-                将 CSV / Excel 文件拖入此窗口，或直接分析当前本地目录（
-                <span className="font-mono text-foreground/80">
-                  {session?.workspaceName ?? "当前工作区"}
-                </span>
-                ）中的数据集。PiLab 会自动规划步骤、在有状态 Python Kernel 中迭代建模并生成带图报告。
-              </p>
-              <div className="mt-4 grid w-full max-w-xl gap-2">
-                {QUICK_PROMPTS.map((q) => (
-                  <button
-                    key={q}
-                    type="button"
-                    onClick={() => onDraftChange(q)}
-                    className="rounded-xl border border-border bg-card/70 px-3.5 py-2.5 text-left text-xs text-foreground/85 hover:border-brand/50 hover:bg-accent/60 transition-colors"
-                  >
-                    {q}
-                  </button>
-                ))}
-              </div>
-            </ConversationEmptyState>
-          ) : (
-            session.messages.map((msg) => (
+      {isEmptyConversation ? (
+        <div className="flex flex-1 min-h-0 flex-col items-center justify-center px-6 pb-8 text-center">
+          <p
+            data-testid="empty-greeting"
+            className={cn(
+              "min-h-8 max-w-xl text-xl font-medium tracking-tight text-foreground/90 transition-opacity duration-300 sm:text-2xl",
+              greeting ? "opacity-100" : "opacity-0"
+            )}
+          >
+            {greeting ?? "\u00A0"}
+          </p>
+        </div>
+      ) : (
+        <Conversation className="flex-1 min-h-0">
+          <ConversationContent className="mx-auto w-full max-w-3xl gap-6 px-5 py-6">
+            {session.messages.map((msg) => (
               <Message key={msg.id} from={msg.role}>
                 {msg.role === "user" ? (
                   <MessageContent className="rounded-2xl border border-border/70 bg-secondary/90 px-4 py-3 text-sm leading-relaxed">
@@ -387,14 +430,40 @@ export function ChatPane({
                         </MessageResponse>
                       </MessageContent>
                     )}
+
+                    {msg.generatedFiles && msg.generatedFiles.length > 0 && (
+                      <div
+                        className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-border/50 pt-2"
+                        data-testid="generated-files-links"
+                      >
+                        {msg.generatedFiles.map((file) => {
+                          const FileIcon = getGeneratedFileIcon(file);
+                          return (
+                            <button
+                              key={file.path}
+                              type="button"
+                              onClick={() => onOpenGeneratedFile(file)}
+                              title={file.path}
+                              className="group inline-flex max-w-full items-center gap-1.5 text-left text-xs text-brand hover:text-brand/85 hover:underline underline-offset-4 transition-colors cursor-pointer"
+                            >
+                              <FileIcon className="size-3.5 shrink-0 opacity-90" />
+                              <span className="truncate font-medium">
+                                {file.title || file.name}
+                              </span>
+                              <ArrowUpRight className="size-3 shrink-0 opacity-60 transition-opacity group-hover:opacity-100" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </Message>
-            ))
-          )}
-        </ConversationContent>
-        <ConversationScrollButton />
-      </Conversation>
+            ))}
+          </ConversationContent>
+          <ConversationScrollButton />
+        </Conversation>
+      )}
 
       {/* Floating rounded composer box inspired by Antigravity client */}
       <div className="shrink-0 px-4 pb-4 pt-1">
@@ -431,7 +500,7 @@ export function ChatPane({
               onChange={(e) => onDraftChange(e.target.value)}
               onKeyDown={handleKeyDown}
               rows={2}
-              placeholder="输入分析目标，或拖入 CSV / Excel 文件开始（Enter 发送，Shift+Enter 换行）..."
+              placeholder="Ask PiLab"
               className="w-full resize-none bg-transparent px-4 pt-3 pb-2 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
             />
 

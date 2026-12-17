@@ -11,6 +11,7 @@ import {
 } from "./agent.js";
 import { loadConfig, type PiLabConfig, resolveSafeWorkspacePath, validateSessionId } from "./config.js";
 import { PiLabApplication } from "./core/application.js";
+import { pickLocalDirectory } from "./core/directory-picker.js";
 import { stateDirectory } from "./core/session-context.js";
 import { WebSessions } from "./core/web-sessions.js";
 import { loadArtifacts } from "./tools/register_artifact.js";
@@ -103,8 +104,16 @@ function readJsonlIfExists(filePath: string): unknown[] {
   }
 }
 
-export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) {
+export interface BackendServerOptions {
+  pickDirectory?: typeof pickLocalDirectory;
+}
+
+export function createBackendServer(
+  configOverrides: Partial<PiLabConfig> = {},
+  serverOptions: BackendServerOptions = {},
+) {
   const baseConfig = loadConfig(configOverrides);
+  const pickDirectory = serverOptions.pickDirectory ?? pickLocalDirectory;
   const agentDir = path.join(baseConfig.pilabHomeDir, "agent");
   fs.mkdirSync(agentDir, { recursive: true });
 
@@ -472,6 +481,16 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           activeAgentSessions: sessions.size,
           runtime: runtimeStatus,
         });
+        return;
+      }
+
+      // 1b. System: native OS directory picker (Finder / File Explorer / zenity / kdialog)
+      if (req.method === "POST" && pathname === "/api/system/pick-directory") {
+        const body = await readJsonBody<{ prompt?: string }>(req);
+        const result = await pickDirectory({
+          prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+        });
+        sendJson(res, 200, result);
         return;
       }
 

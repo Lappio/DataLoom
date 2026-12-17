@@ -4,6 +4,7 @@ import type {
   ChatMessage,
   BackendHealth,
   ExperimentEntry,
+  PickDirectoryResponse,
   PlanDocument,
   ProvidersStateResponse,
   RunMetricsSnapshot,
@@ -81,6 +82,35 @@ export function capabilities(mode: Profile) {
     enableCustomTools: mode === "full" || mode === "tools-only",
     enableSkills: mode === "full" || mode === "skills-only",
   };
+}
+
+export async function pickLocalDirectory(
+  prompt?: string
+): Promise<PickDirectoryResponse> {
+  try {
+    const resp = await fetch(`${BACKEND_URL}/api/system/pick-directory`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(prompt ? { prompt } : {}),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      return {
+        path: null,
+        cancelled: false,
+        supported: false,
+        error: errText || `Directory picker request failed (${resp.status})`,
+      };
+    }
+    return (await resp.json()) as PickDirectoryResponse;
+  } catch (err) {
+    return {
+      path: null,
+      cancelled: false,
+      supported: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export async function listSavedSessions(): Promise<{
