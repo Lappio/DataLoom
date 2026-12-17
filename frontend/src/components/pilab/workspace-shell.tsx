@@ -356,6 +356,7 @@ export function PiLabWorkspace() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("report");
   const [selectedFile, setSelectedFile] = useState<GeneratedFileRecord | null>(null);
   const [pickingProject, setPickingProject] = useState(false);
+  const [newChatCounter, setNewChatCounter] = useState(0);
   const [health, setHealth] = useState<BackendHealth | null>(null);
   const [providersState, setProvidersState] =
     useState<ProvidersStateResponse | null>(null);
@@ -683,6 +684,15 @@ export function PiLabWorkspace() {
     },
     [defaultMode]
   );
+
+  const handleNewChat = useCallback(() => {
+    setActiveSessionId(null);
+    setSelectedFile(null);
+    setDraft("");
+    setPendingFiles([]);
+    setInspectorOpen(false);
+    setNewChatCounter((c) => c + 1);
+  }, []);
 
   const handleNewProject = useCallback(async () => {
     if (pickingProjectRef.current) return;
@@ -1122,7 +1132,7 @@ export function PiLabWorkspace() {
               );
             }
           }}
-          onNewTempSession={() => createNewSession()}
+          onNewTempSession={handleNewChat}
           onNewProject={handleNewProject}
           pickingProject={pickingProject}
           onDeleteSession={handleDeleteSession}
@@ -1152,6 +1162,7 @@ export function PiLabWorkspace() {
               )}
               sidebarCollapsed={sidebarCollapsed}
               inspectorOpen={inspectorOpen}
+              greetingSeed={newChatCounter}
               pendingFiles={pendingFiles}
               draft={draft}
               onDraftChange={setDraft}

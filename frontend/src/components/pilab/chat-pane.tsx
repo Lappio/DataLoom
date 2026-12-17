@@ -75,6 +75,7 @@ interface ChatPaneProps {
   onToggleInspector: () => void;
   onNewProject: () => void;
   pickingProject?: boolean;
+  greetingSeed?: number;
   onOpenGeneratedFile: (file: GeneratedFileRecord) => void;
   onOpenSettings: () => void;
   onSelectModel?: (providerId: string, modelId: string) => Promise<void> | void;
@@ -141,21 +142,51 @@ function ToolCard({ tc }: { tc: ToolCallItem }) {
 }
 
 const EMPTY_GREETINGS = [
-  "今天想从哪份数据开始探索？",
-  "准备好发现数据里的故事了吗？",
-  "把数据交给我，我们来找规律吧",
-  "新的一轮实验，从什么假设开始？",
-  "随时待命，今天要分析什么？",
-  "有想验证的想法吗？丢给我就好",
-  "手头有新的数据想聊聊吗？",
-  "今天想挖掘哪块指标背后的原因？",
-  "想先看分布、画图，还是直接建模？",
-  "数据已经就位，随时可以出发",
-  "这次想解开什么数据谜题？",
-  "把问题抛过来，我们一起拆解",
-  "从一份干净的探索性分析开始？",
-  "有什么想验证的猜想，尽管说",
+  "What data are we exploring today?",
+  "Ready to uncover the story in your data?",
+  "Drop a dataset, let's find the signal.",
+  "What hypothesis shall we test first?",
+  "Turn raw numbers into clear answers.",
+  "Got a messy CSV? Hand it over.",
+  "Where shall we start investigating?",
+  "Ready for a fresh experiment?",
+  "Bring a question, we'll build the proof.",
+  "Curious about a pattern? Let's dig in.",
+  "Which dataset is on the bench today?",
+  "Let's plot something illuminating.",
+  "What are we modeling today?",
+  "Start with a question, end with a chart.",
+  "Let's slice, test, and verify.",
+  "Numbers not adding up? Let's check.",
+  "Time to test a bold hypothesis.",
+  "What should PiLab analyze next?",
+  "From raw tables to real insight.",
+  "Ready to explore a new angle?",
+  "Let's see what the data reveals.",
+  "What puzzle are we solving today?",
+  "Load a table, let's get curious.",
+  "Ready when you are — ask anything.",
 ] as const;
+
+function buildShuffledGreetingIndices(
+  length: number,
+  avoidNext: number | null
+): number[] {
+  const indices = Array.from({ length }, (_, idx) => idx);
+  for (let i = indices.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [indices[i], indices[j]] = [indices[j], indices[i]];
+  }
+  // Pop occurs from the end of the array; ensure it never repeats the previous greeting
+  if (length > 1 && avoidNext !== null && indices[length - 1] === avoidNext) {
+    const swapIdx = Math.floor(Math.random() * (length - 1));
+    [indices[length - 1], indices[swapIdx]] = [
+      indices[swapIdx],
+      indices[length - 1],
+    ];
+  }
+  return indices;
+}
 
 function getGeneratedFileIcon(file: GeneratedFileRecord) {
   if (
@@ -198,6 +229,7 @@ export function ChatPane({
   onToggleInspector,
   onNewProject,
   pickingProject,
+  greetingSeed = 0,
   onOpenGeneratedFile,
   onOpenSettings,
   onSelectModel,
@@ -205,32 +237,39 @@ export function ChatPane({
 }: ChatPaneProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const greetingBagRef = useRef<number[]>([]);
   const lastGreetingIdxRef = useRef<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [greeting, setGreeting] = useState<string | null>(null);
 
   const isEmptyConversation = !session || session.messages.length === 0;
   const emptyGreetingKey = isEmptyConversation
-    ? (session?.id ?? "__no_session__")
+    ? `${session?.id ?? "__no_session__"}::${greetingSeed}`
     : null;
 
   useEffect(() => {
     if (emptyGreetingKey === null) return;
     const frameId = window.requestAnimationFrame(() => {
-      const prev = lastGreetingIdxRef.current;
-      let next = Math.floor(Math.random() * EMPTY_GREETINGS.length);
-      if (EMPTY_GREETINGS.length > 1 && next === prev) {
-        next =
-          (next +
-            1 +
-            Math.floor(Math.random() * (EMPTY_GREETINGS.length - 1))) %
-          EMPTY_GREETINGS.length;
+      if (greetingBagRef.current.length === 0) {
+        greetingBagRef.current = buildShuffledGreetingIndices(
+          EMPTY_GREETINGS.length,
+          lastGreetingIdxRef.current
+        );
       }
-      lastGreetingIdxRef.current = next;
-      setGreeting(EMPTY_GREETINGS[next]);
+      const next = greetingBagRef.current.pop();
+      if (next !== undefined) {
+        lastGreetingIdxRef.current = next;
+        setGreeting(EMPTY_GREETINGS[next]);
+      }
     });
     return () => window.cancelAnimationFrame(frameId);
   }, [emptyGreetingKey]);
+
+  useEffect(() => {
+    if (greetingSeed > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [greetingSeed]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
