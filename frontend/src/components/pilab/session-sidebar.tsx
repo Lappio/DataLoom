@@ -11,7 +11,6 @@ import {
   PanelLeftClose,
   Plus,
   Settings,
-  Sparkles,
   Sun,
   Trash2,
 } from "lucide-react";
@@ -29,7 +28,7 @@ import type { BackendHealth, Profile, SessionRecord } from "@/lib/types";
 
 interface SessionSidebarProps {
   sessions: SessionRecord[];
-  activeSessionId: string;
+  activeSessionId: string | null;
   theme: "dark" | "light";
   defaultMode: Profile;
   health: BackendHealth | null;
@@ -196,73 +195,71 @@ export function SessionSidebar({
 
       <ScrollArea className="flex-1 px-2">
         <div className="space-y-3 pb-4">
-          {grouped.map(([workspaceName, group]) => (
-            <div key={workspaceName} className="space-y-0.5">
-              <div
-                className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-muted-foreground/90"
-                title={group.workspaceDir}
-              >
-                <FolderOpen className="size-3 shrink-0 text-muted-foreground/70" />
-                <span className="truncate">{workspaceName}</span>
-              </div>
-
-              {group.items.map((session) => {
-                const active = session.id === activeSessionId;
-                return (
-                  <div
-                    key={session.id}
-                    className={cn(
-                      "group relative flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs cursor-pointer transition-colors",
-                      active
-                        ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
-                        : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50 hover:text-foreground"
-                    )}
-                    onClick={() => onSelectSession(session.id)}
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5 pr-1">
-                      {session.isDemo && (
-                        <Sparkles className="size-3 shrink-0 text-brand" />
-                      )}
-                      <span className="truncate">{session.title}</span>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      {session.deletion === "pending" ? (
-                        <span role="status" className="text-muted-foreground">删除中…</span>
-                      ) : session.deletion === "failed" ? (
-                        <span role="alert" className="text-destructive">删除失败</span>
-                      ) : (
-                        <span
-                          className={cn(
-                            "text-[10px] text-muted-foreground/70",
-                            !session.isDemo && "group-hover:hidden"
-                          )}
-                        >
-                          {session.updatedAt}
-                        </span>
-                      )}
-                      {!session.isDemo && session.deletion !== "pending" && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteSession(session.id);
-                          }}
-                          className={session.deletion === "failed"
-                            ? "underline underline-offset-2"
-                            : "hidden group-hover:inline-flex items-center justify-center rounded p-0.5 text-muted-foreground hover:text-destructive"
-                          }
-                          aria-label={session.deletion === "failed" ? "重试删除会话" : "删除会话"}
-                        >
-                          {session.deletion === "failed" ? "重试" : <Trash2 className="size-3" />}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+          {grouped.length === 0 ? (
+            <div className="px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
+              暂无历史会话，点击上方「新建对话」或直接发送消息开始。
             </div>
-          ))}
+          ) : (
+            grouped.map(([workspaceName, group]) => (
+              <div key={workspaceName} className="space-y-0.5">
+                <div
+                  className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-muted-foreground/90"
+                  title={group.workspaceDir}
+                >
+                  <FolderOpen className="size-3 shrink-0 text-muted-foreground/70" />
+                  <span className="truncate">{workspaceName}</span>
+                </div>
+
+                {group.items.map((session) => {
+                  const active = session.id === activeSessionId;
+                  return (
+                    <div
+                      key={session.id}
+                      className={cn(
+                        "group relative flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs cursor-pointer transition-colors",
+                        active
+                          ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
+                          : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50 hover:text-foreground"
+                      )}
+                      onClick={() => onSelectSession(session.id)}
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5 pr-1">
+                        <span className="truncate">{session.title}</span>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {session.deletion === "pending" ? (
+                          <span role="status" className="text-muted-foreground">删除中…</span>
+                        ) : session.deletion === "failed" ? (
+                          <span role="alert" className="text-destructive">删除失败</span>
+                        ) : (
+                          <span className="text-[10px] text-muted-foreground/70 group-hover:hidden">
+                            {session.updatedAt}
+                          </span>
+                        )}
+                        {session.deletion !== "pending" && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteSession(session.id);
+                            }}
+                            className={session.deletion === "failed"
+                              ? "underline underline-offset-2"
+                              : "hidden group-hover:inline-flex items-center justify-center rounded p-0.5 text-muted-foreground hover:text-destructive"
+                            }
+                            aria-label={session.deletion === "failed" ? "重试删除会话" : "删除会话"}
+                          >
+                            {session.deletion === "failed" ? "重试" : <Trash2 className="size-3" />}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ))
+          )}
         </div>
       </ScrollArea>
 
@@ -286,13 +283,13 @@ export function SessionSidebar({
                   ? health.hasConfiguredAuth
                     ? "Backend Ready"
                     : "No Provider"
-                  : "Offline Demo"}
+                  : "Backend Offline"}
               </span>
             </div>
             <span className="font-mono text-[10px] text-muted-foreground/80 truncate max-w-[115px]">
               {backendOnline
                 ? health.model ?? "unconfigured"
-                : "demo"}
+                : "offline"}
             </span>
           </div>
           <div className="flex items-center justify-between text-[10px] text-muted-foreground/75">
@@ -302,7 +299,7 @@ export function SessionSidebar({
                 ? health.runtime?.status === "ok"
                   ? `active (${health.runtime.active_sessions ?? 0})`
                   : "lazy idle"
-                : "local"}
+                : "offline"}
             </span>
           </div>
         </div>

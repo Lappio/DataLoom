@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,14 +23,21 @@ import {
   listSavedSessions,
   deleteBackendSession,
   fetchBackendHealth,
+  fetchProvidersState,
   fetchSessionState,
   fetchSessionTextFile,
   fetchWorkspaceFiles,
+  saveProviderConfig,
   streamSessionChat,
   uploadSessionFile,
 } from "@/lib/api";
-import { createInitialDemoSessions } from "@/lib/demo-session";
-import type { BackendHealth, ChatMessage, Profile, SessionRecord } from "@/lib/types";
+import type {
+  BackendHealth,
+  ChatMessage,
+  Profile,
+  ProvidersStateResponse,
+  SessionRecord,
+} from "@/lib/types";
 import { ChatPane } from "./chat-pane";
 import { InspectorPane, type InspectorTab } from "./inspector-pane";
 import { SessionSidebar } from "./session-sidebar";
@@ -47,21 +54,41 @@ function nowTimeStr(): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+function createEmptySessionPlaceholder(mode: Profile): SessionRecord {
+  return {
+    id: "",
+    title: "新数据科学对话",
+    workspaceDir: "未绑定目录（发送消息后自动创建临时工作区）",
+    workspaceName: "临时会话",
+    mode,
+    updatedAt: "",
+    messages: [],
+    plan: null,
+    artifacts: [],
+    experiments: [],
+    metrics: null,
+    reportMarkdown: null,
+    files: [],
+  };
+}
+
 export function PiLabWorkspace() {
-  const [sessions, setSessions] = useState<SessionRecord[]>(() =>
-    createInitialDemoSessions()
-  );
-  const [activeSessionId, setActiveSessionId] = useState<string>("demo_telco_churn");
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [defaultMode, setDefaultMode] = useState<Profile>("full");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("report");
   const [health, setHealth] = useState<BackendHealth | null>(null);
+  const [providersState, setProvidersState] =
+    useState<ProvidersStateResponse | null>(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
 
   const [draft, setDraft] = useState("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const streams = useRef(new Map<string, AbortController>());
+  const creatingSessionRef = useRef(false);
 
   // Open local workspace folder dialog & Settings dialog
   const [folderDialogOpen, setFolderDialogOpen] = useState(false);
@@ -69,7 +96,11 @@ export function PiLabWorkspace() {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const activeSession =
-    sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+    sessions.find((s) => s.id === activeSessionId) ?? null;
+  const inspectorSession = useMemo(
+    () => activeSession ?? createEmptySessionPlaceholder(defaultMode),
+    [activeSession, defaultMode]
+  );
 
   // Sync dark/light class onto <html>
   useEffect(() => {
@@ -128,6 +159,88 @@ export function PiLabWorkspace() {
     return () => { cancelled = true; };
   }, [online]);
 
+  const handleRefreshModels = useCallback(async () => {
+    setModelsLoading(true);
+    try {
+      const [nextProviders, nextHealth] = await Promise.all([
+        fetchProvidersState().catch(() => null),
+        fetchBackendHealth(),
+      ]);
+      if (nextProviders) setProvidersState(nextProviders);
+      setHealth(nextHealth);
+    } finally {
+      setModelsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!online) return;
+    let cancelled = false;
+    setModelsLoading(true);
+    fetchProvidersState()
+      .then((resp) => {
+        if (!cancelled) setProvidersState(resp);
+      })
+      .catch(() => {
+        /* Keep existing provider list while backend reconnects. */
+      })
+      .finally(() => {
+        if (!cancelled) setModelsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [online]);
+
+  const selectedProvider =
+    (providersState?.hasConfiguredAuth ? providersState.activeProvider : null) ??
+    (health?.hasConfiguredAuth ? health.provider : null);
+  const selectedModel =
+    (providersState?.hasConfiguredAuth ? providersState.activeModel : null) ??
+    (health?.hasConfiguredAuth ? health.model : null);
+  const selectedModelRef = useRef<{
+    provider: string | null;
+    model: string | null;
+  }>({
+    provider: selectedProvider,
+    model: selectedModel,
+  });
+  selectedModelRef.current = {
+    provider: selectedProvider,
+    model: selectedModel,
+  };
+
+  const handleSelectModel = useCallback(
+    async (providerId: string, modelId: string) => {
+      const updated = await saveProviderConfig({
+        providerId,
+        modelId,
+        setAsDefault: true,
+      });
+      selectedModelRef.current = {
+        provider: updated.hasConfiguredAuth ? updated.activeProvider : null,
+        model: updated.hasConfiguredAuth ? updated.activeModel : null,
+      };
+      setProvidersState(updated);
+      const nextHealth = await fetchBackendHealth();
+      if (nextHealth) {
+        setHealth(nextHealth);
+      } else {
+        setHealth((prev) =>
+          prev
+            ? {
+                ...prev,
+                provider: updated.activeProvider,
+                model: updated.activeModel,
+                hasConfiguredAuth: updated.hasConfiguredAuth,
+              }
+            : prev
+        );
+      }
+    },
+    []
+  );
+
   const updateSession = useCallback(
     (sessionId: string, updater: (prev: SessionRecord) => SessionRecord) => {
       setSessions((list) =>
@@ -180,9 +293,11 @@ export function PiLabWorkspace() {
       let initialFiles: SessionRecord["files"] = [];
 
       try {
+        const { provider, model } = selectedModelRef.current;
         const created = await createBackendSession({
           sessionId: id,
           ...(resolvedDir ? { workspaceDir: resolvedDir } : {}),
+          ...(provider && model ? { provider, model } : {}),
           ...capabilities(mode),
         });
         resolvedDir = created.workspaceDir;
@@ -205,7 +320,6 @@ export function PiLabWorkspace() {
         workspaceName,
         mode,
         updatedAt: nowTimeStr(),
-        isDemo: false,
         messages: [],
         plan: null,
         artifacts: [],
@@ -232,55 +346,73 @@ export function PiLabWorkspace() {
         updateSession(sessionId, (prev) => ({ ...prev, deletion: "failed" }));
         return;
       }
-      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
       const next = sessions.find((s) => s.id !== sessionId && s.deletion !== "pending");
-      setActiveSessionId((current) => current === sessionId && next ? next.id : current);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setActiveSessionId((current) =>
+        current === sessionId ? (next?.id ?? null) : current
+      );
     },
     [sessions, updateSession]
   );
 
   const handleSend = useCallback(async () => {
-    if (activeSession.deletion === "pending" || streams.current.has(activeSession.id)) return;
+    if (
+      creatingSessionRef.current ||
+      (activeSession &&
+        (activeSession.deletion === "pending" ||
+          streams.current.has(activeSession.id)))
+    ) {
+      return;
+    }
     const trimmed = draft.trim();
     if (!trimmed && pendingFiles.length === 0) return;
 
-    // If user tries to chat inside the built-in showcase demo, spin up a live session seamlessly
+    // If no session exists yet, spin up a live session seamlessly
     let targetSession = activeSession;
-    if (targetSession.isDemo) {
-      const id = `web_${Date.now()}`;
-      let resolvedDir = `workspace/${id}`;
+    const controller = new AbortController();
+    if (!targetSession) {
+      creatingSessionRef.current = true;
       try {
-        const created = await createBackendSession({
-          sessionId: id,
-          ...capabilities(defaultMode),
-        });
-        resolvedDir = created.workspaceDir;
-      } catch {
-        // Fallback when backend isn't started yet
+        const id = `web_${Date.now()}`;
+        let resolvedDir = `workspace/${id}`;
+        try {
+          const { provider, model } = selectedModelRef.current;
+          const created = await createBackendSession({
+            sessionId: id,
+            ...(provider && model ? { provider, model } : {}),
+            ...capabilities(defaultMode),
+          });
+          resolvedDir = created.workspaceDir;
+        } catch {
+          // Fallback when backend isn't started yet
+        }
+        const createdSession: SessionRecord = {
+          id,
+          title: trimmed.slice(0, 18) || "新分析任务",
+          workspaceDir: resolvedDir,
+          workspaceName: "临时会话",
+          mode: defaultMode,
+          updatedAt: nowTimeStr(),
+          messages: [],
+          plan: null,
+          artifacts: [],
+          experiments: [],
+          metrics: null,
+          reportMarkdown: null,
+          files: [],
+        };
+        targetSession = createdSession;
+        streams.current.set(id, controller);
+        setSessions((prev) => [createdSession, ...prev]);
+        setActiveSessionId(id);
+      } finally {
+        creatingSessionRef.current = false;
       }
-      targetSession = {
-        id,
-        title: trimmed.slice(0, 18) || "新分析任务",
-        workspaceDir: resolvedDir,
-        workspaceName: "临时会话",
-        mode: defaultMode,
-        updatedAt: nowTimeStr(),
-        isDemo: false,
-        messages: [],
-        plan: null,
-        artifacts: [],
-        experiments: [],
-        metrics: null,
-        reportMarkdown: null,
-        files: [],
-      };
-      setSessions((prev) => [targetSession, ...prev]);
-      setActiveSessionId(id);
+    } else {
+      streams.current.set(targetSession.id, controller);
     }
 
     const sid = targetSession.id;
-    const controller = new AbortController();
-    streams.current.set(sid, controller);
     const filesToUpload = [...pendingFiles];
     setDraft("");
     setPendingFiles([]);
@@ -346,6 +478,7 @@ export function PiLabWorkspace() {
     const reasoningStartRef = { ts: 0 };
 
     try {
+      const { provider, model } = selectedModelRef.current;
       await streamSessionChat(
         {
           sessionId: sid,
@@ -353,6 +486,7 @@ export function PiLabWorkspace() {
           workspaceDir: targetSession.workspaceDir.startsWith("workspace/")
             ? undefined
             : targetSession.workspaceDir,
+          ...(provider && model ? { provider, model } : {}),
           ...capabilities(targetSession.mode),
           signal: controller.signal,
         },
@@ -518,8 +652,10 @@ export function PiLabWorkspace() {
   ]);
 
   const handleStop = useCallback(() => {
-    streams.current.get(activeSession.id)?.abort();
-  }, [activeSession.id]);
+    if (activeSession) {
+      streams.current.get(activeSession.id)?.abort();
+    }
+  }, [activeSession]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -527,14 +663,14 @@ export function PiLabWorkspace() {
       {!sidebarCollapsed && (
         <SessionSidebar
           sessions={sessions}
-          activeSessionId={activeSession.id}
+          activeSessionId={activeSession?.id ?? null}
           theme={theme}
           defaultMode={defaultMode}
           health={health}
           onSelectSession={(id) => {
             setActiveSessionId(id);
             const found = sessions.find((s) => s.id === id);
-            if (found && !found.isDemo) {
+            if (found) {
               refreshSessionWorkspaceState(
                 found.id,
                 found.workspaceDir.startsWith("workspace/")
@@ -565,7 +701,11 @@ export function PiLabWorkspace() {
             <ChatPane
               session={activeSession}
               health={health}
-              isStreaming={activeSession.messages.some(m => m.isStreaming)}
+              providersState={providersState}
+              modelsLoading={modelsLoading}
+              isStreaming={Boolean(
+                activeSession?.messages.some((m) => m.isStreaming)
+              )}
               sidebarCollapsed={sidebarCollapsed}
               inspectorOpen={inspectorOpen}
               pendingFiles={pendingFiles}
@@ -579,6 +719,8 @@ export function PiLabWorkspace() {
               }
               onSend={handleSend}
               onStop={handleStop}
+              onSelectModel={handleSelectModel}
+              onRefreshModels={handleRefreshModels}
               onExpandSidebar={() => setSidebarCollapsed(false)}
               onToggleInspector={() => setInspectorOpen((v) => !v)}
               onOpenFolderDialog={() => setFolderDialogOpen(true)}
@@ -591,11 +733,11 @@ export function PiLabWorkspace() {
               <ResizableHandle withHandle />
               <ResizablePanel defaultSize={50} minSize={28}>
                 <InspectorPane
-                  session={activeSession}
+                  session={inspectorSession}
                   activeTab={inspectorTab}
                   onTabChange={setInspectorTab}
                   onRefresh={() => {
-                    if (!activeSession.isDemo) {
+                    if (activeSession) {
                       refreshSessionWorkspaceState(
                         activeSession.id,
                         activeSession.workspaceDir.startsWith("workspace/")
@@ -662,12 +804,12 @@ export function PiLabWorkspace() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {/* Settings Modal (Providers: OpenCode Go, DeepSeek) */}
+      {/* Settings Modal */}
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         onUpdated={() => {
-          fetchBackendHealth().then((h) => setHealth(h));
+          void handleRefreshModels();
         }}
       />
     </div>

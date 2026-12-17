@@ -153,6 +153,12 @@ export interface ProviderConfigItem {
   placeholder: string;
   configured: boolean;
   authSource: string | null;
+  accountLabel?: string | null;
+  supportsApiKey?: boolean;
+  supportsOAuth?: boolean;
+  isCustom?: boolean;
+  baseUrl?: string | null;
+  apiProtocol?: string | null;
   models: ProviderModelItem[];
 }
 

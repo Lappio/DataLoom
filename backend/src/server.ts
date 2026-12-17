@@ -20,6 +20,7 @@ interface ActiveSessionEntry {
   handle: DataScienceAgentHandle;
   listeners: Set<(ev: PiLabStreamEvent) => void>;
   busy: boolean;
+  pendingModel?: { provider: string; model: string; forceRefresh?: boolean };
 }
 
 class SessionClosingError extends Error {}
@@ -122,31 +123,125 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
     return resolveModelAndRuntime(cfg, agentDir, settingsManager);
   }
 
+  const PROVIDER_DISPLAY_OVERRIDES: Record<string, string> = {
+    "openai-codex": "ChatGPT 订阅",
+    azure: "Azure OpenAI",
+  };
+
+  const PROVIDER_PRIORITY = [
+    "openai-codex",
+    "anthropic",
+    "openai",
+    "openrouter",
+    "google",
+    "opencode-go",
+    "deepseek",
+  ];
+
+  function extractSafeAccountLabel(entry: unknown): string | null {
+    if (!entry || typeof entry !== "object") return null;
+    const obj = entry as Record<string, unknown>;
+    for (const field of ["email", "accountEmail", "account_email", "username", "account"]) {
+      const val = obj[field];
+      if (typeof val === "string" && val.trim()) {
+        return val.trim();
+      }
+    }
+    return null;
+  }
+
   async function buildProvidersPayload() {
     const cfg = loadConfig(configOverrides);
     const settingsManager = SettingsManager.create(cfg.workspaceRoot, agentDir);
     const resolved = await resolveModelAndRuntime(cfg, agentDir, settingsManager);
     const { modelRuntime } = resolved;
 
-    const providers = await Promise.all(
-      CURATED_PROVIDERS.map(async (item) => {
-        const models = modelRuntime.getModels(item.id).map((m) => ({
+    const curatedById = new Map(CURATED_PROVIDERS.map((item) => [item.id, item]));
+    const runtimeProviders = modelRuntime.getProviders();
+    const runtimeById = new Map(runtimeProviders.map((p) => [p.id, p]));
+
+    const authDoc = readJsonIfExists<Record<string, unknown>>(path.join(agentDir, "auth.json")) ?? {};
+    const modelsDoc = readJsonIfExists<{
+      providers?: Record<string, { baseUrl?: string; api?: string }>;
+    }>(path.join(agentDir, "models.json"));
+    const customProvidersMap = modelsDoc?.providers ?? {};
+
+    const providerIds = new Set<string>();
+    for (const item of CURATED_PROVIDERS) providerIds.add(item.id);
+    for (const p of runtimeProviders) providerIds.add(p.id);
+    for (const customId of Object.keys(customProvidersMap)) providerIds.add(customId);
+
+    const rawProviders = await Promise.all(
+      Array.from(providerIds).map(async (id) => {
+        const curated = curatedById.get(id);
+        const runtimeProvider = runtimeById.get(id);
+        const customEntry = customProvidersMap[id];
+        const models = modelRuntime.getModels(id).map((m) => ({
           id: m.id,
           name: m.name || m.id,
         }));
-        const available = await modelRuntime.getAvailable(item.id);
-        const authStatus = modelRuntime.getProviderAuthStatus(item.id);
+        const available = await modelRuntime.getAvailable(id);
+        const authStatus = modelRuntime.getProviderAuthStatus(id);
+        const configured = available.length > 0 || authStatus.configured;
+        const isCustom = Boolean(customEntry);
+
+        // Omit empty placeholder built-in providers unless configured or custom
+        if (models.length === 0 && !configured && !isCustom && !curated) {
+          return null;
+        }
+
+        const providerAuth = runtimeProvider?.auth;
+        const supportsOAuth = Boolean(providerAuth?.oauth);
+        const supportsApiKey = isCustom
+          ? true
+          : providerAuth
+            ? Boolean(providerAuth.apiKey) || !supportsOAuth
+            : true;
+
+        const name =
+          PROVIDER_DISPLAY_OVERRIDES[id] ??
+          curated?.name ??
+          runtimeProvider?.name ??
+          id;
+
+        const description =
+          curated?.description ??
+          (isCustom
+            ? customEntry?.baseUrl
+              ? `Custom endpoint (${customEntry.baseUrl})`
+              : "Custom OpenAI-compatible provider"
+            : providerAuth?.oauth?.name ??
+              (models.length > 0 ? `${models.length} models available` : id));
+
         return {
-          id: item.id,
-          name: item.name,
-          description: item.description,
-          placeholder: item.placeholder,
-          configured: available.length > 0 || authStatus.configured,
+          id,
+          name,
+          description,
+          placeholder: curated?.placeholder ?? "sk-...",
+          configured,
           authSource: authStatus.source ?? null,
+          accountLabel: extractSafeAccountLabel(authDoc[id]),
+          supportsApiKey,
+          supportsOAuth,
+          isCustom,
+          baseUrl: customEntry?.baseUrl ?? runtimeProvider?.baseUrl ?? null,
+          apiProtocol: customEntry?.api ?? null,
           models,
         };
       }),
     );
+
+    const priorityIndex = new Map(PROVIDER_PRIORITY.map((id, idx) => [id, idx]));
+    const providers = rawProviders
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+      .sort((a, b) => {
+        const pa = priorityIndex.get(a.id);
+        const pb = priorityIndex.get(b.id);
+        if (pa !== undefined && pb !== undefined) return pa - pb;
+        if (pa !== undefined) return -1;
+        if (pb !== undefined) return 1;
+        return a.name.localeCompare(b.name, "en");
+      });
 
     return {
       agentDir,
@@ -167,6 +262,56 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
         sessions.delete(id);
       }
     }
+  }
+
+  async function syncSessionsToModel(provider: string, model: string, forceRefresh = false) {
+    for (const [id, entry] of sessions.entries()) {
+      if (closing.has(id)) continue;
+      if (entry.busy) {
+        entry.pendingModel = { provider, model, forceRefresh };
+        continue;
+      }
+      entry.pendingModel = undefined;
+      try {
+        await entry.handle.setModel(provider, model, { forceRefresh });
+      } catch {
+        // Fallback: if the live runtime cannot adopt the new provider/credential in-place, drop it so next turn reopens cleanly.
+        await entry.handle.dispose();
+        sessions.delete(id);
+      }
+    }
+  }
+
+  async function flushPendingModel(sessionId: string, entry: ActiveSessionEntry) {
+    const pending = entry.pendingModel;
+    if (!pending || closing.has(sessionId) || sessions.get(sessionId) !== entry) return;
+    entry.pendingModel = undefined;
+    try {
+      await entry.handle.setModel(pending.provider, pending.model, {
+        forceRefresh: pending.forceRefresh,
+      });
+    } catch {
+      // Next prompt will re-resolve or reopen cleanly if needed.
+    }
+  }
+
+  async function resolveDesiredChatModel(
+    cfg: PiLabConfig,
+    explicit?: { provider?: string; model?: string },
+  ): Promise<{ provider: string; model: string } | undefined> {
+    const expProvider = explicit?.provider?.trim();
+    const expModel = explicit?.model?.trim();
+    if (expProvider && expModel) {
+      return { provider: expProvider, model: expModel };
+    }
+    if (cfg.baseUrl || cfg.provider || cfg.model) {
+      return undefined;
+    }
+    const resolved = await inspectGlobalModelState();
+    if (resolved.model && resolved.hasConfiguredAuth) {
+      return { provider: resolved.model.provider, model: resolved.model.id };
+    }
+    return undefined;
   }
 
   function deleteSession(id: string): Promise<boolean> {
@@ -369,7 +514,15 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
             thinkingLevel: cfg.thinkingLevel,
           },
         );
-        await invalidateIdleSessions();
+        if (body.setAsDefault !== false) {
+          await syncSessionsToModel(
+            activated.provider,
+            activated.id,
+            Boolean(body.apiKey?.trim() || body.baseUrl?.trim()),
+          );
+        } else if (body.apiKey?.trim() || body.baseUrl?.trim()) {
+          await invalidateIdleSessions();
+        }
 
         sendJson(res, 200, {
           saved: true,
@@ -379,12 +532,18 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
         return;
       }
 
-      // 4. Settings: remove stored credential for a provider via Pi native logout()
+      // 4. Settings: remove stored credential for a provider via Pi native logout() (+ custom models.json cleanup)
       const deleteProviderMatch = pathname.match(/^\/api\/settings\/providers\/([^/]+)$/);
       if (req.method === "DELETE" && deleteProviderMatch) {
         const providerId = decodeURIComponent(deleteProviderMatch[1]);
         const modelRuntime = await createNativeModelRuntime(agentDir);
         await modelRuntime.logout(providerId);
+        const modelsJsonPath = path.join(agentDir, "models.json");
+        const modelsDoc = readJsonIfExists<{ providers?: Record<string, unknown> }>(modelsJsonPath);
+        if (modelsDoc?.providers && Object.prototype.hasOwnProperty.call(modelsDoc.providers, providerId)) {
+          delete modelsDoc.providers[providerId];
+          fs.writeFileSync(modelsJsonPath, JSON.stringify(modelsDoc, null, 2) + "\n", "utf-8");
+        }
         await invalidateIdleSessions();
         sendJson(res, 200, {
           removed: providerId,
@@ -424,14 +583,25 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           enableSkills?: boolean;
         }>(req);
         const sessionId = validateSessionId(body.sessionId ?? `sess_${Date.now()}`);
-        const entry = await getOrCreateSession(sessionId, {
-          workspaceDir: body.workspaceDir,
+        const cfg = loadConfig(configOverrides);
+        const desired = await resolveDesiredChatModel(cfg, {
           provider: body.provider,
           model: body.model,
+        });
+        const entry = await getOrCreateSession(sessionId, {
+          workspaceDir: body.workspaceDir,
+          provider: desired?.provider ?? body.provider,
+          model: desired?.model ?? body.model,
           enableCustomTools: body.enableCustomTools,
           enableSkills: body.enableSkills,
         });
         assertNotClosing(sessionId);
+        if (desired && !entry.busy) {
+          const cur = entry.handle.resolvedModel;
+          if (!cur || cur.provider !== desired.provider || cur.model !== desired.model) {
+            await entry.handle.setModel(desired.provider, desired.model);
+          }
+        }
         sendJson(res, 200, {
           sessionId,
           workspace: entry.handle.sessionWorkspace,
@@ -536,10 +706,16 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           return;
         }
 
-        const entry = await getOrCreateSession(sessionId, {
-          workspaceDir: body.workspaceDir,
+        const cfg = loadConfig(configOverrides);
+        const desired = await resolveDesiredChatModel(cfg, {
           provider: body.provider,
           model: body.model,
+        });
+
+        const entry = await getOrCreateSession(sessionId, {
+          workspaceDir: body.workspaceDir,
+          provider: desired?.provider ?? body.provider,
+          model: desired?.model ?? body.model,
           enableCustomTools: body.enableCustomTools,
           enableSkills: body.enableSkills,
         });
@@ -548,6 +724,30 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
         if (entry.busy) {
           sendJson(res, 409, { error: `Session "${sessionId}" is already processing a prompt.` });
           return;
+        }
+
+        const explicitTarget =
+          body.provider?.trim() && body.model?.trim()
+            ? { provider: body.provider.trim(), model: body.model.trim(), forceRefresh: false }
+            : undefined;
+        const targetModel =
+          explicitTarget ??
+          entry.pendingModel ??
+          (desired ? { ...desired, forceRefresh: false } : undefined);
+        entry.pendingModel = undefined;
+
+        if (targetModel) {
+          const cur = entry.handle.resolvedModel;
+          if (
+            !cur ||
+            cur.provider !== targetModel.provider ||
+            cur.model !== targetModel.model ||
+            targetModel.forceRefresh
+          ) {
+            await entry.handle.setModel(targetModel.provider, targetModel.model, {
+              forceRefresh: targetModel.forceRefresh,
+            });
+          }
         }
 
         if (res.destroyed) return;
@@ -578,6 +778,7 @@ export function createBackendServer(configOverrides: Partial<PiLabConfig> = {}) 
           res.off("close", disconnect);
           entry.listeners.delete(sendSse);
           entry.busy = false;
+          await flushPendingModel(sessionId, entry);
           res.end();
         }
         return;

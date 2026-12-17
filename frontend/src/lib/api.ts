@@ -40,6 +40,8 @@ export async function saveProviderConfig(params: {
   providerId: string;
   apiKey?: string;
   modelId?: string;
+  baseUrl?: string;
+  apiProtocol?: string;
   setAsDefault?: boolean;
 }): Promise<ProvidersStateResponse> {
   const resp = await fetch(`${BACKEND_URL}/api/settings/providers`, {
@@ -92,6 +94,8 @@ export async function listSavedSessions(): Promise<{
 export async function createBackendSession(params: {
   sessionId?: string;
   workspaceDir?: string;
+  provider?: string;
+  model?: string;
   enableCustomTools?: boolean;
   enableSkills?: boolean;
 }): Promise<{
@@ -260,6 +264,8 @@ export async function streamSessionChat(
     sessionId: string;
     prompt: string;
     workspaceDir?: string;
+    provider?: string;
+    model?: string;
     enableCustomTools?: boolean;
     enableSkills?: boolean;
     signal?: AbortSignal;
@@ -274,6 +280,8 @@ export async function streamSessionChat(
       body: JSON.stringify({
         prompt: params.prompt,
         ...(params.workspaceDir ? { workspaceDir: params.workspaceDir } : {}),
+        ...(params.provider ? { provider: params.provider } : {}),
+        ...(params.model ? { model: params.model } : {}),
         ...(params.enableCustomTools !== undefined
           ? { enableCustomTools: params.enableCustomTools }
           : {}),

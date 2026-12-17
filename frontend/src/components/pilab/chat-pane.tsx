@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   FileSpreadsheet,
@@ -45,11 +45,19 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import type { BackendHealth, SessionRecord, ToolCallItem } from "@/lib/types";
+import type {
+  BackendHealth,
+  ProvidersStateResponse,
+  SessionRecord,
+  ToolCallItem,
+} from "@/lib/types";
+import { ModelSelectorPopover } from "./model-selector-popover";
 
 interface ChatPaneProps {
-  session: SessionRecord;
+  session: SessionRecord | null;
   health: BackendHealth | null;
+  providersState?: ProvidersStateResponse | null;
+  modelsLoading?: boolean;
   isStreaming: boolean;
   sidebarCollapsed: boolean;
   inspectorOpen: boolean;
@@ -64,6 +72,8 @@ interface ChatPaneProps {
   onToggleInspector: () => void;
   onOpenFolderDialog: () => void;
   onOpenSettings: () => void;
+  onSelectModel?: (providerId: string, modelId: string) => Promise<void> | void;
+  onRefreshModels?: () => Promise<void> | void;
 }
 
 const TOOL_LABELS: Record<string, string> = {
@@ -77,11 +87,27 @@ const TOOL_LABELS: Record<string, string> = {
   bash: "bash · 终端命令",
 };
 
-function renderToolCard(tc: ToolCallItem) {
+function ToolCard({ tc }: { tc: ToolCallItem }) {
   const isPython = tc.name === "execute_python" && typeof tc.args?.code === "string";
+  const [open, setOpen] = useState(
+    () => tc.state === "input-available" || tc.state === "output-error"
+  );
+  const userToggledRef = useRef(false);
+
+  useEffect(() => {
+    if (userToggledRef.current) return;
+    if (tc.state === "output-error") {
+      setOpen(true);
+    }
+  }, [tc.state]);
+
+  const handleOpenChange = useCallback((nextOpen: boolean) => {
+    userToggledRef.current = true;
+    setOpen(nextOpen);
+  }, []);
 
   return (
-    <Tool key={tc.id} defaultOpen={tc.state === "input-available" || tc.state === "output-error"}>
+    <Tool open={open} onOpenChange={handleOpenChange}>
       <ToolHeader
         type="dynamic-tool"
         toolName={tc.name}
@@ -125,6 +151,8 @@ const QUICK_PROMPTS = [
 export function ChatPane({
   session,
   health,
+  providersState,
+  modelsLoading,
   isStreaming,
   sidebarCollapsed,
   inspectorOpen,
@@ -139,6 +167,8 @@ export function ChatPane({
   onToggleInspector,
   onOpenFolderDialog,
   onOpenSettings,
+  onSelectModel,
+  onRefreshModels,
 }: ChatPaneProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -167,10 +197,6 @@ export function ChatPane({
     },
     [onAddFiles]
   );
-
-  const tokenText = session.metrics
-    ? `${(session.metrics.tokens.total / 1000).toFixed(1)}k tokens · ${(session.metrics.durationMs / 1000).toFixed(1)}s`
-    : "就绪 · Python Kernel 懒加载";
 
   return (
     <section
@@ -202,29 +228,33 @@ export function ChatPane({
             type="button"
             onClick={onOpenFolderDialog}
             className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
-            title={session.workspaceDir}
+            title={session?.workspaceDir ?? "点击打开本地数据工作区目录"}
           >
             <FolderOpen className="size-3.5 shrink-0" />
-            <span className="truncate max-w-[140px]">{session.workspaceName}</span>
+            <span className="truncate max-w-[140px]">
+              {session?.workspaceName ?? "临时会话"}
+            </span>
           </button>
           <span className="text-muted-foreground/40 text-xs">/</span>
           <h1 className="truncate text-xs font-medium text-foreground">
-            {session.title}
+            {session?.title ?? "新数据科学对话"}
           </h1>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <Badge
-            variant="outline"
-            className={cn(
-              "h-5 px-2 text-[10px] font-mono",
-              session.mode === "full"
-                ? "border-brand/40 text-brand bg-brand/10"
-                : "border-muted-foreground/30 text-muted-foreground"
-            )}
-          >
-            {session.mode.replace("-", " ").toUpperCase()}
-          </Badge>
+          {session && (
+            <Badge
+              variant="outline"
+              className={cn(
+                "h-5 px-2 text-[10px] font-mono",
+                session.mode === "full"
+                  ? "border-brand/40 text-brand bg-brand/10"
+                  : "border-muted-foreground/30 text-muted-foreground"
+              )}
+            >
+              {session.mode.replace("-", " ").toUpperCase()}
+            </Badge>
+          )}
 
           <Tooltip>
             <TooltipTrigger
@@ -258,7 +288,9 @@ export function ChatPane({
             <FileSpreadsheet className="size-10 text-brand" />
             <p className="text-sm font-medium">松开即可上传 CSV / Excel 数据集</p>
             <p className="text-xs text-muted-foreground">
-              文件将直接写入当前工作区：{session.workspaceDir}
+              {session?.workspaceDir
+                ? `文件将直接写入当前工作区：${session.workspaceDir}`
+                : "松开后将自动创建新会话并上传数据集"}
             </p>
           </div>
         </div>
@@ -267,7 +299,7 @@ export function ChatPane({
       {/* Streaming conversation feed powered by Vercel AI Elements */}
       <Conversation className="flex-1 min-h-0">
         <ConversationContent className="mx-auto w-full max-w-3xl gap-6 px-5 py-6">
-          {session.messages.length === 0 ? (
+          {!session || session.messages.length === 0 ? (
             <ConversationEmptyState className="py-16">
               <div className="flex size-12 items-center justify-center rounded-2xl bg-brand/12 text-brand mb-2">
                 <Sparkles className="size-6" />
@@ -278,7 +310,7 @@ export function ChatPane({
               <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
                 将 CSV / Excel 文件拖入此窗口，或直接分析当前本地目录（
                 <span className="font-mono text-foreground/80">
-                  {session.workspaceName}
+                  {session?.workspaceName ?? "当前工作区"}
                 </span>
                 ）中的数据集。PiLab 会自动规划步骤、在有状态 Python Kernel 中迭代建模并生成带图报告。
               </p>
@@ -321,7 +353,6 @@ export function ChatPane({
                       <Reasoning
                         isStreaming={Boolean(msg.isReasoningStreaming)}
                         duration={msg.reasoningDurationSec}
-                        defaultOpen={Boolean(msg.isReasoningStreaming)}
                         className="mb-0"
                       >
                         <ReasoningTrigger
@@ -343,7 +374,9 @@ export function ChatPane({
 
                     {msg.toolCalls && msg.toolCalls.length > 0 && (
                       <div className="space-y-2">
-                        {msg.toolCalls.map((tc) => renderToolCard(tc))}
+                        {msg.toolCalls.map((tc) => (
+                          <ToolCard key={tc.id} tc={tc} />
+                        ))}
                       </div>
                     )}
 
@@ -364,7 +397,7 @@ export function ChatPane({
       </Conversation>
 
       {/* Floating rounded composer box inspired by Antigravity client */}
-      <div className="shrink-0 px-4 pb-3 pt-1">
+      <div className="shrink-0 px-4 pb-4 pt-1">
         <div className="mx-auto w-full max-w-3xl">
           <div className="rounded-2xl border border-input bg-card shadow-sm transition-colors focus-within:border-brand/60">
             {/* Pending file attachments */}
@@ -434,18 +467,14 @@ export function ChatPane({
                   <TooltipContent>上传 CSV / Excel 数据集</TooltipContent>
                 </Tooltip>
 
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="inline-flex items-center gap-1 rounded-full bg-secondary/70 px-2.5 py-0.5 text-[11px] text-muted-foreground hover:bg-secondary hover:text-foreground transition-colors"
-                >
-                  <Sparkles className="size-3 text-brand" />
-                  {health?.status === "ok"
-                    ? health.hasConfiguredAuth && health.provider && health.model
-                      ? `${health.provider} / ${health.model}`
-                      : "Configure Provider..."
-                    : "PiLab Demo"}
-                </button>
+                <ModelSelectorPopover
+                  health={health}
+                  providersState={providersState}
+                  modelsLoading={modelsLoading}
+                  onSelectModel={onSelectModel}
+                  onRefreshModels={onRefreshModels}
+                  onOpenSettings={onOpenSettings}
+                />
               </div>
 
               <div className="flex items-center gap-2">
@@ -464,7 +493,10 @@ export function ChatPane({
                     type="button"
                     size="icon"
                     onClick={onSend}
-                    disabled={session.deletion === "pending" || (!draft.trim() && pendingFiles.length === 0)}
+                    disabled={
+                      session?.deletion === "pending" ||
+                      (!draft.trim() && pendingFiles.length === 0)
+                    }
                     className="size-8 rounded-full bg-brand text-brand-foreground hover:bg-brand/90 disabled:opacity-40"
                     aria-label="发送消息"
                   >
@@ -473,14 +505,6 @@ export function ChatPane({
                 )}
               </div>
             </div>
-          </div>
-
-          {/* Subtle footer telemetry bar like Antigravity */}
-          <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-muted-foreground/75">
-            <span className="font-mono">{tokenText}</span>
-            <span className="truncate max-w-[260px] font-mono">
-              {session.isDemo ? "示例会话（新建对话以连接真实后端）" : session.id}
-            </span>
           </div>
         </div>
       </div>
