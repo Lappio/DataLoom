@@ -562,4 +562,56 @@ describe("pending upload orchestration (Bug 1 & Bug 2)", () => {
     assert.equal(dirCollision[0].status, "error");
     assert.equal(dirCollision[0].errorCode, "TARGET_IS_DIRECTORY");
   });
+
+  it("6) ignores stale conflictPolicy (e.g. overwrite) from another session", async () => {
+    let items = createPendingAttachments([makeFile("销售 样本.csv", "col\n1\n")]);
+    const update = (
+      id: string,
+      updater: (prev: PendingAttachment) => PendingAttachment
+    ) => {
+      items = items.map((item) => (item.id === id ? updater(item) : item));
+    };
+
+    // Resolve in sess_a with explicit overwrite
+    const sessARes = await uploadSinglePendingAttachment({
+      item: items[0],
+      sessionId: "sess_a",
+      conflict: "overwrite",
+      uploader: async (_sid, file) => ({
+        filename: file.name,
+        resolution: "overwritten",
+        size_bytes: file.size,
+        workspaceDir: "/tmp/ws-a",
+      }),
+      onUpdate: update,
+    });
+    assert.equal(sessARes.ok, true);
+    assert.equal(items[0].uploadedSessionId, "sess_a");
+    assert.equal(items[0].conflictPolicy, "overwrite");
+
+    // Re-uploading the same attachment into sess_b must NOT inherit conflict: "overwrite"
+    const seenConflicts: Array<string | undefined> = [];
+    const sessBRes = await uploadPendingAttachmentsForSend({
+      items,
+      sessionId: "sess_b",
+      uploader: async (_sid, file, options) => {
+        seenConflicts.push(options?.conflict);
+        throw new UploadFileError({
+          status: 409,
+          code: "FILE_EXISTS",
+          filename: file.name,
+          suggestedFilename: "销售 样本 (1).csv",
+          message: "File already exists",
+        });
+      },
+      onUpdate: update,
+    });
+
+    assert.equal(sessBRes.ok, false);
+    assert.deepEqual(seenConflicts, [undefined]);
+    assert.equal(items[0].status, "conflict");
+    assert.equal(items[0].conflictPolicy, undefined);
+    assert.equal(items[0].uploadedSessionId, undefined);
+    assert.equal(items[0].uploadedFilename, undefined);
+  });
 });

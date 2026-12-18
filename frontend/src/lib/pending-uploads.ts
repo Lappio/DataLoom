@@ -203,7 +203,11 @@ export async function uploadSinglePendingAttachment(params: {
     return { ok: false, aborted: false, attachment: emptyState };
   }
 
-  const effectiveConflict = conflict ?? item.conflictPolicy;
+  const reusableConflictPolicy =
+    item.uploadedSessionId && item.uploadedSessionId !== sessionId
+      ? undefined
+      : item.conflictPolicy;
+  const effectiveConflict = conflict ?? reusableConflictPolicy;
   const previousStatus: PendingAttachmentStatus =
     item.status === "uploading" ? "pending" : item.status;
 
@@ -263,6 +267,9 @@ export async function uploadSinglePendingAttachment(params: {
     const failed: PendingAttachment = {
       ...item,
       ...classified,
+      uploadedFilename: undefined,
+      uploadedSessionId: undefined,
+      resolution: undefined,
       conflictPolicy:
         classified.status === "conflict" ? undefined : effectiveConflict,
     };

@@ -378,6 +378,11 @@ export function PiLabWorkspace() {
   const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([]);
   const pendingFilesRef = useRef<PendingAttachment[]>(pendingFiles);
   const uploadControllersRef = useRef(new Map<string, AbortController>());
+  const sendUploadControllerRef = useRef<{
+    sessionId: string;
+    controller: AbortController;
+    fileIds: Set<string>;
+  } | null>(null);
   const streams = useRef(new Map<string, AbortController>());
   const creatingSessionRef = useRef(false);
   const pickingProjectRef = useRef(false);
@@ -675,6 +680,23 @@ export function PiLabWorkspace() {
     [updateSession]
   );
 
+  const abortAllPendingUploads = useCallback(() => {
+    for (const ctrl of uploadControllersRef.current.values()) {
+      ctrl.abort();
+    }
+    uploadControllersRef.current.clear();
+    if (sendUploadControllerRef.current) {
+      sendUploadControllerRef.current.controller.abort();
+      sendUploadControllerRef.current = null;
+    }
+  }, []);
+
+  const resetPendingUploads = useCallback(() => {
+    abortAllPendingUploads();
+    pendingFilesRef.current = [];
+    setPendingFiles([]);
+  }, [abortAllPendingUploads]);
+
   const createNewSession = useCallback(
     async (explicitWorkspaceDir?: string) => {
       const id = `web_${Date.now()}`;
@@ -716,20 +738,19 @@ export function PiLabWorkspace() {
         agentFiles: [],
       };
 
-      setSessions((prev) => [newSession, ...prev]);
+      resetPendingUploads();
+      setSessions((prev) => {
+        const next = [newSession, ...prev];
+        sessionsRef.current = next;
+        return next;
+      });
+      activeSessionIdRef.current = id;
       setActiveSessionId(id);
       setSelectedFile(null);
       setInspectorOpen(false);
     },
-    [defaultMode]
+    [defaultMode, resetPendingUploads]
   );
-
-  const abortAllPendingUploads = useCallback(() => {
-    for (const ctrl of uploadControllersRef.current.values()) {
-      ctrl.abort();
-    }
-    uploadControllersRef.current.clear();
-  }, []);
 
   const updatePendingAttachment = useCallback(
     (id: string, updater: (prev: PendingAttachment) => PendingAttachment) => {
@@ -755,6 +776,10 @@ export function PiLabWorkspace() {
   const handleRemovePendingFile = useCallback((id: string) => {
     uploadControllersRef.current.get(id)?.abort();
     uploadControllersRef.current.delete(id);
+    if (sendUploadControllerRef.current?.fileIds.has(id)) {
+      sendUploadControllerRef.current.controller.abort();
+      sendUploadControllerRef.current = null;
+    }
     setPendingFiles((prev) => {
       const next = prev.filter((item) => item.id !== id);
       pendingFilesRef.current = next;
@@ -820,16 +845,14 @@ export function PiLabWorkspace() {
   );
 
   const handleNewChat = useCallback(() => {
-    abortAllPendingUploads();
+    resetPendingUploads();
     setActiveSessionId(null);
     activeSessionIdRef.current = null;
     setSelectedFile(null);
     setDraft("");
-    pendingFilesRef.current = [];
-    setPendingFiles([]);
     setInspectorOpen(false);
     setNewChatCounter((c) => c + 1);
-  }, [abortAllPendingUploads]);
+  }, [resetPendingUploads]);
 
   const handleNewProject = useCallback(async () => {
     if (pickingProjectRef.current) return;
@@ -891,14 +914,14 @@ export function PiLabWorkspace() {
         remaining.find((s) => s.deletion !== "pending")?.id ?? null;
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
       if (activeSessionIdRef.current === sessionId) {
-        abortAllPendingUploads();
+        resetPendingUploads();
         setActiveSessionId(nextActive);
         activeSessionIdRef.current = nextActive;
         setSelectedFile(null);
         setInspectorOpen(false);
       }
     },
-    [abortAllPendingUploads, updateSession]
+    [resetPendingUploads, updateSession]
   );
 
   const retryPendingFile = useCallback(
@@ -933,25 +956,39 @@ export function PiLabWorkspace() {
 
       const controller = new AbortController();
       uploadControllersRef.current.set(id, controller);
+      const effectiveWorkspaceDir = targetSession.workspaceDir.startsWith(
+        "workspace/"
+      )
+        ? undefined
+        : targetSession.workspaceDir;
       try {
-        await uploadSinglePendingAttachment({
+        const res = await uploadSinglePendingAttachment({
           item: current,
           sessionId: targetSession.id,
-          workspaceDir: targetSession.workspaceDir.startsWith("workspace/")
-            ? undefined
-            : targetSession.workspaceDir,
+          workspaceDir: effectiveWorkspaceDir,
           conflict: conflictOverride,
           signal: controller.signal,
           uploader: uploadSessionFile,
           onUpdate: updatePendingAttachment,
         });
+        if (res.ok && !controller.signal.aborted) {
+          void refreshSessionWorkspaceState(
+            targetSession.id,
+            effectiveWorkspaceDir
+          );
+        }
       } finally {
         if (uploadControllersRef.current.get(id) === controller) {
           uploadControllersRef.current.delete(id);
         }
       }
     },
-    [draft, ensureTargetSession, updatePendingAttachment]
+    [
+      draft,
+      ensureTargetSession,
+      refreshSessionWorkspaceState,
+      updatePendingAttachment,
+    ]
   );
 
   const handleSend = useCallback(async () => {
@@ -992,27 +1029,47 @@ export function PiLabWorkspace() {
     let uploadedNames: string[] = [];
     let uploadedIds: string[] = [];
     if (filesSnapshot.length > 0) {
-      const uploadResult = await uploadPendingAttachmentsForSend({
-        items: filesSnapshot,
+      const snapshotIds = new Set(filesSnapshot.map((item) => item.id));
+      sendUploadControllerRef.current = {
         sessionId: sid,
-        workspaceDir: effectiveWorkspaceDir,
-        signal: controller.signal,
-        uploader: uploadSessionFile,
-        onUpdate: updatePendingAttachment,
-      });
+        controller,
+        fileIds: snapshotIds,
+      };
+      let uploadResult;
+      try {
+        uploadResult = await uploadPendingAttachmentsForSend({
+          items: filesSnapshot,
+          sessionId: sid,
+          workspaceDir: effectiveWorkspaceDir,
+          signal: controller.signal,
+          uploader: uploadSessionFile,
+          onUpdate: updatePendingAttachment,
+        });
+      } finally {
+        if (sendUploadControllerRef.current?.controller === controller) {
+          sendUploadControllerRef.current = null;
+        }
+      }
 
       if (
         !uploadResult.ok ||
         uploadResult.aborted ||
-        controller.signal.aborted
+        controller.signal.aborted ||
+        activeSessionIdRef.current !== sid
       ) {
         if (streams.current.get(sid) === controller) streams.current.delete(sid);
         return;
       }
 
-      // Re-verify against current pending list in case user modified attachments mid-upload.
+      // Re-verify against current pending list in case user removed or added attachments mid-upload.
       const latestPending = pendingFilesRef.current;
+      const latestIds = new Set(latestPending.map((item) => item.id));
+      const snapshotIntact = filesSnapshot.every((item) =>
+        latestIds.has(item.id)
+      );
       if (
+        !snapshotIntact ||
+        latestPending.length === 0 ||
         latestPending.some(
           (item) => !isAttachmentUploadedForSession(item, sid)
         )
@@ -1028,6 +1085,9 @@ export function PiLabWorkspace() {
         if (streams.current.get(sid) === controller) streams.current.delete(sid);
         return;
       }
+    } else if (activeSessionIdRef.current !== sid) {
+      if (streams.current.get(sid) === controller) streams.current.delete(sid);
+      return;
     }
 
     // Only clear draft and uploaded attachments after all uploads have succeeded.
@@ -1324,6 +1384,10 @@ export function PiLabWorkspace() {
           defaultMode={defaultMode}
           health={health}
           onSelectSession={(id) => {
+            if (id !== activeSessionIdRef.current) {
+              resetPendingUploads();
+            }
+            activeSessionIdRef.current = id;
             setActiveSessionId(id);
             setSelectedFile(null);
             setInspectorOpen(false);
