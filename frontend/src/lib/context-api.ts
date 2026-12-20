@@ -1,4 +1,4 @@
-import { BACKEND_URL } from "./api";
+import { authorizedBackendFetch, BACKEND_URL } from "./api";
 
 export type ContextCategoryKey =
   | "system"
@@ -371,6 +371,7 @@ export interface ContextInsightSessionCard {
   workspaceDir: string;
   updatedAt: string;
   date: string; // YYYY-MM-DD
+  activeDates?: string[];
   model: string;
   mode: string;
   totalTokens: number;
@@ -445,7 +446,7 @@ export async function fetchContextInsights(options?: {
   if (options?.date) qs.set("date", options.date);
   if (options?.workspaceDir) qs.set("workspaceDir", options.workspaceDir);
   const query = qs.toString();
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/context/insights${query ? `?${query}` : ""}`,
     {
       cache: "no-store",
@@ -465,7 +466,7 @@ export async function fetchSessionContext(
   const qs = new URLSearchParams();
   if (options?.workspaceDir) qs.set("workspaceDir", options.workspaceDir);
   const query = qs.toString();
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/context${query ? `?${query}` : ""}`,
     {
       cache: "no-store",
@@ -485,7 +486,7 @@ export async function fetchQuickContext(
   const qs = new URLSearchParams();
   if (options?.workspaceDir) qs.set("workspaceDir", options.workspaceDir);
   const query = qs.toString();
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/context/quick${query ? `?${query}` : ""}`,
     {
       cache: "no-store",
@@ -505,7 +506,7 @@ export async function compactSessionContext(
   sessionId: string,
   options?: { customInstructions?: string; workspaceDir?: string }
 ): Promise<CompactContextResult> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/context/compact`,
     {
       method: "POST",
@@ -532,7 +533,7 @@ export async function pruneSessionContextEntry(
     workspaceDir?: string;
   }
 ): Promise<PruneContextResult> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/context/prune`,
     {
       method: "POST",
@@ -870,7 +871,13 @@ export function filterInsightSessions(
   const dateFilter = options.selectedDate?.trim() || null;
 
   const filtered = (sessions ?? []).filter((s) => {
-    if (dateFilter && s.date !== dateFilter) return false;
+    if (
+      dateFilter &&
+      s.date !== dateFilter &&
+      !s.activeDates?.includes(dateFilter)
+    ) {
+      return false;
+    }
     if (!q) return true;
     return (
       s.title.toLowerCase().includes(q) ||

@@ -30,6 +30,7 @@ interface PersistedPluginsFile {
   preferences: ExtensionsUiPreferences;
   pluginOverrides: Record<string, PluginOverrideRecord>;
   disabledSkills: string[];
+  trustedMcpProjects: string[];
 }
 
 interface PersistedSubAgentsFile {
@@ -154,6 +155,16 @@ function normalizeDefaultModel(
   return { provider, model };
 }
 
+function normalizeProjectPath(dirPath: string): string {
+  const resolved = path.resolve(dirPath.trim());
+  try {
+    const real = fs.realpathSync(resolved);
+    return process.platform === "win32" ? real.toLowerCase() : real;
+  } catch {
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+}
+
 export class PluginRegistry {
   readonly pilabHomeDir: string;
   readonly pluginsConfigPath: string;
@@ -175,6 +186,7 @@ export class PluginRegistry {
         preferences: { sidebarExtensionsCollapsed: false },
         pluginOverrides: {},
         disabledSkills: [],
+        trustedMcpProjects: [],
       };
     }
 
@@ -209,11 +221,22 @@ export class PluginRegistry {
         )
       : [];
 
+    const trustedMcpProjects = Array.isArray(raw.trustedMcpProjects)
+      ? Array.from(
+          new Set(
+            raw.trustedMcpProjects
+              .filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+              .map((item) => normalizeProjectPath(item)),
+          ),
+        ).sort()
+      : [];
+
     return {
       version: 1,
       preferences: { sidebarExtensionsCollapsed },
       pluginOverrides,
       disabledSkills,
+      trustedMcpProjects,
     };
   }
 
@@ -444,6 +467,33 @@ export class PluginRegistry {
     doc.disabledSkills = Array.from(set).sort();
     this.savePluginsFile(doc);
     return [...doc.disabledSkills];
+  }
+
+  listTrustedMcpProjects(): string[] {
+    return [...this.loadPluginsFile().trustedMcpProjects];
+  }
+
+  isMcpProjectTrusted(workspaceDir?: string): boolean {
+    if (!workspaceDir || !workspaceDir.trim()) return false;
+    const normalized = normalizeProjectPath(workspaceDir);
+    return this.loadPluginsFile().trustedMcpProjects.includes(normalized);
+  }
+
+  setMcpProjectTrusted(workspaceDir: string, trusted: boolean): string[] {
+    if (!workspaceDir || !workspaceDir.trim()) {
+      throw new ExtensionsError(400, "workspaceDir is required.");
+    }
+    const normalized = normalizeProjectPath(workspaceDir);
+    const doc = this.loadPluginsFile();
+    const set = new Set(doc.trustedMcpProjects);
+    if (trusted) {
+      set.add(normalized);
+    } else {
+      set.delete(normalized);
+    }
+    doc.trustedMcpProjects = Array.from(set).sort();
+    this.savePluginsFile(doc);
+    return [...doc.trustedMcpProjects];
   }
 
   private loadSubAgentsFile(): PersistedSubAgentsFile {

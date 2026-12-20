@@ -19,6 +19,8 @@ export interface ContextRoutesDeps {
     sessionId: string,
     options?: { workspaceDir?: string },
   ) => Promise<DataScienceAgentHandle>;
+  isSessionBusy?: (sessionId: string) => boolean;
+  withSessionExclusiveLock?: <T>(sessionId: string, fn: () => Promise<T>) => Promise<T>;
   resolveSessionDirs: (
     sessionId: string,
     explicitWorkspaceDir?: string,
@@ -118,27 +120,62 @@ export async function handleContextRoutes(
   const compactMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/context\/compact$/);
   if (method === "POST" && compactMatch) {
     const sessionId = validateSessionId(decodeURIComponent(compactMatch[1]));
+    if (deps.isSessionBusy?.(sessionId)) {
+      deps.sendJson(res, 409, {
+        error: "当前会话正在生成回复，请等待回复完成后再执行上下文压缩。",
+        code: "SESSION_BUSY",
+      });
+      return true;
+    }
     const body = await deps.readJsonBody<{
       customInstructions?: string;
       workspaceDir?: string;
     }>(req);
-    const liveHandle =
-      deps.getActiveSessionHandle(sessionId) ??
-      (await deps.getOrCreateSessionHandle(sessionId, { workspaceDir: body.workspaceDir }));
-    const dirs = deps.resolveSessionDirs(sessionId, body.workspaceDir);
-    const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
+    // Re-check busy status after reading body to prevent race with a just-started turn
+    if (deps.isSessionBusy?.(sessionId)) {
+      deps.sendJson(res, 409, {
+        error: "当前会话正在生成回复，请等待回复完成后再执行上下文压缩。",
+        code: "SESSION_BUSY",
+      });
+      return true;
+    }
 
-    const result = await compactSessionContext({
-      pilabHomeDir: deps.pilabHomeDir,
-      sessionId,
-      workspaceDir: dirs.sessionWorkspace,
-      metricsDir: dirs.metricsDir,
-      history: deps.history,
-      liveHandle,
-      swarmSnapshot,
-      customInstructions: body.customInstructions,
-    });
-    deps.sendJson(res, 200, result);
+    const executeCompact = async () => {
+      const liveHandle =
+        deps.getActiveSessionHandle(sessionId) ??
+        (await deps.getOrCreateSessionHandle(sessionId, { workspaceDir: body.workspaceDir }));
+      const dirs = deps.resolveSessionDirs(sessionId, body.workspaceDir);
+      const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
+
+      return compactSessionContext({
+        pilabHomeDir: deps.pilabHomeDir,
+        sessionId,
+        workspaceDir: dirs.sessionWorkspace,
+        metricsDir: dirs.metricsDir,
+        history: deps.history,
+        liveHandle,
+        swarmSnapshot,
+        customInstructions: body.customInstructions,
+      });
+    };
+
+    try {
+      const result = deps.withSessionExclusiveLock
+        ? await deps.withSessionExclusiveLock(sessionId, executeCompact)
+        : await executeCompact();
+      deps.sendJson(res, 200, result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const isBusyErr =
+        error &&
+        typeof error === "object" &&
+        "code" in error &&
+        (error as { code?: string }).code === "SESSION_BUSY";
+      deps.sendJson(res, isBusyErr ? 409 : 400, {
+        error: msg,
+        ...(isBusyErr ? { code: "SESSION_BUSY" } : {}),
+      });
+    }
     return true;
   }
 
@@ -146,11 +183,25 @@ export async function handleContextRoutes(
   const pruneMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/context\/prune$/);
   if (method === "POST" && pruneMatch) {
     const sessionId = validateSessionId(decodeURIComponent(pruneMatch[1]));
+    if (deps.isSessionBusy?.(sessionId)) {
+      deps.sendJson(res, 409, {
+        error: "当前会话正在生成回复，请等待回复完成后再执行上下文剪枝。",
+        code: "SESSION_BUSY",
+      });
+      return true;
+    }
     const body = await deps.readJsonBody<{
       entryId?: string;
       replacementText?: string | null;
       workspaceDir?: string;
     }>(req);
+    if (deps.isSessionBusy?.(sessionId)) {
+      deps.sendJson(res, 409, {
+        error: "当前会话正在生成回复，请等待回复完成后再执行上下文剪枝。",
+        code: "SESSION_BUSY",
+      });
+      return true;
+    }
     if (!body.entryId || typeof body.entryId !== "string" || !body.entryId.trim()) {
       deps.sendJson(res, 400, { error: "Missing required 'entryId'." });
       return true;

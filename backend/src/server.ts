@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -65,12 +66,127 @@ const MIME_BY_EXT: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+const LOOPBACK_ORIGIN_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
+function isSensitiveProtectedRoute(pathname: string): boolean {
+  if (pathname === "/api/extensions" || pathname.startsWith("/api/extensions/")) return true;
+  if (pathname === "/api/context" || pathname.startsWith("/api/context/")) return true;
+  if (/^\/api\/sessions\/[^/]+\/context(\/|$)/.test(pathname)) return true;
+  return false;
+}
+
+function parseConfiguredAllowedOrigins(extra?: string[]): Set<string> {
+  const set = new Set<string>();
+  const envVal = process.env.PILAB_ALLOWED_ORIGINS ?? "";
+  for (const item of envVal.split(",")) {
+    const trimmed = item.trim().replace(/\/+$/, "");
+    if (trimmed) set.add(trimmed.toLowerCase());
+  }
+  for (const item of extra ?? []) {
+    const trimmed = item.trim().replace(/\/+$/, "");
+    if (trimmed) set.add(trimmed.toLowerCase());
+  }
+  return set;
+}
+
+function isAllowedOrigin(origin: string, extraAllowed: Set<string>): boolean {
+  const normalized = origin.trim().replace(/\/+$/, "");
+  if (!normalized) return false;
+  if (LOOPBACK_ORIGIN_REGEX.test(normalized)) return true;
+  return extraAllowed.has(normalized.toLowerCase());
+}
+
+function buildCorsHeaders(
+  req: IncomingMessage,
+  pathname: string,
+  extraAllowed: Set<string>,
+): { blocked: boolean; headers: Record<string, string> } {
+  const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  const sensitive = isSensitiveProtectedRoute(pathname);
+  const baseHeaders: Record<string, string> = {
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-PiLab-Token, Authorization",
+  };
+
+  if (rawOrigin) {
+    if (!isAllowedOrigin(rawOrigin, extraAllowed)) {
+      return { blocked: true, headers: { Vary: "Origin" } };
+    }
+    return {
+      blocked: false,
+      headers: {
+        ...baseHeaders,
+        "Access-Control-Allow-Origin": rawOrigin,
+        Vary: "Origin",
+      },
+    };
+  }
+
+  // Sensitive routes never emit wildcard Access-Control-Allow-Origin: *
+  if (sensitive) {
+    return {
+      blocked: false,
+      headers: {
+        ...baseHeaders,
+        Vary: "Origin",
+      },
+    };
+  }
+
+  return {
+    blocked: false,
+    headers: {
+      ...baseHeaders,
+      "Access-Control-Allow-Origin": "*",
+    },
+  };
+}
+
+function extractRequestToken(req: IncomingMessage): string {
+  const headerToken = req.headers["x-pilab-token"];
+  if (typeof headerToken === "string" && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match?.[1]) return match[1].trim();
+  }
+  return "";
+}
+
+function verifyLocalToken(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf-8");
+  const b = Buffer.from(expected, "utf-8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function persistLocalSessionToken(pilabHomeDir: string, token: string): string {
+  const runtimeDir = path.join(pilabHomeDir, "runtime");
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const tokenPath = path.join(runtimeDir, "server-token");
+  const tmpPath = `${tokenPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, token + "\n", { encoding: "utf-8", mode: 0o600 });
+  fs.renameSync(tmpPath, tokenPath);
+  try {
+    fs.chmodSync(tokenPath, 0o600);
+  } catch {
+    // Windows ignores POSIX chmod
+  }
+  return tokenPath;
+}
+
+function sendJsonWithHeaders(
+  res: ServerResponse,
+  statusCode: number,
+  data: unknown,
+  corsHeaders: Record<string, string>,
+): void {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    ...corsHeaders,
   });
   res.end(JSON.stringify(data));
 }
@@ -129,6 +245,10 @@ function readJsonlIfExists(filePath: string): unknown[] {
 export interface BackendServerOptions {
   pickDirectory?: typeof pickLocalDirectory;
   createSession?: typeof createDataScienceSession;
+  /** Override generated per-process local session token (for deterministic tests). */
+  authToken?: string;
+  /** Additional allowed CORS origins beyond loopback hosts. */
+  allowedOrigins?: string[];
 }
 
 export function createBackendServer(
@@ -138,6 +258,12 @@ export function createBackendServer(
   const baseConfig = loadConfig(configOverrides);
   const pickDirectory = serverOptions.pickDirectory ?? pickLocalDirectory;
   const createSession = serverOptions.createSession ?? createDataScienceSession;
+  const authToken =
+    serverOptions.authToken?.trim() ||
+    process.env.PILAB_LOCAL_AUTH_TOKEN?.trim() ||
+    crypto.randomBytes(32).toString("hex");
+  const authTokenPath = persistLocalSessionToken(baseConfig.pilabHomeDir, authToken);
+  const extraAllowedOrigins = parseConfiguredAllowedOrigins(serverOptions.allowedOrigins);
   const agentDir = path.join(baseConfig.pilabHomeDir, "agent");
   fs.mkdirSync(agentDir, { recursive: true });
 
@@ -615,19 +741,37 @@ export function createBackendServer(
   }
 
   const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    const pathname = url.pathname;
+    const cors = buildCorsHeaders(req, pathname, extraAllowedOrigins);
+    const sendJson = (targetRes: ServerResponse, statusCode: number, data: unknown) =>
+      sendJsonWithHeaders(targetRes, statusCode, data, cors.headers);
+
     try {
-      if (req.method === "OPTIONS") {
-        res.writeHead(204, {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type",
+      if (cors.blocked) {
+        sendJson(res, 403, {
+          error: "Cross-origin request blocked. Only local loopback origins are permitted.",
+          code: "FORBIDDEN_ORIGIN",
         });
+        return;
+      }
+
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, cors.headers);
         res.end();
         return;
       }
 
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
-      const pathname = url.pathname;
+      if (isSensitiveProtectedRoute(pathname)) {
+        const providedToken = extractRequestToken(req);
+        if (!verifyLocalToken(providedToken, authToken)) {
+          sendJson(res, 401, {
+            error: "Missing or invalid local session token.",
+            code: "UNAUTHORIZED",
+          });
+          return;
+        }
+      }
 
       // 1. Health check (reflects real 4-level resolved model & auth status)
       if (req.method === "GET" && pathname === "/api/health") {
@@ -768,6 +912,30 @@ export function createBackendServer(
               workspaceDir: opts?.workspaceDir,
             });
             return entry.handle;
+          },
+          isSessionBusy: (sessionId) => Boolean(sessions.get(sessionId)?.busy),
+          withSessionExclusiveLock: async (sessionId, fn) => {
+            const existing = sessions.get(sessionId);
+            if (existing?.busy) {
+              const busyErr = new Error("当前会话正在生成回复，请等待回复完成后再执行上下文操作。") as Error & {
+                code?: string;
+              };
+              busyErr.code = "SESSION_BUSY";
+              throw busyErr;
+            }
+            if (existing) existing.busy = true;
+            try {
+              return await fn();
+            } finally {
+              const current = sessions.get(sessionId);
+              if (current && current === existing) {
+                try {
+                  await flushPendingModel(sessionId, current);
+                } finally {
+                  current.busy = false;
+                }
+              }
+            }
           },
           resolveSessionDirs,
           getSwarmSnapshot: (sessionId) => {
@@ -1416,6 +1584,8 @@ export function createBackendServer(
 
   return {
     server,
+    authToken,
+    authTokenPath,
     async shutdownAll() {
       for (const clients of swarmSseClients.values()) {
         for (const clientRes of clients) {

@@ -114,6 +114,7 @@ export interface ContextQuickModalProps {
   onOpenChange: (open: boolean) => void;
   sessionId: string | null;
   workspaceDir?: string;
+  isStreaming?: boolean;
   onOpenFullPanel: () => void;
 }
 
@@ -122,6 +123,7 @@ export function ContextQuickModal({
   onOpenChange,
   sessionId,
   workspaceDir,
+  isStreaming = false,
   onOpenFullPanel,
 }: ContextQuickModalProps) {
   const [quick, setQuick] = useState<QuickContextSnapshot | null>(null);
@@ -178,7 +180,7 @@ export function ContextQuickModal({
   }, [open, sessionId, workspaceDir]);
 
   const handleCompact = async () => {
-    if (!sessionId || compacting) return;
+    if (!sessionId || compacting || isStreaming) return;
     setCompacting(true);
     setError(null);
     setCompactFeedback(null);
@@ -400,7 +402,7 @@ export function ContextQuickModal({
                   <Button
                     type="button"
                     size="xs"
-                    disabled={compacting}
+                    disabled={compacting || isStreaming}
                     onClick={() => void handleCompact()}
                     className="gap-1"
                   >
@@ -441,12 +443,17 @@ export function ContextQuickModal({
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={compacting}
+                disabled={compacting || isStreaming}
+                title={
+                  isStreaming
+                    ? "当前正在生成回复，请等待完成后再压缩"
+                    : "立即压缩上下文"
+                }
                 onClick={() => setShowInstructions(true)}
                 className="gap-1.5"
               >
                 <Scissors className="size-3.5" />
-                立即压缩
+                {isStreaming ? "生成中暂不可压缩" : "立即压缩"}
               </Button>
             )}
           </div>

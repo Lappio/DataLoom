@@ -266,13 +266,17 @@ test("McpManager validates, redacts secrets, supports project overrides, rawJson
     (err: unknown) => err instanceof ExtensionsError && err.statusCode === 409,
   );
 
-  // Project-level override in <workspace>/.pi/mcp.json disables local-fs only in this project
+  // Project-level override in <workspace>/.pi/mcp.json is ignored until project is explicitly trusted
   fs.writeFileSync(
     path.join(workspaceDir, ".pi", "mcp.json"),
     JSON.stringify({ mcpServers: { "local-fs": { enabled: false } } }, null, 2),
     "utf-8",
   );
-  assert.equal(manager.listServers(workspaceDir).find((s) => s.name === "local-fs")?.enabled, false);
+  assert.equal(manager.listServers(workspaceDir).find((s) => s.name === "local-fs")?.enabled, true);
+  assert.equal(
+    manager.listServers(workspaceDir, { projectTrusted: true }).find((s) => s.name === "local-fs")?.enabled,
+    false,
+  );
   assert.equal(manager.listServers().find((s) => s.name === "local-fs")?.enabled, true);
 
   // Patch & delete global server
@@ -287,11 +291,13 @@ test("McpManager validates, redacts secrets, supports project overrides, rawJson
 
 test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed payload", async (t) => {
   const root = makeTempDir("pilab-ext-http-");
-  const { server, shutdownAll } = createBackendServer({
+  const { server, authToken, shutdownAll } = createBackendServer({
     pilabHomeDir: path.join(root, "home"),
     workspaceRoot: path.join(root, "workspace"),
   });
   const baseUrl = await listen(server);
+  const authHeader = { "X-PiLab-Token": authToken };
+  const jsonHeaders = { "Content-Type": "application/json", "X-PiLab-Token": authToken };
   t.after(async () => {
     await shutdownAll();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -299,7 +305,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
   });
 
   // 1. GET /api/extensions
-  const resGet = await fetch(`${baseUrl}/api/extensions`);
+  const resGet = await fetch(`${baseUrl}/api/extensions`, { headers: authHeader });
   assert.equal(resGet.status, 200);
   const initial = (await resGet.json()) as ExtensionsHubPayload;
   assert.equal(initial.preferences.sidebarExtensionsCollapsed, false);
@@ -309,7 +315,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
   // 2. PATCH /api/extensions/preferences
   const resPref = await fetch(`${baseUrl}/api/extensions/preferences`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({ sidebarExtensionsCollapsed: true }),
   });
   assert.equal(resPref.status, 200);
@@ -319,7 +325,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
   // 3. POST / PATCH / DELETE /api/extensions/plugins
   const resCreatePlugin = await fetch(`${baseUrl}/api/extensions/plugins`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({
       id: "demo-plugin",
       name: "Demo Plugin",
@@ -333,7 +339,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
 
   const resPatchPlugin = await fetch(`${baseUrl}/api/extensions/plugins/demo-plugin`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({ showInSidebar: true }),
   });
   assert.equal(resPatchPlugin.status, 200);
@@ -342,11 +348,13 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
 
   const resDeleteBuiltin = await fetch(`${baseUrl}/api/extensions/plugins/pilab-context`, {
     method: "DELETE",
+    headers: authHeader,
   });
   assert.equal(resDeleteBuiltin.status, 400);
 
   const resDeletePlugin = await fetch(`${baseUrl}/api/extensions/plugins/demo-plugin`, {
     method: "DELETE",
+    headers: authHeader,
   });
   assert.equal(resDeletePlugin.status, 200);
   const afterDeletePlugin = (await resDeletePlugin.json()) as ExtensionsHubPayload;
@@ -355,7 +363,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
   // 4. Skills CRUD + GET detail
   const resCreateSkill = await fetch(`${baseUrl}/api/extensions/skills`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({
       name: "sql-audit",
       description: "Audit SQL joins for fan-out duplicates.",
@@ -366,7 +374,9 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
   const afterCreateSkill = (await resCreateSkill.json()) as ExtensionsHubPayload;
   assert.ok(afterCreateSkill.skills.some((s) => s.name === "sql-audit" && s.enabled));
 
-  const resSkillDetail = await fetch(`${baseUrl}/api/extensions/skills/sql-audit`);
+  const resSkillDetail = await fetch(`${baseUrl}/api/extensions/skills/sql-audit`, {
+    headers: authHeader,
+  });
   assert.equal(resSkillDetail.status, 200);
   const detailJson = (await resSkillDetail.json()) as { skill: { name: string; content?: string } };
   assert.equal(detailJson.skill.name, "sql-audit");
@@ -374,7 +384,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
 
   const resToggleSkill = await fetch(`${baseUrl}/api/extensions/skills/sql-audit`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({ enabled: false }),
   });
   assert.equal(resToggleSkill.status, 200);
@@ -383,6 +393,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
 
   const resDeleteSkill = await fetch(`${baseUrl}/api/extensions/skills/sql-audit`, {
     method: "DELETE",
+    headers: authHeader,
   });
   assert.equal(resDeleteSkill.status, 200);
   const afterDeleteSkill = (await resDeleteSkill.json()) as ExtensionsHubPayload;
@@ -391,7 +402,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
   // 5. Sub-agents CRUD
   const resCreateAgent = await fetch(`${baseUrl}/api/extensions/subagents`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({
       id: "sql-analyst",
       name: "SQL Analyst",
@@ -406,7 +417,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
 
   const resPatchAgent = await fetch(`${baseUrl}/api/extensions/subagents/sql-analyst`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({ enabled: false }),
   });
   assert.equal(resPatchAgent.status, 200);
@@ -415,6 +426,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
 
   const resDeleteAgent = await fetch(`${baseUrl}/api/extensions/subagents/sql-analyst`, {
     method: "DELETE",
+    headers: authHeader,
   });
   assert.equal(resDeleteAgent.status, 200);
   const afterDeleteAgent = (await resDeleteAgent.json()) as ExtensionsHubPayload;
@@ -423,7 +435,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
   // 6. MCP CRUD
   const resAddMcp = await fetch(`${baseUrl}/api/extensions/mcp`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({
       name: "sqlite",
       transport: "stdio",
@@ -442,7 +454,7 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
 
   const resPatchMcp = await fetch(`${baseUrl}/api/extensions/mcp/sqlite`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders,
     body: JSON.stringify({ enabled: false, exposure: "direct" }),
   });
   assert.equal(resPatchMcp.status, 200);
@@ -452,13 +464,16 @@ test("HTTP /api/extensions endpoints handle full lifecycle and return refreshed 
 
   const resDeleteMcp = await fetch(`${baseUrl}/api/extensions/mcp/sqlite`, {
     method: "DELETE",
+    headers: authHeader,
   });
   assert.equal(resDeleteMcp.status, 200);
   const afterDeleteMcp = (await resDeleteMcp.json()) as ExtensionsHubPayload;
   assert.equal(afterDeleteMcp.mcpServers.length, 0);
 
   // 7. Context Insights routes are mounted on server
-  const resContext = await fetch(`${baseUrl}/api/context/insights?days=30`);
+  const resContext = await fetch(`${baseUrl}/api/context/insights?days=30`, {
+    headers: authHeader,
+  });
   assert.equal(resContext.status, 200);
   const insightsJson = (await resContext.json()) as {
     rangeDays: number;

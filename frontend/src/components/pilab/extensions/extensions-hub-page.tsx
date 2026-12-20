@@ -22,6 +22,8 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
@@ -61,6 +63,7 @@ import {
   parseKeyValueLines,
   saveMcpServer,
   saveUserSkill,
+  setMcpProjectTrust,
   toggleExtensionSkill,
   updateExtensionPlugin,
   updateMcpServer,
@@ -973,6 +976,12 @@ export function ExtensionsHubPage({
                 <span className="font-mono text-xs font-normal text-muted-foreground">
                   ({filtered.subAgents.length})
                 </span>
+                <Badge
+                  variant="outline"
+                  className="ml-1 h-4 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-normal text-amber-700 dark:text-amber-300"
+                >
+                  尚未接入运行
+                </Badge>
               </button>
               <Button
                 variant="outline"
@@ -984,6 +993,12 @@ export function ExtensionsHubPage({
                 <span>新建子 Agent</span>
               </Button>
             </div>
+
+            {!collapsedSections.subAgents && (
+              <p className="rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                当前版本仅支持保存与管理自定义子 Agent 模板，尚未接入 Swarm 运行时创建 Worker 的执行流程。
+              </p>
+            )}
 
             {!collapsedSections.subAgents &&
               (filtered.subAgents.length === 0 ? (
@@ -1122,6 +1137,53 @@ export function ExtensionsHubPage({
               </Button>
             </div>
 
+            {!collapsedSections.mcpServers && state.projectMcp?.exists && (
+              <div
+                className={cn(
+                  "flex flex-col gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between",
+                  state.projectMcp.trusted
+                    ? "border-emerald-500/35 bg-emerald-500/8 text-emerald-800 dark:text-emerald-200"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200"
+                )}
+              >
+                <div className="flex min-w-0 items-start gap-2">
+                  {state.projectMcp.trusted ? (
+                    <ShieldCheck className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  )}
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-medium">
+                      {state.projectMcp.trusted
+                        ? `已授权此项目 MCP 配置（${state.projectMcp.serverCount} 项）`
+                        : `检测到未授权的项目级 MCP 配置（.pi/mcp.json，含 ${state.projectMcp.serverCount} 项）`}
+                    </p>
+                    <p className="truncate font-mono text-[10.5px] opacity-80" title={state.projectMcp.configPath}>
+                      {state.projectMcp.trusted
+                        ? `${state.projectMcp.configPath} · 已允许会话加载此项目 MCP`
+                        : "默认仅加载全局 MCP；项目内 stdio 配置可启动本地进程，请确认来源可信后再授权。"}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant={state.projectMcp.trusted ? "outline" : "default"}
+                  size="sm"
+                  className="h-7 shrink-0 px-2.5 text-xs"
+                  disabled={busyKey === "mcp-trust"}
+                  onClick={() => {
+                    const targetDir = state.projectMcp?.workspaceDir;
+                    if (!targetDir) return;
+                    void runMutation("mcp-trust", () =>
+                      setMcpProjectTrust(targetDir, !state.projectMcp?.trusted)
+                    );
+                  }}
+                >
+                  {state.projectMcp.trusted ? "撤销项目授权" : "信任此项目 MCP"}
+                </Button>
+              </div>
+            )}
+
             {!collapsedSections.mcpServers &&
               (filtered.mcpServers.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-border bg-card/40 px-4 py-6 text-center text-xs text-muted-foreground">
@@ -1133,6 +1195,8 @@ export function ExtensionsHubPage({
                 <div className="space-y-2.5">
                   {filtered.mcpServers.map((server) => {
                     const isBusy = busyKey === `mcp-${server.name}`;
+                    const isUntrustedProject =
+                      server.scope === "project" && server.trusted === false;
                     const endpointText =
                       server.transport === "http"
                         ? server.url ?? ""
@@ -1144,7 +1208,7 @@ export function ExtensionsHubPage({
                         key={`${server.scope}:${server.name}`}
                         className={cn(
                           "flex flex-col gap-3 rounded-xl border border-border/80 bg-card/75 p-3.5 transition-colors hover:border-border sm:flex-row sm:items-center sm:justify-between",
-                          !server.enabled && "opacity-70"
+                          (!server.enabled || isUntrustedProject) && "opacity-70"
                         )}
                       >
                         <div className="flex min-w-0 items-start gap-2.5">
@@ -1168,6 +1232,14 @@ export function ExtensionsHubPage({
                               >
                                 {server.scope === "project" ? "项目级" : "全局"}
                               </Badge>
+                              {isUntrustedProject && (
+                                <Badge
+                                  variant="outline"
+                                  className="h-4 border-amber-500/40 bg-amber-500/12 px-1.5 text-[10px] text-amber-700 dark:text-amber-300"
+                                >
+                                  未授权 · 未加载
+                                </Badge>
+                              )}
                               {server.envKeys && server.envKeys.length > 0 && (
                                 <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                                   env: {server.envKeys.length}
@@ -1202,7 +1274,7 @@ export function ExtensionsHubPage({
                             <select
                               aria-label={`${server.name} 工具暴露策略`}
                               value={server.exposure}
-                              disabled={isBusy}
+                              disabled={isBusy || isUntrustedProject}
                               onChange={(e) =>
                                 void runMutation(`mcp-${server.name}`, () =>
                                   updateMcpServer(
@@ -1215,7 +1287,7 @@ export function ExtensionsHubPage({
                                   )
                                 )
                               }
-                              className="h-7 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:ring-1 focus:ring-brand"
+                              className="h-7 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
                             >
                               {MCP_EXPOSURE_OPTIONS.map((opt) => (
                                 <option key={opt.value} value={opt.value}>
@@ -1227,8 +1299,8 @@ export function ExtensionsHubPage({
 
                           <Switch
                             size="sm"
-                            checked={server.enabled}
-                            disabled={isBusy}
+                            checked={server.enabled && !isUntrustedProject}
+                            disabled={isBusy || isUntrustedProject}
                             aria-label={`启用 MCP 服务器 ${server.name}`}
                             onCheckedChange={(checked) =>
                               void runMutation(`mcp-${server.name}`, () =>
@@ -1249,7 +1321,7 @@ export function ExtensionsHubPage({
                             size="icon-xs"
                             className="size-7 text-muted-foreground hover:text-destructive"
                             aria-label={`删除 MCP 服务器 ${server.name}`}
-                            disabled={isBusy}
+                            disabled={isBusy || isUntrustedProject}
                             onClick={() =>
                               setDeleteConfirm({
                                 kind: "mcp",

@@ -10,6 +10,7 @@ import {
   ExtensionsError,
   type McpServerItemRecord,
   type PatchMcpServerInput,
+  type ProjectMcpTrustStatus,
   type UpsertMcpServerInput,
 } from "./types.js";
 
@@ -237,12 +238,13 @@ function editMcpServersFile(
   fs.renameSync(tmpPath, filePath);
 }
 
-function toItemRecord(entry: McpServerEntry): McpServerItemRecord {
+function toItemRecord(entry: McpServerEntry, projectTrusted: boolean): McpServerItemRecord {
   const cfg = entry.config;
   const isHttp = "url" in cfg && typeof cfg.url === "string";
   const exposure: McpExposure = cfg.exposure ?? "codemode";
   const enabled = cfg.enabled !== false;
   const scope: "global" | "project" = entry.scope === "project" ? "project" : "global";
+  const trusted = scope === "global" ? true : projectTrusted;
 
   if (isHttp) {
     const headersKeys = cfg.headers ? Object.keys(cfg.headers).sort() : undefined;
@@ -255,6 +257,7 @@ function toItemRecord(entry: McpServerEntry): McpServerItemRecord {
       exposure,
       scope,
       source: entry.source,
+      trusted,
       ...(cfg.description ? { description: cfg.description } : {}),
     };
   }
@@ -276,6 +279,7 @@ function toItemRecord(entry: McpServerEntry): McpServerItemRecord {
     exposure,
     scope,
     source: entry.source,
+    trusted,
     ...(stdioCfg.description ? { description: stdioCfg.description } : {}),
   };
 }
@@ -295,7 +299,10 @@ export class McpManager {
     return path.join(path.resolve(trimmed), ".pi", "mcp.json");
   }
 
-  loadConfig(workspaceDir?: string): LoadedMcpConfig {
+  loadConfig(
+    workspaceDir?: string,
+    options: { trustProject?: boolean } = {},
+  ): LoadedMcpConfig {
     const state: {
       servers: Map<string, McpServerEntry>;
       autoEnableCodemode?: boolean;
@@ -304,7 +311,8 @@ export class McpManager {
 
     readConfigFile(this.globalConfigPath, "global", state);
     const projectConfig = this.projectConfigPath(workspaceDir);
-    if (projectConfig) {
+    const trustProject = options.trustProject === true;
+    if (trustProject && projectConfig) {
       readConfigFile(projectConfig, "project", state);
     }
 
@@ -314,23 +322,75 @@ export class McpManager {
         ? {}
         : { autoEnableCodemode: state.autoEnableCodemode }),
       errors: state.errors,
-      ...(projectConfig && fs.existsSync(projectConfig) ? { projectConfig } : {}),
+      ...(trustProject && projectConfig && fs.existsSync(projectConfig) ? { projectConfig } : {}),
     };
   }
 
-  listServers(workspaceDir?: string): McpServerItemRecord[] {
-    const loaded = this.loadConfig(workspaceDir);
+  getProjectMcpStatus(workspaceDir: string | undefined, trusted: boolean): ProjectMcpTrustStatus | null {
+    const trimmed = workspaceDir?.trim();
+    if (!trimmed) return null;
+    const resolvedDir = path.resolve(trimmed);
+    const configPath = this.projectConfigPath(resolvedDir)!;
+    const exists = fs.existsSync(configPath);
+    if (!exists) {
+      return {
+        workspaceDir: resolvedDir,
+        configPath,
+        exists: false,
+        trusted,
+        serverCount: 0,
+      };
+    }
+
+    const inspectState: {
+      servers: Map<string, McpServerEntry>;
+      autoEnableCodemode?: boolean;
+      errors: string[];
+    } = { servers: new Map(), errors: [] };
+    readConfigFile(configPath, "project", inspectState);
+    // Also count override entries if any exist in mcpServers
+    let rawCount = inspectState.servers.size;
+    if (rawCount === 0) {
+      try {
+        const parsed = JSON.parse(stripBom(fs.readFileSync(configPath, "utf-8")));
+        if (isRecord(parsed) && isRecord(parsed.mcpServers)) {
+          rawCount = Object.keys(parsed.mcpServers).length;
+        }
+      } catch {
+        // Ignore parse error; already captured
+      }
+    }
+
+    return {
+      workspaceDir: resolvedDir,
+      configPath,
+      exists: true,
+      trusted,
+      serverCount: rawCount,
+    };
+  }
+
+  listServers(
+    workspaceDir?: string,
+    options: { projectTrusted?: boolean; includeUntrustedProject?: boolean } = {},
+  ): McpServerItemRecord[] {
+    const projectTrusted = options.projectTrusted === true;
+    const includeProject = projectTrusted || options.includeUntrustedProject === true;
+    const loaded = this.loadConfig(workspaceDir, { trustProject: includeProject });
     return loaded.servers
-      .map(toItemRecord)
+      .map((entry) => toItemRecord(entry, projectTrusted))
       .sort((a, b) => a.name.localeCompare(b.name, "en"));
   }
 
-  getEnabledExposures(workspaceDir?: string): {
+  getEnabledExposures(
+    workspaceDir?: string,
+    options: { trustProject?: boolean } = {},
+  ): {
     hasEnabled: boolean;
     needsCodemode: boolean;
     needsToolSearch: boolean;
   } {
-    const loaded = this.loadConfig(workspaceDir);
+    const loaded = this.loadConfig(workspaceDir, options);
     let hasEnabled = false;
     let needsCodemode = false;
     let needsToolSearch = false;
@@ -350,8 +410,11 @@ export class McpManager {
     return { hasEnabled, needsCodemode, needsToolSearch };
   }
 
-  hasEnabledMcpServers(workspaceDir?: string): boolean {
-    return this.getEnabledExposures(workspaceDir).hasEnabled;
+  hasEnabledMcpServers(
+    workspaceDir?: string,
+    options: { trustProject?: boolean } = {},
+  ): boolean {
+    return this.getEnabledExposures(workspaceDir, options).hasEnabled;
   }
 
   upsertServers(input: UpsertMcpServerInput): McpServerItemRecord[] {
@@ -470,7 +533,12 @@ export class McpManager {
     return this.listServers();
   }
 
-  patchServer(name: string, patch: PatchMcpServerInput, workspaceDir?: string): void {
+  patchServer(
+    name: string,
+    patch: PatchMcpServerInput,
+    workspaceDir?: string,
+    options: { projectTrusted?: boolean } = {},
+  ): void {
     if (patch.exposure !== undefined && !MCP_EXPOSURE_SET.has(patch.exposure)) {
       throw new ExtensionsError(
         400,
@@ -478,10 +546,17 @@ export class McpManager {
       );
     }
 
-    const loaded = this.loadConfig(workspaceDir);
+    const projectTrusted = options.projectTrusted === true;
+    const loaded = this.loadConfig(workspaceDir, { trustProject: true });
     const found = loaded.servers.find((s) => s.name === name);
     if (!found) {
       throw new ExtensionsError(404, `MCP server "${name}" not found.`);
+    }
+    if ((found.scope === "project" || found.override) && !projectTrusted) {
+      throw new ExtensionsError(
+        403,
+        `Project MCP server "${name}" belongs to an untrusted workspace. Authorize this project's MCP configuration first.`,
+      );
     }
 
     const targetPath = found.override ?? found.source;
@@ -526,11 +601,22 @@ export class McpManager {
     });
   }
 
-  deleteServer(name: string, workspaceDir?: string): void {
-    const loaded = this.loadConfig(workspaceDir);
+  deleteServer(
+    name: string,
+    workspaceDir?: string,
+    options: { projectTrusted?: boolean } = {},
+  ): void {
+    const projectTrusted = options.projectTrusted === true;
+    const loaded = this.loadConfig(workspaceDir, { trustProject: true });
     const found = loaded.servers.find((s) => s.name === name);
     if (!found) {
       throw new ExtensionsError(404, `MCP server "${name}" not found.`);
+    }
+    if (found.scope === "project" && !projectTrusted) {
+      throw new ExtensionsError(
+        403,
+        `Project MCP server "${name}" belongs to an untrusted workspace. Authorize this project's MCP configuration first.`,
+      );
     }
 
     let removed = false;
@@ -549,6 +635,10 @@ export class McpManager {
   }
 }
 
-export function hasEnabledMcpServers(agentDir: string, cwd?: string): boolean {
-  return new McpManager(agentDir).hasEnabledMcpServers(cwd);
+export function hasEnabledMcpServers(
+  agentDir: string,
+  cwd?: string,
+  options: { trustProject?: boolean } = {},
+): boolean {
+  return new McpManager(agentDir).hasEnabledMcpServers(cwd, options);
 }

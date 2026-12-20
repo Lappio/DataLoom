@@ -20,6 +20,74 @@ export const BACKEND_URL = (
   process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:3001"
 ).replace(/\/+$/, "");
 
+let cachedLocalAuthToken: string | null = null;
+let inflightLocalTokenPromise: Promise<string | null> | null = null;
+
+export function resetLocalAuthTokenCache(): void {
+  cachedLocalAuthToken = null;
+}
+
+async function fetchLocalAuthToken(forceRefresh = false): Promise<string | null> {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  if (!forceRefresh && cachedLocalAuthToken) {
+    return cachedLocalAuthToken;
+  }
+  if (!forceRefresh && inflightLocalTokenPromise) {
+    return inflightLocalTokenPromise;
+  }
+  const req = fetch("/api/local-token", {
+    cache: "no-store",
+    credentials: "same-origin",
+  })
+    .then(async (resp) => {
+      if (!resp.ok) return null;
+      const data = (await resp.json().catch(() => null)) as { token?: unknown } | null;
+      const token = typeof data?.token === "string" && data.token.trim() ? data.token.trim() : null;
+      cachedLocalAuthToken = token;
+      return token;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (inflightLocalTokenPromise === req) {
+        inflightLocalTokenPromise = null;
+      }
+    });
+  inflightLocalTokenPromise = req;
+  return req;
+}
+
+/**
+ * Wrapper around `fetch` for sensitive PiLab backend endpoints (/api/extensions/*,
+ * /api/context/*, /api/sessions/:id/context/*) that attaches the local session token
+ * obtained from same-origin `/api/local-token` and retries once on 401 if the backend
+ * restarted with a rotated token.
+ */
+export async function authorizedBackendFetch(
+  input: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const buildInit = (token: string | null): RequestInit => {
+    if (!token) return init;
+    const headers = new Headers(init.headers);
+    if (!headers.has("X-PiLab-Token")) {
+      headers.set("X-PiLab-Token", token);
+    }
+    return { ...init, headers };
+  };
+
+  const token = await fetchLocalAuthToken(false);
+  const first = await fetch(input, buildInit(token));
+  if (first.status === 401 && typeof window !== "undefined") {
+    const refreshed = await fetchLocalAuthToken(true);
+    if (refreshed && refreshed !== token) {
+      return fetch(input, buildInit(refreshed));
+    }
+  }
+  return first;
+}
+
 export async function fetchBackendHealth(): Promise<BackendHealth | null> {
   try {
     const resp = await fetch(`${BACKEND_URL}/api/health`, {

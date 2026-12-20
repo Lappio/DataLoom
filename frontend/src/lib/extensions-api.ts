@@ -1,4 +1,4 @@
-import { BACKEND_URL } from "./api";
+import { authorizedBackendFetch, BACKEND_URL } from "./api";
 
 export type PluginSurface =
   | "sidebar-page"
@@ -61,6 +61,15 @@ export interface McpServerItemRecord {
   scope: "global" | "project";
   source: string;
   description?: string;
+  trusted?: boolean;
+}
+
+export interface ProjectMcpTrustStatus {
+  workspaceDir: string;
+  configPath: string;
+  exists: boolean;
+  trusted: boolean;
+  serverCount: number;
 }
 
 export interface ExtensionsStateResponse {
@@ -68,6 +77,7 @@ export interface ExtensionsStateResponse {
   skills: SkillItemRecord[];
   subAgents: SubAgentTemplateRecord[];
   mcpServers: McpServerItemRecord[];
+  projectMcp?: ProjectMcpTrustStatus | null;
   preferences: ExtensionsUiPreferences;
 }
 
@@ -287,7 +297,7 @@ export async function fetchExtensionsState(
   const qs = workspaceDir
     ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
     : "";
-  const resp = await fetch(`${BACKEND_URL}/api/extensions${qs}`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions${qs}`, {
     cache: "no-store",
   });
   if (!resp.ok) {
@@ -299,7 +309,7 @@ export async function fetchExtensionsState(
 export async function updateExtensionsPreferences(
   patch: Partial<ExtensionsUiPreferences>
 ): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(`${BACKEND_URL}/api/extensions/preferences`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/preferences`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
@@ -314,7 +324,7 @@ export async function updateExtensionPlugin(
   id: string,
   patch: { enabled?: boolean; showInSidebar?: boolean }
 ): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/plugins/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
@@ -335,7 +345,7 @@ export async function createLocalPlugin(payload: {
   icon?: string;
   supportsSidebarPin?: boolean;
 }): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(`${BACKEND_URL}/api/extensions/plugins`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/plugins`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -349,7 +359,7 @@ export async function createLocalPlugin(payload: {
 export async function deleteLocalPlugin(
   id: string
 ): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/plugins/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
@@ -360,7 +370,7 @@ export async function deleteLocalPlugin(
 }
 
 export async function fetchSkillDetail(name: string): Promise<SkillItemRecord> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/skills/${encodeURIComponent(name)}`,
     { cache: "no-store" }
   );
@@ -381,7 +391,7 @@ export async function saveUserSkill(payload: {
   description: string;
   content: string;
 }): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(`${BACKEND_URL}/api/extensions/skills`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/skills`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -396,7 +406,7 @@ export async function toggleExtensionSkill(
   name: string,
   enabled: boolean
 ): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/skills/${encodeURIComponent(name)}`,
     {
       method: "PATCH",
@@ -413,7 +423,7 @@ export async function toggleExtensionSkill(
 export async function deleteUserSkill(
   name: string
 ): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/skills/${encodeURIComponent(name)}`,
     { method: "DELETE" }
   );
@@ -432,7 +442,7 @@ export async function createSubAgentTemplate(payload: {
   defaultModel?: { provider: string; model: string } | null;
   enabled?: boolean;
 }): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(`${BACKEND_URL}/api/extensions/subagents`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/subagents`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -454,7 +464,7 @@ export async function updateSubAgentTemplate(
     enabled: boolean;
   }>
 ): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/subagents/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
@@ -471,7 +481,7 @@ export async function updateSubAgentTemplate(
 export async function deleteSubAgentTemplate(
   id: string
 ): Promise<ExtensionsStateResponse> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/subagents/${encodeURIComponent(id)}`,
     { method: "DELETE" }
   );
@@ -498,6 +508,21 @@ export type SaveMcpServerPayload =
       rawJson: string;
     };
 
+export async function setMcpProjectTrust(
+  workspaceDir: string,
+  trusted: boolean
+): Promise<ExtensionsStateResponse> {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/mcp/trust`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ workspaceDir, trusted }),
+  });
+  if (!resp.ok) {
+    throw new Error(await parseApiError(resp, "更新项目 MCP 授权状态失败"));
+  }
+  return (await resp.json()) as ExtensionsStateResponse;
+}
+
 export async function saveMcpServer(
   payload: SaveMcpServerPayload,
   workspaceDir?: string
@@ -505,7 +530,7 @@ export async function saveMcpServer(
   const qs = workspaceDir
     ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
     : "";
-  const resp = await fetch(`${BACKEND_URL}/api/extensions/mcp${qs}`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/mcp${qs}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -528,7 +553,7 @@ export async function updateMcpServer(
   const qs = workspaceDir
     ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
     : "";
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/mcp/${encodeURIComponent(name)}${qs}`,
     {
       method: "PATCH",
@@ -549,7 +574,7 @@ export async function deleteMcpServer(
   const qs = workspaceDir
     ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
     : "";
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/mcp/${encodeURIComponent(name)}${qs}`,
     { method: "DELETE" }
   );

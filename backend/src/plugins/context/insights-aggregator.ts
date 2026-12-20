@@ -14,6 +14,7 @@ import {
   CONTEXT_CATEGORY_ORDER,
   type ContextCategoryBreakdown,
   type ContextCategoryKey,
+  type ContextDailyBucket,
   type ContextDailyTrendPoint,
   type ContextHeatmapCell,
   type ContextInsightSessionCard,
@@ -39,6 +40,7 @@ interface CachedSessionInsight {
   categoryBytes: Record<ContextCategoryKey, number>;
   categoryItems: Record<ContextCategoryKey, number>;
   cacheWriteTokens: number;
+  dailyBuckets: Record<string, ContextDailyBucket>;
 }
 
 function toUtcDateKey(isoOrDate: string | Date): string {
@@ -189,6 +191,24 @@ export class InsightsAggregator {
           ? snap.model.modelId
           : "unknown";
 
+    const fallbackDate = toUtcDateKey(updatedAt);
+    const dailyBuckets: Record<string, ContextDailyBucket> =
+      snap.dailyBuckets && Object.keys(snap.dailyBuckets).length > 0
+        ? snap.dailyBuckets
+        : {
+            [fallbackDate]: {
+              date: fallbackDate,
+              tokens: snap.totals.totalTokens,
+              inputTokens: snap.totals.inputTokens,
+              outputTokens: snap.totals.outputTokens,
+              cacheReadTokens: snap.totals.cacheReadTokens,
+              cacheWriteTokens: snap.totals.cacheWriteTokens,
+              estimatedCostUsd: snap.totals.estimatedCostUsd,
+              toolCalls: snap.totals.toolCalls,
+            },
+          };
+    const activeDates = Object.keys(dailyBuckets).sort();
+
     const card: ContextInsightSessionCard = {
       sessionId: record.sessionId,
       nativeId: record.nativeId,
@@ -196,7 +216,8 @@ export class InsightsAggregator {
       workspaceName: record.workspaceDir ? path.basename(record.workspaceDir) : record.sessionId,
       workspaceDir: record.workspaceDir,
       updatedAt,
-      date: toUtcDateKey(updatedAt),
+      date: fallbackDate,
+      activeDates,
       model: modelStr,
       mode: record.mode,
       totalTokens: snap.totals.totalTokens,
@@ -220,6 +241,7 @@ export class InsightsAggregator {
       categoryBytes,
       categoryItems,
       cacheWriteTokens: snap.totals.cacheWriteTokens,
+      dailyBuckets,
     };
     if (!liveHandle) {
       this.setCache(record.sessionId, result);
@@ -277,6 +299,36 @@ export class InsightsAggregator {
       const updatedAt = latest.finishedAt || latest.startedAt || new Date().toISOString();
       const workspaceDir = latest.workspaceId || "";
 
+      const dailyBuckets: Record<string, ContextDailyBucket> = {};
+      for (const run of runs) {
+        const runDate = toUtcDateKey(run.finishedAt || run.startedAt || updatedAt);
+        const rIn = run.tokens?.input ?? 0;
+        const rOut = run.tokens?.output ?? 0;
+        const rCr = run.tokens?.cacheRead ?? 0;
+        const rCw = run.tokens?.cacheWrite ?? 0;
+        const rCost = run.estimatedCostUsd ?? 0;
+        const rTools = run.totalToolCalls ?? 0;
+        const existing = dailyBuckets[runDate] ?? {
+          date: runDate,
+          tokens: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          estimatedCostUsd: 0,
+          toolCalls: 0,
+        };
+        existing.inputTokens += rIn;
+        existing.outputTokens += rOut;
+        existing.cacheReadTokens += rCr;
+        existing.cacheWriteTokens += rCw;
+        existing.tokens += rIn + rOut + rCr + rCw;
+        existing.estimatedCostUsd = round4(existing.estimatedCostUsd + rCost);
+        existing.toolCalls += rTools;
+        dailyBuckets[runDate] = existing;
+      }
+      const activeDates = Object.keys(dailyBuckets).sort();
+
       const card: ContextInsightSessionCard = {
         sessionId,
         nativeId: sessionId,
@@ -285,6 +337,7 @@ export class InsightsAggregator {
         workspaceDir,
         updatedAt,
         date: toUtcDateKey(updatedAt),
+        activeDates,
         model: modelStr,
         mode: latest.mode || "full",
         totalTokens,
@@ -315,6 +368,7 @@ export class InsightsAggregator {
         categoryBytes: { system: 0, tools: 0, injected: 0, user: 0, assistant: 0, tool_results: 0 },
         categoryItems: { system: 0, tools: 0, injected: 0, user: 0, assistant: 0, tool_results: 0 },
         cacheWriteTokens,
+        dailyBuckets,
       });
     }
 
@@ -387,27 +441,54 @@ export class InsightsAggregator {
     >();
 
     for (const item of workspaceScoped) {
-      const dateKey = item.card.date;
-      let bucket = dailyMap.get(dateKey);
-      if (!bucket) {
-        bucket = {
-          sessions: 0,
-          tokens: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          estimatedCostUsd: 0,
-          toolCalls: 0,
-        };
-        dailyMap.set(dateKey, bucket);
+      const bucketEntries = Object.entries(item.dailyBuckets);
+      if (bucketEntries.length === 0) {
+        const dateKey = item.card.date;
+        let bucket = dailyMap.get(dateKey);
+        if (!bucket) {
+          bucket = {
+            sessions: 0,
+            tokens: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            estimatedCostUsd: 0,
+            toolCalls: 0,
+          };
+          dailyMap.set(dateKey, bucket);
+        }
+        bucket.sessions += 1;
+        bucket.tokens += item.card.totalTokens;
+        bucket.inputTokens += item.card.inputTokens;
+        bucket.outputTokens += item.card.outputTokens;
+        bucket.cacheReadTokens += item.card.cacheReadTokens;
+        bucket.estimatedCostUsd += item.card.estimatedCostUsd;
+        bucket.toolCalls += item.card.toolCalls;
+        continue;
       }
-      bucket.sessions += 1;
-      bucket.tokens += item.card.totalTokens;
-      bucket.inputTokens += item.card.inputTokens;
-      bucket.outputTokens += item.card.outputTokens;
-      bucket.cacheReadTokens += item.card.cacheReadTokens;
-      bucket.estimatedCostUsd += item.card.estimatedCostUsd;
-      bucket.toolCalls += item.card.toolCalls;
+
+      for (const [dateKey, day] of bucketEntries) {
+        let bucket = dailyMap.get(dateKey);
+        if (!bucket) {
+          bucket = {
+            sessions: 0,
+            tokens: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            estimatedCostUsd: 0,
+            toolCalls: 0,
+          };
+          dailyMap.set(dateKey, bucket);
+        }
+        bucket.sessions += 1;
+        bucket.tokens += day.tokens;
+        bucket.inputTokens += day.inputTokens;
+        bucket.outputTokens += day.outputTokens;
+        bucket.cacheReadTokens += day.cacheReadTokens;
+        bucket.estimatedCostUsd += day.estimatedCostUsd;
+        bucket.toolCalls += day.toolCalls;
+      }
     }
 
     // Heatmap cells (heatmapDays ending today)
@@ -452,13 +533,110 @@ export class InsightsAggregator {
       });
     }
 
-    // Filter sessions by selectedDate or rangeDays
-    const filtered = workspaceScoped.filter((item) => {
+    // Filter sessions by selectedDate or rangeDays using per-turn dailyBuckets
+    const scopedEntries: Array<{
+      item: CachedSessionInsight;
+      scopedTotals: {
+        totalTokens: number;
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        cacheWriteTokens: number;
+        estimatedCostUsd: number;
+        toolCalls: number;
+        displayDate: string;
+      };
+    }> = [];
+
+    for (const item of workspaceScoped) {
+      const bucketEntries = Object.entries(item.dailyBuckets);
       if (selectedDate) {
-        return item.card.date === selectedDate;
+        const day = item.dailyBuckets[selectedDate];
+        if (day) {
+          scopedEntries.push({
+            item,
+            scopedTotals: {
+              totalTokens: day.tokens,
+              inputTokens: day.inputTokens,
+              outputTokens: day.outputTokens,
+              cacheReadTokens: day.cacheReadTokens,
+              cacheWriteTokens: day.cacheWriteTokens,
+              estimatedCostUsd: day.estimatedCostUsd,
+              toolCalls: day.toolCalls,
+              displayDate: selectedDate,
+            },
+          });
+        } else if (bucketEntries.length === 0 && item.card.date === selectedDate) {
+          scopedEntries.push({
+            item,
+            scopedTotals: {
+              totalTokens: item.card.totalTokens,
+              inputTokens: item.card.inputTokens,
+              outputTokens: item.card.outputTokens,
+              cacheReadTokens: item.card.cacheReadTokens,
+              cacheWriteTokens: item.cacheWriteTokens,
+              estimatedCostUsd: item.card.estimatedCostUsd,
+              toolCalls: item.card.toolCalls,
+              displayDate: selectedDate,
+            },
+          });
+        }
+        continue;
       }
-      return item.card.date >= rangeStartKey && item.card.date <= todayKey;
-    });
+
+      if (bucketEntries.length > 0) {
+        const matchingDays = bucketEntries.filter(
+          ([d]) => d >= rangeStartKey && d <= todayKey,
+        );
+        if (matchingDays.length > 0) {
+          let sumTokens = 0;
+          let sumIn = 0;
+          let sumOut = 0;
+          let sumCr = 0;
+          let sumCw = 0;
+          let sumCost = 0;
+          let sumTools = 0;
+          let latestMatchDate = item.card.date;
+          for (const [d, day] of matchingDays) {
+            sumTokens += day.tokens;
+            sumIn += day.inputTokens;
+            sumOut += day.outputTokens;
+            sumCr += day.cacheReadTokens;
+            sumCw += day.cacheWriteTokens;
+            sumCost += day.estimatedCostUsd;
+            sumTools += day.toolCalls;
+            if (d > latestMatchDate) latestMatchDate = d;
+          }
+          scopedEntries.push({
+            item,
+            scopedTotals: {
+              totalTokens: sumTokens,
+              inputTokens: sumIn,
+              outputTokens: sumOut,
+              cacheReadTokens: sumCr,
+              cacheWriteTokens: sumCw,
+              estimatedCostUsd: round4(sumCost),
+              toolCalls: sumTools,
+              displayDate: latestMatchDate,
+            },
+          });
+        }
+      } else if (item.card.date >= rangeStartKey && item.card.date <= todayKey) {
+        scopedEntries.push({
+          item,
+          scopedTotals: {
+            totalTokens: item.card.totalTokens,
+            inputTokens: item.card.inputTokens,
+            outputTokens: item.card.outputTokens,
+            cacheReadTokens: item.card.cacheReadTokens,
+            cacheWriteTokens: item.cacheWriteTokens,
+            estimatedCostUsd: item.card.estimatedCostUsd,
+            toolCalls: item.card.toolCalls,
+            displayDate: item.card.date,
+          },
+        });
+      }
+    }
 
     // Aggregate KPIs & 6-category composition
     let inputTokens = 0;
@@ -471,14 +649,14 @@ export class InsightsAggregator {
     let occupancySum = 0;
 
     const aggRaw = createEmptyCategoryMap();
-    for (const item of filtered) {
-      inputTokens += item.card.inputTokens;
-      outputTokens += item.card.outputTokens;
-      cacheReadTokens += item.card.cacheReadTokens;
-      cacheWriteTokens += item.cacheWriteTokens;
-      totalTokens += item.card.totalTokens;
-      estimatedCostUsd += item.card.estimatedCostUsd;
-      totalToolCalls += item.card.toolCalls;
+    for (const { item, scopedTotals } of scopedEntries) {
+      inputTokens += scopedTotals.inputTokens;
+      outputTokens += scopedTotals.outputTokens;
+      cacheReadTokens += scopedTotals.cacheReadTokens;
+      cacheWriteTokens += scopedTotals.cacheWriteTokens;
+      totalTokens += scopedTotals.totalTokens;
+      estimatedCostUsd += scopedTotals.estimatedCostUsd;
+      totalToolCalls += scopedTotals.toolCalls;
       occupancySum += item.card.occupancyPercent;
 
       for (const cat of CONTEXT_CATEGORY_ORDER) {
@@ -508,10 +686,25 @@ export class InsightsAggregator {
     const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens;
     const cacheHitRate = promptTotal > 0 ? round4(cacheReadTokens / promptTotal) : 0;
     const avgOccupancyPercent =
-      filtered.length > 0 ? round2(occupancySum / filtered.length) : 0;
+      scopedEntries.length > 0 ? round2(occupancySum / scopedEntries.length) : 0;
 
-    const sessions = filtered
-      .map((item) => item.card)
+    const sessions = scopedEntries
+      .map(({ item, scopedTotals }) => {
+        const cardPromptTotal =
+          scopedTotals.inputTokens + scopedTotals.cacheReadTokens + scopedTotals.cacheWriteTokens;
+        return {
+          ...item.card,
+          date: scopedTotals.displayDate,
+          totalTokens: scopedTotals.totalTokens,
+          inputTokens: scopedTotals.inputTokens,
+          outputTokens: scopedTotals.outputTokens,
+          cacheReadTokens: scopedTotals.cacheReadTokens,
+          cacheHitRate:
+            cardPromptTotal > 0 ? round4(scopedTotals.cacheReadTokens / cardPromptTotal) : 0,
+          estimatedCostUsd: round4(scopedTotals.estimatedCostUsd),
+          toolCalls: scopedTotals.toolCalls,
+        };
+      })
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
     return {
@@ -520,7 +713,7 @@ export class InsightsAggregator {
       selectedDate,
       kpis: {
         totalSessions: workspaceScoped.length,
-        activeSessionsInRange: filtered.length,
+        activeSessionsInRange: scopedEntries.length,
         totalTokens,
         inputTokens,
         outputTokens,

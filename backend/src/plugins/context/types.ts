@@ -222,6 +222,17 @@ export interface ContextFleetSnapshot {
   communications: ContextFleetMessage[];
 }
 
+export interface ContextDailyBucket {
+  date: string;
+  tokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  estimatedCostUsd: number;
+  toolCalls: number;
+}
+
 export interface SessionContextSnapshot {
   sessionId: string;
   nativeId: string;
@@ -242,6 +253,7 @@ export interface SessionContextSnapshot {
   toolSchemas: ToolSchemaItem[];
   browserItems: ContextBrowserItem[];
   fleet: ContextFleetSnapshot;
+  dailyBuckets?: Record<string, ContextDailyBucket>;
 }
 
 export interface QuickContextSnapshot {
@@ -295,6 +307,7 @@ export interface ContextInsightSessionCard {
   workspaceDir: string;
   updatedAt: string;
   date: string;
+  activeDates?: string[];
   model: string;
   mode: string;
   totalTokens: number;

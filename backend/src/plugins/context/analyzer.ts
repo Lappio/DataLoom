@@ -30,6 +30,7 @@ import type {
   CompactContextResult,
   ContextBrowserItem,
   ContextCategoryKey,
+  ContextDailyBucket,
   ContextFleetMember,
   ContextFleetMessage,
   ContextFleetSnapshot,
@@ -1240,6 +1241,48 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
 
   const turns: ContextTurnPoint[] = [];
   const events: ContextLifecycleEvent[] = [];
+  const dailyBucketsMap = new Map<string, ContextDailyBucket>();
+
+  const toDateKey = (isoOrMs: string | number | undefined): string => {
+    const d = typeof isoOrMs === "number" ? new Date(isoOrMs) : new Date(isoOrMs ?? Date.now());
+    if (Number.isNaN(d.getTime())) return new Date().toISOString().slice(0, 10);
+    return d.toISOString().slice(0, 10);
+  };
+
+  const addToDailyBucket = (
+    dateKey: string,
+    delta: {
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+      costUsd: number;
+      toolCalls: number;
+    },
+  ) => {
+    let bucket = dailyBucketsMap.get(dateKey);
+    if (!bucket) {
+      bucket = {
+        date: dateKey,
+        tokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estimatedCostUsd: 0,
+        toolCalls: 0,
+      };
+      dailyBucketsMap.set(dateKey, bucket);
+    }
+    bucket.inputTokens += delta.inputTokens;
+    bucket.outputTokens += delta.outputTokens;
+    bucket.cacheReadTokens += delta.cacheReadTokens;
+    bucket.cacheWriteTokens += delta.cacheWriteTokens;
+    bucket.tokens +=
+      delta.inputTokens + delta.outputTokens + delta.cacheReadTokens + delta.cacheWriteTokens;
+    bucket.estimatedCostUsd = round4(bucket.estimatedCostUsd + delta.costUsd);
+    bucket.toolCalls += delta.toolCalls;
+  };
 
   let compactedPending = false;
   let prunedPending = false;
@@ -1338,11 +1381,24 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
     }
 
     if (entry.type === "usage") {
-      totalInputTokens += entry.usage.input ?? 0;
-      totalOutputTokens += entry.usage.output ?? 0;
-      totalCacheReadTokens += entry.usage.cacheRead ?? 0;
-      totalCacheWriteTokens += entry.usage.cacheWrite ?? 0;
-      totalCostUsd += entry.usage.cost?.total ?? 0;
+      const inTok = entry.usage.input ?? 0;
+      const outTok = entry.usage.output ?? 0;
+      const crTok = entry.usage.cacheRead ?? 0;
+      const cwTok = entry.usage.cacheWrite ?? 0;
+      const costUsd = entry.usage.cost?.total ?? 0;
+      totalInputTokens += inTok;
+      totalOutputTokens += outTok;
+      totalCacheReadTokens += crTok;
+      totalCacheWriteTokens += cwTok;
+      totalCostUsd += costUsd;
+      addToDailyBucket(toDateKey(entry.timestamp), {
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cacheReadTokens: crTok,
+        cacheWriteTokens: cwTok,
+        costUsd,
+        toolCalls: 0,
+      });
       continue;
     }
 
@@ -1488,6 +1544,15 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
         ...(prunedPending ? { prunedBefore: true } : {}),
       });
 
+      addToDailyBucket(toDateKey(entry.timestamp || am.timestamp), {
+        inputTokens: inTok,
+        outputTokens: outTok,
+        cacheReadTokens: crTok,
+        cacheWriteTokens: cwTok,
+        costUsd,
+        toolCalls: turnToolCalls,
+      });
+
       compactedPending = false;
       prunedPending = false;
       lastAssistantTimestampMs = am.timestamp || Date.parse(entry.timestamp);
@@ -1623,6 +1688,20 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
     runMetrics?.startedAt ??
     new Date().toISOString();
 
+  if (dailyBucketsMap.size === 0 && (totalTokens > 0 || totalToolCalls > 0 || totalCostUsd > 0)) {
+    addToDailyBucket(toDateKey(updatedAt), {
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      cacheReadTokens: totalCacheReadTokens,
+      cacheWriteTokens: totalCacheWriteTokens,
+      costUsd: totalCostUsd,
+      toolCalls: totalToolCalls,
+    });
+  }
+  const dailyBuckets: Record<string, ContextDailyBucket> = Object.fromEntries(
+    Array.from(dailyBucketsMap.entries()).sort(([a], [b]) => a.localeCompare(b)),
+  );
+
   return {
     sessionId,
     nativeId,
@@ -1648,6 +1727,7 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
     toolSchemas,
     browserItems,
     fleet,
+    dailyBuckets,
   };
 }
 

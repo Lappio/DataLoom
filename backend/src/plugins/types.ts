@@ -55,6 +55,16 @@ export interface McpServerItemRecord {
   scope: "global" | "project";
   source: string;
   description?: string;
+  /** True for global servers or project servers whose workspace has been explicitly trusted. */
+  trusted?: boolean;
+}
+
+export interface ProjectMcpTrustStatus {
+  workspaceDir: string;
+  configPath: string;
+  exists: boolean;
+  trusted: boolean;
+  serverCount: number;
 }
 
 export interface ExtensionsHubPayload {
@@ -62,6 +72,7 @@ export interface ExtensionsHubPayload {
   skills: SkillItemRecord[];
   subAgents: SubAgentTemplateRecord[];
   mcpServers: McpServerItemRecord[];
+  projectMcp?: ProjectMcpTrustStatus | null;
   preferences: ExtensionsUiPreferences;
 }
 

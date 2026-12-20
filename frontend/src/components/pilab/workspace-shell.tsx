@@ -2142,6 +2142,11 @@ export function PiLabWorkspace() {
               sessionId={activeSession.id}
               workspaceDir={activeContextWorkspaceDir}
               refreshNonce={contextRefreshNonce}
+              isStreaming={Boolean(
+                activeSession.messages.some(
+                  (m) => m.isStreaming || m.sendStatus === "retrying"
+                )
+              )}
               onOpenGlobalInsights={() =>
                 setMainView({ kind: "plugin", pluginId: "pilab-context" })
               }
@@ -2445,6 +2450,11 @@ export function PiLabWorkspace() {
             activeSession && !activeSession.localDraft ? activeSession.id : null
           }
           workspaceDir={activeContextWorkspaceDir}
+          isStreaming={Boolean(
+            activeSession?.messages.some(
+              (m) => m.isStreaming || m.sendStatus === "retrying"
+            )
+          )}
           onOpenFullPanel={() => {
             setContextQuickModalOpen(false);
             setMainView({ kind: "chat" });

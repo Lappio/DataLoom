@@ -31,12 +31,18 @@ export function buildExtensionsHubPayload(
   const registry = new PluginRegistry(config.pilabHomeDir);
   const skillsManager = new SkillsManager(config, registry);
   const mcpManager = new McpManager(agentDir);
+  const projectTrusted = registry.isMcpProjectTrusted(workspaceDir);
+  const projectMcp = mcpManager.getProjectMcpStatus(workspaceDir, projectTrusted);
 
   return {
     plugins: registry.listPlugins(),
     skills: skillsManager.listSkills(),
     subAgents: registry.listSubAgents(),
-    mcpServers: mcpManager.listServers(workspaceDir),
+    mcpServers: mcpManager.listServers(workspaceDir, {
+      projectTrusted,
+      includeUntrustedProject: true,
+    }),
+    projectMcp,
     preferences: registry.getPreferences(),
   };
 }
@@ -85,7 +91,6 @@ export async function handleExtensionsRoutes(
     if (req.method === "POST" && pathname === "/api/extensions/plugins") {
       const body = await deps.readJsonBody<CreatePluginInput>(req);
       registry.createPlugin(body);
-      await deps.onExtensionsMutated?.();
       sendPayload(201);
       return true;
     }
@@ -96,14 +101,22 @@ export async function handleExtensionsRoutes(
       const id = decodeURIComponent(pluginMatch[1]);
       if (req.method === "PATCH") {
         const body = await deps.readJsonBody<UpdatePluginInput>(req);
-        registry.updatePlugin(id, body);
-        await deps.onExtensionsMutated?.();
+        const before = registry.getPlugin(id);
+        const after = registry.updatePlugin(id, body);
+        // Only invalidate idle sessions when runtime-affecting `enabled` actually changed;
+        // pure UI preferences like `showInSidebar` must never close active kernels/sessions.
+        if (before && before.enabled !== after.enabled) {
+          await deps.onExtensionsMutated?.();
+        }
         sendPayload(200);
         return true;
       }
       if (req.method === "DELETE") {
+        const before = registry.getPlugin(id);
         registry.deletePlugin(id);
-        await deps.onExtensionsMutated?.();
+        if (before?.enabled) {
+          await deps.onExtensionsMutated?.();
+        }
         sendPayload(200);
         return true;
       }
@@ -170,6 +183,22 @@ export async function handleExtensionsRoutes(
       }
     }
 
+    // POST /api/extensions/mcp/trust — explicitly authorize or revoke project-level .pi/mcp.json
+    if (req.method === "POST" && pathname === "/api/extensions/mcp/trust") {
+      const body = await deps.readJsonBody<{ workspaceDir?: string; trusted?: boolean }>(req);
+      const targetDir = body.workspaceDir?.trim() || workspaceDir?.trim();
+      if (!targetDir) {
+        throw new ExtensionsError(400, "Missing 'workspaceDir' for MCP project trust.");
+      }
+      if (typeof body.trusted !== "boolean") {
+        throw new ExtensionsError(400, "Missing boolean 'trusted'.");
+      }
+      registry.setMcpProjectTrusted(targetDir, body.trusted);
+      await deps.onExtensionsMutated?.();
+      deps.sendJson(res, 200, buildExtensionsHubPayload(deps.config, deps.agentDir, targetDir));
+      return true;
+    }
+
     // POST /api/extensions/mcp
     if (req.method === "POST" && pathname === "/api/extensions/mcp") {
       const body = await deps.readJsonBody<UpsertMcpServerInput>(req);
@@ -183,15 +212,16 @@ export async function handleExtensionsRoutes(
     const mcpMatch = pathname.match(/^\/api\/extensions\/mcp\/([^/]+)$/);
     if (mcpMatch) {
       const name = decodeURIComponent(mcpMatch[1]);
+      const projectTrusted = registry.isMcpProjectTrusted(workspaceDir);
       if (req.method === "PATCH") {
         const body = await deps.readJsonBody<PatchMcpServerInput>(req);
-        mcpManager.patchServer(name, body, workspaceDir);
+        mcpManager.patchServer(name, body, workspaceDir, { projectTrusted });
         await deps.onExtensionsMutated?.();
         sendPayload(200);
         return true;
       }
       if (req.method === "DELETE") {
-        mcpManager.deleteServer(name, workspaceDir);
+        mcpManager.deleteServer(name, workspaceDir, { projectTrusted });
         await deps.onExtensionsMutated?.();
         sendPayload(200);
         return true;

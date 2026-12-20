@@ -122,9 +122,13 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
         factories.push(createContextTelemetryExtension(context, emit));
       }
       // Keep ablation/experiment sessions strictly isolated from user MCP servers.
+      // Only load global MCP servers by default; project `.pi/mcp.json` requires explicit trust.
       if (!options.experiment) {
         const mcpManager = new McpManager(agentDir);
-        const mcpExposures = mcpManager.getEnabledExposures(cwd);
+        const projectMcpTrusted = pluginRegistry.isMcpProjectTrusted(cwd);
+        const mcpExposures = mcpManager.getEnabledExposures(cwd, {
+          trustProject: projectMcpTrusted,
+        });
         if (mcpExposures.hasEnabled) {
           if (mcpExposures.needsCodemode) {
             factories.push(createCodemodeExtension());
@@ -136,7 +140,10 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
           }
           factories.push(
             createMcpExtension({
-              loadConfig: (extCtx) => mcpManager.loadConfig(extCtx.cwd),
+              loadConfig: (extCtx) =>
+                mcpManager.loadConfig(extCtx.cwd, {
+                  trustProject: new PluginRegistry(config.pilabHomeDir).isMcpProjectTrusted(extCtx.cwd),
+                }),
               logPath: path.join(agentDir, "mcp.log"),
               updateConfig: (entry, patch) => {
                 mcpManager.updateConfigEntry(entry.override ?? entry.source, entry.name, patch, {

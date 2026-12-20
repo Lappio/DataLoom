@@ -65,6 +65,7 @@ export interface ContextSessionPanelProps {
   sessionId: string;
   workspaceDir?: string;
   refreshNonce?: number;
+  isStreaming?: boolean;
   onOpenGlobalInsights?: () => void;
 }
 
@@ -141,6 +142,7 @@ export function ContextSessionPanel({
   sessionId,
   workspaceDir,
   refreshNonce = 0,
+  isStreaming = false,
   onOpenGlobalInsights,
 }: ContextSessionPanelProps) {
   const [activeTab, setActiveTab] = useState<SessionPanelTab>("overview");
@@ -260,7 +262,7 @@ export function ContextSessionPanel({
   }, [sessionId, workspaceDir, refreshNonce, applyLoadedSnapshot]);
 
   const handleCompact = async () => {
-    if (!sessionId || compacting) return;
+    if (!sessionId || compacting || isStreaming) return;
     setCompacting(true);
     setError(null);
     setActionBanner(null);
@@ -283,7 +285,7 @@ export function ContextSessionPanel({
   };
 
   const handlePrune = async (entryId: string) => {
-    if (!sessionId || pruningId) return;
+    if (!sessionId || pruningId || isStreaming) return;
     setPruningId(entryId);
     setError(null);
     setActionBanner(null);
@@ -430,12 +432,17 @@ export function ContextSessionPanel({
               type="button"
               variant="outline"
               size="xs"
-              disabled={loading || compacting || !snapshot}
+              disabled={loading || compacting || isStreaming || !snapshot}
               onClick={() => setShowCompactBox((v) => !v)}
+              title={
+                isStreaming
+                  ? "回复生成中，请等待回复完成后再压缩"
+                  : "手动压缩当前会话上下文"
+              }
               className="h-6 gap-1 px-2 text-[11px]"
             >
               <Scissors className="size-3" />
-              手动压缩
+              {isStreaming ? "生成中" : "手动压缩"}
             </Button>
           </div>
 
@@ -479,7 +486,7 @@ export function ContextSessionPanel({
               <Button
                 type="button"
                 size="xs"
-                disabled={compacting}
+                disabled={compacting || isStreaming}
                 onClick={() => void handleCompact()}
                 className="gap-1"
               >
@@ -1027,7 +1034,7 @@ export function ContextSessionPanel({
                                           type="button"
                                           variant="destructive"
                                           size="xs"
-                                          disabled={isPruning}
+                                          disabled={isPruning || isStreaming}
                                           onClick={() =>
                                             void handlePrune(item.entryId)
                                           }
@@ -1057,11 +1064,16 @@ export function ContextSessionPanel({
                                         type="button"
                                         variant="ghost"
                                         size="xs"
+                                        disabled={isStreaming}
                                         onClick={() =>
                                           setConfirmPruneId(item.entryId)
                                         }
                                         className="h-5.5 gap-1 px-1.5 text-[10.5px] text-muted-foreground hover:text-destructive"
-                                        title="只追加剪枝此条消息以释放上下文"
+                                        title={
+                                          isStreaming
+                                            ? "回复生成中，暂不可剪枝"
+                                            : "只追加剪枝此条消息以释放上下文"
+                                        }
                                       >
                                         <Trash2 className="size-3" />
                                         剪枝
