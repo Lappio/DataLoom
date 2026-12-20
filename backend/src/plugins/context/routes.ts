@@ -1,7 +1,9 @@
+import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import type { DataScienceAgentHandle } from "../../agent.js";
 import { validateSessionId } from "../../config.js";
+import { stateDirectory } from "../../core/session-context.js";
 import type { WebSessions } from "../../core/web-sessions.js";
 import { createNativeModelRuntime } from "../../core/model-service.js";
 import type { SwarmSnapshot } from "../../swarm/types.js";
@@ -13,6 +15,8 @@ import {
   pruneSessionContextEntry,
 } from "./analyzer.js";
 import { buildGlobalContextInsights } from "./insights-aggregator.js";
+import { isOrphanedWebSession } from "./session-cleanup.js";
+import { ledgerPathForStateDir } from "./telemetry-extension.js";
 
 function classifyContextActionError(error: unknown): {
   status: number;
@@ -56,6 +60,45 @@ export interface ContextRoutesDeps {
   hasSessionSwarm?: (sessionId: string) => boolean;
   sendJson: (res: ServerResponse, statusCode: number, data: unknown) => void;
   readJsonBody: <T>(req: IncomingMessage) => Promise<T>;
+}
+
+function collectKnownWebSessionIds(history: WebSessions): Set<string> {
+  const knownWebIds = new Set<string>();
+  for (const rec of history.list()) {
+    knownWebIds.add(rec.sessionId);
+    knownWebIds.add(rec.nativeId);
+  }
+  return knownWebIds;
+}
+
+function sessionExistsForContext(
+  deps: ContextRoutesDeps,
+  sessionId: string,
+  dirs: { sessionWorkspace: string; metricsDir: string },
+): boolean {
+  if (deps.getActiveSessionHandle(sessionId)) return true;
+  if (deps.history.get(sessionId)) return true;
+
+  // Reject pre-existing orphaned Web sessions whose WebSessions record was deleted
+  const knownWebIds = collectKnownWebSessionIds(deps.history);
+  if (isOrphanedWebSession(deps.pilabHomeDir, sessionId, knownWebIds)) {
+    return false;
+  }
+
+  // Legitimate non-Web (CLI) session: require at least one persisted transcript/telemetry/metrics artifact
+  if (findPiSessionFile(deps.pilabHomeDir, sessionId, sessionId, dirs.sessionWorkspace)) {
+    return true;
+  }
+  const stateDir = stateDirectory(deps.pilabHomeDir, sessionId);
+  if (
+    fs.existsSync(ledgerPathForStateDir(stateDir)) ||
+    fs.existsSync(path.join(stateDir, "run_metrics.json")) ||
+    fs.existsSync(path.join(dirs.metricsDir, "run_metrics.json")) ||
+    fs.existsSync(path.join(deps.pilabHomeDir, "metrics", sessionId, "run_metrics.json"))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -106,9 +149,16 @@ export async function handleContextRoutes(
   if (method === "GET" && quickMatch) {
     const sessionId = validateSessionId(decodeURIComponent(quickMatch[1]));
     const explicitWorkspace = url.searchParams.get("workspaceDir") ?? undefined;
-    const modelCatalog = await loadModelCatalog();
     const liveHandle = deps.getActiveSessionHandle(sessionId) ?? null;
     const dirs = deps.resolveSessionDirs(sessionId, explicitWorkspace);
+    if (!sessionExistsForContext(deps, sessionId, dirs)) {
+      deps.sendJson(res, 404, {
+        error: `Session "${sessionId}" not found.`,
+        code: "SESSION_NOT_FOUND",
+      });
+      return true;
+    }
+    const modelCatalog = await loadModelCatalog();
     const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
 
     const snapshot = analyzeQuickContext({
@@ -130,9 +180,16 @@ export async function handleContextRoutes(
   if (method === "GET" && fullMatch) {
     const sessionId = validateSessionId(decodeURIComponent(fullMatch[1]));
     const explicitWorkspace = url.searchParams.get("workspaceDir") ?? undefined;
-    const modelCatalog = await loadModelCatalog();
     const liveHandle = deps.getActiveSessionHandle(sessionId) ?? null;
     const dirs = deps.resolveSessionDirs(sessionId, explicitWorkspace);
+    if (!sessionExistsForContext(deps, sessionId, dirs)) {
+      deps.sendJson(res, 404, {
+        error: `Session "${sessionId}" not found.`,
+        code: "SESSION_NOT_FOUND",
+      });
+      return true;
+    }
+    const modelCatalog = await loadModelCatalog();
     const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
 
     const snapshot = analyzeSessionContext({
@@ -187,7 +244,7 @@ export async function handleContextRoutes(
           saved?.nativeId ?? sessionId,
           saved?.workspaceDir ?? explicitWorkspace,
         );
-        if (!saved && !located) {
+        if (!saved && (!located || isOrphanedWebSession(deps.pilabHomeDir, sessionId, collectKnownWebSessionIds(deps.history)))) {
           const notFoundErr = new Error(
             `Session "${sessionId}" not found; cannot compact a non-existent session.`,
           ) as Error & { code?: string };
@@ -260,6 +317,13 @@ export async function handleContextRoutes(
     const executePrune = async () => {
       const liveHandle = deps.getActiveSessionHandle(sessionId) ?? null;
       const dirs = deps.resolveSessionDirs(sessionId, body.workspaceDir);
+      if (!sessionExistsForContext(deps, sessionId, dirs)) {
+        const notFoundErr = new Error(
+          `Session "${sessionId}" not found; cannot prune a non-existent session.`,
+        ) as Error & { code?: string };
+        notFoundErr.code = "SESSION_NOT_FOUND";
+        throw notFoundErr;
+      }
       const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
 
       return pruneSessionContextEntry({

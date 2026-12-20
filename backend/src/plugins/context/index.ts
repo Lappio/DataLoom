@@ -28,6 +28,14 @@ export {
   buildGlobalContextInsights,
   getInsightsAggregator,
   InsightsAggregator,
+  purgeSessionInsightsData,
   type GlobalInsightsOptions,
 } from "./insights-aggregator.js";
+export {
+  isOrphanedWebSession,
+  isWebOwnedOrOrphanedMetric,
+  purgeDeletedSessionFiles,
+  type PurgeSessionDataOptions,
+  type PurgeSessionDataResult,
+} from "./session-cleanup.js";
 export { handleContextRoutes, type ContextRoutesDeps } from "./routes.js";

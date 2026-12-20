@@ -387,6 +387,7 @@ export interface ContextInsightSessionCard {
   contextWindow: number;
   compactionCount: number;
   hasSwarm: boolean;
+  source?: "web" | "cli";
 }
 
 export interface ContextInsightsDashboard {
@@ -942,4 +943,76 @@ export function formatShortTimestamp(iso: string | null | undefined): string {
   if (Number.isNaN(d.getTime())) return iso;
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export interface ContextInsightOpenResult {
+  opened: boolean;
+  reason?: "deleted" | "cli" | "error";
+  message?: string;
+}
+
+export interface SavedSessionSummaryLike {
+  sessionId: string;
+  workspaceDir: string;
+  mode: string;
+  updatedAt: string;
+  title?: string;
+  hasSwarm?: boolean;
+}
+
+export interface LocalSessionLike {
+  id: string;
+  localDraft?: boolean;
+  deletion?: "pending" | "failed";
+}
+
+export type ResolvedContextInsightOpen<
+  TLocal extends LocalSessionLike,
+  TSaved extends SavedSessionSummaryLike,
+> =
+  | { kind: "open"; sessionId: string; matched: TSaved | null; existingLocal: TLocal | null }
+  | { kind: "deleted"; sessionId: string }
+  | { kind: "cli"; sessionId: string }
+  | { kind: "error"; sessionId: string; message: string };
+
+/**
+ * Resolves a click on a Context Insights session card against authoritative backend
+ * saved sessions so deleted/missing or CLI-only records never bounce into an empty chat.
+ */
+export async function resolveContextInsightSessionOpen<
+  TLocal extends LocalSessionLike,
+  TSaved extends SavedSessionSummaryLike,
+>(params: {
+  sessionId: string;
+  cardSource?: "web" | "cli";
+  localSessions: readonly TLocal[];
+  listSavedSessions: () => Promise<readonly TSaved[]>;
+}): Promise<ResolvedContextInsightOpen<TLocal, TSaved>> {
+  const { sessionId, cardSource, localSessions, listSavedSessions } = params;
+  if (cardSource === "cli") {
+    return { kind: "cli", sessionId };
+  }
+
+  const existingLocal = localSessions.find((s) => s.id === sessionId) ?? null;
+  if (existingLocal?.deletion === "pending") {
+    return { kind: "deleted", sessionId };
+  }
+
+  try {
+    const saved = await listSavedSessions();
+    const matched = saved.find((item) => item.sessionId === sessionId) ?? null;
+    if (!matched) {
+      return { kind: "deleted", sessionId };
+    }
+    return { kind: "open", sessionId, matched, existingLocal };
+  } catch {
+    if (existingLocal && !existingLocal.localDraft) {
+      return { kind: "open", sessionId, matched: null, existingLocal };
+    }
+    return {
+      kind: "error",
+      sessionId,
+      message: "无法验证该会话状态，请检查后端连接后重试。",
+    };
+  }
 }

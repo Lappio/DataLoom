@@ -7,6 +7,12 @@ import type { RunMetricsSnapshot } from "../../metrics.js";
 import { hasPersistedSwarm, swarmDirectory } from "../../swarm/store.js";
 import type { SwarmSnapshot } from "../../swarm/types.js";
 import { analyzeSessionContext, findPiSessionFile } from "./analyzer.js";
+import {
+  isWebOwnedOrOrphanedMetric,
+  purgeDeletedSessionFiles,
+  type PurgeSessionDataOptions,
+  type PurgeSessionDataResult,
+} from "./session-cleanup.js";
 import { ledgerPathForStateDir } from "./telemetry-extension.js";
 import {
   contextOccupancyPercent,
@@ -103,6 +109,16 @@ export class InsightsAggregator {
 
   clearCache(): void {
     this.cache.clear();
+  }
+
+  invalidateSession(sessionId: string): void {
+    this.cache.delete(sessionId);
+  }
+
+  invalidateSessions(sessionIds: Iterable<string>): void {
+    for (const id of sessionIds) {
+      this.cache.delete(id);
+    }
   }
 
   private setCache(key: string, value: CachedSessionInsight): void {
@@ -243,6 +259,7 @@ export class InsightsAggregator {
       contextWindow: snap.occupancy.contextWindow,
       compactionCount: snap.totals.compactionCount,
       hasSwarm: hasSwarm || snap.fleet.active,
+      source: "web",
     };
 
     const result: CachedSessionInsight = {
@@ -275,9 +292,8 @@ export class InsightsAggregator {
         const file = path.join(metricsRoot, ent.name, "run_metrics.json");
         const m = readJsonIfExists<RunMetricsSnapshot>(file);
         if (!m || !m.sessionId) continue;
-        // Skip sessions already covered by WebSessions (including Swarm worker runs owned by a web session)
-        if (knownSessionIds.has(m.sessionId)) continue;
-        if (m.webSessionId && knownSessionIds.has(m.webSessionId)) continue;
+        // Skip active Web sessions, their Swarm workers, and any orphaned/deleted Web sessions
+        if (isWebOwnedOrOrphanedMetric(pilabHomeDir, m, knownSessionIds)) continue;
         const list = bySession.get(m.sessionId) ?? [];
         list.push(m);
         bySession.set(m.sessionId, list);
@@ -369,6 +385,7 @@ export class InsightsAggregator {
         contextWindow,
         compactionCount: 0,
         hasSwarm: false,
+        source: "cli",
       };
 
       extra.push({
@@ -409,11 +426,20 @@ export class InsightsAggregator {
 
     const webRecords = history.list();
     const knownSessionIds = new Set<string>();
-    const allInsights: CachedSessionInsight[] = [];
-
     for (const rec of webRecords) {
       knownSessionIds.add(rec.sessionId);
       knownSessionIds.add(rec.nativeId);
+    }
+    // Prune stale cache entries for any Web sessions that no longer exist on disk
+    for (const cachedKey of Array.from(this.cache.keys())) {
+      if (!knownSessionIds.has(cachedKey)) {
+        this.cache.delete(cachedKey);
+      }
+    }
+
+    const allInsights: CachedSessionInsight[] = [];
+
+    for (const rec of webRecords) {
       const liveHandle = options.getActiveSessionHandle?.(rec.sessionId) ?? null;
       const swarmSnapshot = options.getSwarmSnapshot?.(rec.sessionId) ?? null;
       const hasSwarm =
@@ -764,4 +790,15 @@ export function getInsightsAggregator(pilabHomeDir: string): InsightsAggregator 
 
 export function buildGlobalContextInsights(options: GlobalInsightsOptions): ContextInsightsDashboard {
   return getInsightsAggregator(options.pilabHomeDir).buildDashboard(options);
+}
+
+export function purgeSessionInsightsData(options: PurgeSessionDataOptions): PurgeSessionDataResult {
+  const result = purgeDeletedSessionFiles(options);
+  const agg = aggregatorsByHome.get(options.pilabHomeDir);
+  if (agg) {
+    agg.invalidateSession(options.sessionId);
+    if (options.nativeId) agg.invalidateSession(options.nativeId);
+    agg.invalidateSessions(result.purgedSessionIds);
+  }
+  return result;
 }
