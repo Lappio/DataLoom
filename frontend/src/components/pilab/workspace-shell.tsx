@@ -65,11 +65,19 @@ import type {
   GeneratedFileKind,
   GeneratedFileRecord,
   Profile,
+  ProjectMetadata,
   ProvidersStateResponse,
   RetryMessagePayload,
   SessionRecord,
   SwarmSummary,
 } from "@/lib/types";
+import {
+  applyProjectDisplayNamesToSessions,
+  fetchProjects,
+  pickFallbackSessionAfterProjectAction,
+  removeProject,
+  updateProject,
+} from "@/lib/projects-api";
 import {
   DEFAULT_EXTENSIONS_STATE,
   fetchExtensionsState,
@@ -99,6 +107,7 @@ import {
   PluginIconBadge,
 } from "./extensions/extensions-hub-page";
 import { InspectorPane, type InspectorTab } from "./inspector-pane";
+import { type ProjectSettingsSavePayload } from "./project-settings-dialog";
 import { SessionSidebar, type MainAreaView } from "./session-sidebar";
 import { SettingsDialog } from "./settings-dialog";
 import { SwarmPane, type SwarmSubView } from "./swarm/swarm-pane";
@@ -406,6 +415,10 @@ function createEmptySessionPlaceholder(mode: Profile): SessionRecord {
 
 export function PiLabWorkspace() {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [projects, setProjects] = useState<ProjectMetadata[]>([]);
+  const [mutatingProjectKeys, setMutatingProjectKeys] = useState<Set<string>>(
+    () => new Set()
+  );
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -469,11 +482,16 @@ export function PiLabWorkspace() {
   const creatingSessionRef = useRef(false);
   const pickingProjectRef = useRef(false);
   const sessionsRef = useRef<SessionRecord[]>(sessions);
+  const projectsRef = useRef<ProjectMetadata[]>(projects);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
 
   useEffect(() => {
     sessionsRef.current = sessions;
   }, [sessions]);
+
+  useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
@@ -538,22 +556,48 @@ export function PiLabWorkspace() {
   useEffect(() => {
     if (!online) return;
     let cancelled = false;
+    void fetchProjects()
+      .then((loadedProjects) => {
+        if (cancelled) return;
+        projectsRef.current = loadedProjects;
+        setProjects(loadedProjects);
+        setSessions((prev) =>
+          applyProjectDisplayNamesToSessions(prev, loadedProjects)
+        );
+      })
+      .catch(() => {
+        /* Keep local project state while reconnecting. */
+      });
     listSavedSessions().then(records => {
       if (cancelled) return;
+      const metaByKey = new Map(
+        projectsRef.current.map((p) => [workspaceKey(p.workspaceDir), p] as const)
+      );
       setSessions(prev => [
-        ...records.filter(item => !prev.some(s => s.id === item.sessionId)).map(item => ({
-          id: item.sessionId,
-          title: item.title || (basenameFromPath(item.workspaceDir) === item.sessionId
-            ? "新数据科学对话" : `${basenameFromPath(item.workspaceDir)} 分析对话`),
-          temporary: basenameFromPath(item.workspaceDir) === item.sessionId,
-          workspaceDir: item.workspaceDir, workspaceName: basenameFromPath(item.workspaceDir) === item.sessionId ? "临时会话" : basenameFromPath(item.workspaceDir),
-          mode: item.mode, updatedAt: new Date(item.updatedAt).toLocaleTimeString("zh-CN", {
-            hour: "2-digit", minute: "2-digit",
-          }),
-          messages: [], plan: null, artifacts: [], experiments: [], metrics: null,
-          reportMarkdown: null, agentFiles: [],
-          hasSwarm: Boolean(item.hasSwarm),
-        })),
+        ...records.filter(item => !prev.some(s => s.id === item.sessionId)).map(item => {
+          const isTemp = basenameFromPath(item.workspaceDir) === item.sessionId;
+          const customName = isTemp
+            ? ""
+            : metaByKey.get(workspaceKey(item.workspaceDir))?.displayName?.trim() || "";
+          const workspaceName = isTemp
+            ? "临时会话"
+            : customName || basenameFromPath(item.workspaceDir);
+          return {
+            id: item.sessionId,
+            title: item.title || (isTemp
+              ? "新数据科学对话" : `${workspaceName} 分析对话`),
+            temporary: isTemp,
+            workspaceDir: item.workspaceDir,
+            workspaceName,
+            mode: item.mode,
+            updatedAt: new Date(item.updatedAt).toLocaleTimeString("zh-CN", {
+              hour: "2-digit", minute: "2-digit",
+            }),
+            messages: [], plan: null, artifacts: [], experiments: [], metrics: null,
+            reportMarkdown: null, agentFiles: [],
+            hasSwarm: Boolean(item.hasSwarm),
+          };
+        }),
         ...prev,
       ]);
     }).catch(() => { /* Keep local sessions available while reconnecting. */ });
@@ -1092,15 +1136,26 @@ export function PiLabWorkspace() {
     setProjectError(null);
     const origin = activeSessionIdRef.current;
     const original = sessionsRef.current.find(s => s.id === origin);
+    const projectMeta = directory
+      ? projectsRef.current.find(
+          (p) => workspaceKey(p.workspaceDir) === workspaceKey(directory)
+        )
+      : undefined;
     const id = (!directory && original?.localDraft) ? original.id : `web_${nanoid()}`;
-    const mode = (!directory && original?.localDraft) ? original.mode : "full";
+    const mode = directory
+      ? (projectMeta?.defaultMode ?? "full")
+      : original?.localDraft
+        ? original.mode
+        : "full";
     try {
       const { provider, model } = selectedModelRef.current;
       const created = await createBackendSession({
         sessionId: id, ...(directory ? { workspaceDir: directory } : {}),
         ...(provider && model ? { provider, model } : {}), ...capabilities(mode),
       });
-      const workspaceName = directory ? basenameFromPath(created.workspaceDir) : "临时会话";
+      const workspaceName = directory
+        ? projectMeta?.displayName?.trim() || basenameFromPath(created.workspaceDir)
+        : "临时会话";
       const entry: SessionRecord = {
         ...createEmptySessionPlaceholder(mode), id, workspaceDir: created.workspaceDir,
         workspaceName, temporary: !directory, updatedAt: nowTimeStr(),
@@ -1185,6 +1240,21 @@ export function PiLabWorkspace() {
         return;
       }
       const key = workspaceKey(result.path);
+      const archivedMeta = projectsRef.current.find(
+        (p) => workspaceKey(p.workspaceDir) === key && p.archived
+      );
+      if (archivedMeta) {
+        try {
+          const updated = await updateProject({
+            workspaceDir: result.path,
+            archived: false,
+          });
+          projectsRef.current = updated.projects;
+          setProjects(updated.projects);
+        } catch {
+          // Proceed with opening the project even if unarchive fails transiently
+        }
+      }
       const existing = sessionsRef.current.find(s =>
         !s.temporary && s.deletion !== "pending" && workspaceKey(s.workspaceDir) === key
       );
@@ -1241,9 +1311,18 @@ export function PiLabWorkspace() {
         const matched = resolved.matched;
         const isTemp =
           basenameFromPath(matched.workspaceDir) === matched.sessionId;
+        const customName = isTemp
+          ? ""
+          : projectsRef.current
+              .find(
+                (p) =>
+                  workspaceKey(p.workspaceDir) ===
+                  workspaceKey(matched.workspaceDir)
+              )
+              ?.displayName?.trim() || "";
         const wsName = isTemp
           ? "临时会话"
-          : basenameFromPath(matched.workspaceDir);
+          : customName || basenameFromPath(matched.workspaceDir);
         target = {
           id: matched.sessionId,
           title:
@@ -1310,6 +1389,181 @@ export function PiLabWorkspace() {
     }
   }, []);
 
+  const withProjectMutation = useCallback(
+    async <T,>(key: string, fn: () => Promise<T>): Promise<T> => {
+      setMutatingProjectKeys((prev) => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      try {
+        return await fn();
+      } finally {
+        setMutatingProjectKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    []
+  );
+
+  const handleNewProjectChat = useCallback(
+    async (directory: string) => {
+      setMainView({ kind: "chat" });
+      setProjectError(null);
+      const key = workspaceKey(directory);
+      const existingMeta = projectsRef.current.find(
+        (p) => workspaceKey(p.workspaceDir) === key
+      );
+      if (existingMeta?.archived) {
+        try {
+          const updated = await updateProject({
+            workspaceDir: directory,
+            archived: false,
+          });
+          projectsRef.current = updated.projects;
+          setProjects(updated.projects);
+        } catch {
+          // Continue creating the chat even if unarchive request failed
+        }
+      }
+      await createNewSession(directory);
+    },
+    [createNewSession]
+  );
+
+  const handleSaveProjectSettings = useCallback(
+    async (workspaceDir: string, payload: ProjectSettingsSavePayload) => {
+      const key = workspaceKey(workspaceDir);
+      await withProjectMutation(key, async () => {
+        setProjectError(null);
+        const res = await updateProject({
+          workspaceDir,
+          displayName: payload.displayName,
+          instructions: payload.instructions,
+          notes: payload.notes,
+          defaultMode: payload.defaultMode,
+        });
+        projectsRef.current = res.projects;
+        setProjects(res.projects);
+        setSessions((prev) =>
+          applyProjectDisplayNamesToSessions(prev, res.projects)
+        );
+      });
+    },
+    [withProjectMutation]
+  );
+
+  const handleToggleArchiveProject = useCallback(
+    async (workspaceDir: string, archived: boolean) => {
+      const key = workspaceKey(workspaceDir);
+      await withProjectMutation(key, async () => {
+        setProjectError(null);
+        try {
+          const res = await updateProject({ workspaceDir, archived });
+          projectsRef.current = res.projects;
+          setProjects(res.projects);
+
+          if (archived) {
+            const { shouldSwitch, nextSessionId } =
+              pickFallbackSessionAfterProjectAction({
+                sessions: sessionsRef.current,
+                activeSessionId: activeSessionIdRef.current,
+                affectedProjectKey: key,
+                projects: res.projects,
+              });
+            if (shouldSwitch) {
+              switchConversation(nextSessionId);
+              const next = sessionsRef.current.find(
+                (s) => s.id === nextSessionId
+              );
+              if (next && !next.localDraft) {
+                void refreshSessionWorkspaceState(
+                  next.id,
+                  next.workspaceDir,
+                  !next.messages.length
+                );
+              }
+            }
+          }
+        } catch (err) {
+          setProjectError(
+            err instanceof Error
+              ? err.message
+              : archived
+                ? "归档项目失败，请重试。"
+                : "取消归档项目失败，请重试。"
+          );
+        }
+      });
+    },
+    [refreshSessionWorkspaceState, switchConversation, withProjectMutation]
+  );
+
+  const handleRemoveProject = useCallback(
+    async (workspaceDir: string) => {
+      const key = workspaceKey(workspaceDir);
+      await withProjectMutation(key, async () => {
+        setProjectError(null);
+        const targetSessions = sessionsRef.current.filter(
+          (s) => !s.temporary && workspaceKey(s.workspaceDir) === key
+        );
+        for (const s of targetSessions) {
+          streams.current.get(s.id)?.abort();
+        }
+        const res = await removeProject(workspaceDir);
+        const removedIds = new Set([
+          ...targetSessions.map((s) => s.id),
+          ...res.deletedSessionIds,
+        ]);
+        for (const sid of removedIds) {
+          drafts.current.delete(sid);
+        }
+        const { shouldSwitch, nextSessionId } =
+          pickFallbackSessionAfterProjectAction({
+            sessions: sessionsRef.current,
+            activeSessionId: activeSessionIdRef.current,
+            affectedProjectKey: key,
+            projects: res.projects,
+          });
+        projectsRef.current = res.projects;
+        setProjects(res.projects);
+        setSessions((prev) =>
+          prev.filter(
+            (s) =>
+              !removedIds.has(s.id) &&
+              (s.temporary || workspaceKey(s.workspaceDir) !== key)
+          )
+        );
+        setContextRefreshNonce((n) => n + 1);
+        if (shouldSwitch) {
+          setContextQuickModalOpen(false);
+          const stayOnContextInsights =
+            mainViewRef.current.kind === "plugin" &&
+            mainViewRef.current.pluginId === "pilab-context";
+          switchConversation(nextSessionId, true);
+          if (stayOnContextInsights) {
+            setMainView({ kind: "plugin", pluginId: "pilab-context" });
+          }
+          const next = sessionsRef.current.find(
+            (s) => s.id === nextSessionId && !removedIds.has(s.id)
+          );
+          if (next && !next.localDraft) {
+            void refreshSessionWorkspaceState(
+              next.id,
+              next.workspaceDir,
+              !next.messages.length
+            );
+          }
+        }
+      });
+    },
+    [refreshSessionWorkspaceState, switchConversation, withProjectMutation]
+  );
+
   const handleDeleteSession = useCallback(
     async (sessionId: string) => {
       updateSession(sessionId, (prev) => ({ ...prev, deletion: "pending" }));
@@ -1324,8 +1578,17 @@ export function PiLabWorkspace() {
         return;
       }
       const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
+      const archivedKeys = new Set(
+        projectsRef.current
+          .filter((p) => p.archived)
+          .map((p) => workspaceKey(p.workspaceDir))
+      );
       const nextActive =
-        remaining.find((s) => s.deletion !== "pending")?.id ?? null;
+        remaining.find(
+          (s) =>
+            s.deletion !== "pending" &&
+            (s.temporary || !archivedKeys.has(workspaceKey(s.workspaceDir)))
+        )?.id ?? null;
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
       setContextRefreshNonce((n) => n + 1);
       if (activeSessionIdRef.current === sessionId) {
@@ -2260,6 +2523,7 @@ export function PiLabWorkspace() {
         <div className={compact ? "fixed inset-y-0 left-0 z-50" : "shrink-0"}>
         <SessionSidebar
           sessions={sessions}
+          projects={projects}
           activeSessionId={activeSession?.id ?? null}
           mainView={mainView}
           plugins={extensionsState.plugins}
@@ -2272,9 +2536,13 @@ export function PiLabWorkspace() {
             const found = sessions.find(s => s.id === id);
             if (found) selectSession(found);
           }}
-          onNewProjectChat={(directory) => void createNewSession(directory)}
+          onNewProjectChat={(directory) => void handleNewProjectChat(directory)}
           onNewTempSession={handleNewChat}
           onNewProject={handleNewProject}
+          onSaveProjectSettings={handleSaveProjectSettings}
+          onToggleArchiveProject={handleToggleArchiveProject}
+          onRemoveProject={handleRemoveProject}
+          mutatingProjectKeys={mutatingProjectKeys}
           pickingProject={pickingProject || creating}
           projectError={projectError}
           onDeleteSession={handleDeleteSession}
