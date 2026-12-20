@@ -78,6 +78,7 @@ export function buildWindowsPickerCommand(prompt?: string): PickerCommand {
     "$owner.ShowInTaskbar = $false",
     "$owner.WindowState = [System.Windows.Forms.FormWindowState]::Minimized",
     "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
+    "if ($dialog.PSObject.Properties['AutoUpgradeEnabled']) { $dialog.AutoUpgradeEnabled = $true }",
     "$dialog.Description = $env:PILAB_PICKER_PROMPT",
     "if ($dialog.PSObject.Properties['UseDescriptionForTitle']) { $dialog.UseDescriptionForTitle = $true }",
     "try {",
@@ -92,7 +93,7 @@ export function buildWindowsPickerCommand(prompt?: string): PickerCommand {
   ].join("; ");
 
   return {
-    command: "powershell.exe",
+    command: "pwsh.exe",
     args: ["-NoProfile", "-STA", "-Command", script],
     env: { PILAB_PICKER_PROMPT: safePrompt },
   };
@@ -278,9 +279,12 @@ export async function pickLocalDirectory(
   if (platform === "win32") {
     const cmd = buildWindowsPickerCommand(options.prompt);
     try {
-      const { stdout } = await runCommand(cmd.command, cmd.args, {
-        timeoutMs,
-        ...(cmd.env ? { env: cmd.env } : {}),
+      // Modern WinForms uses the Explorer folder picker with an address bar.
+      // Older Windows installations still ship Windows PowerShell.
+      const run = (command: string) => runCommand(command, cmd.args, { timeoutMs, env: cmd.env });
+      const { stdout } = await run(cmd.command).catch(error => {
+        if (!isCommandNotFoundError(error)) throw error;
+        return run("powershell.exe");
       });
       return finalizePickedOutput(stdout, platform, validateDirectory);
     } catch (err) {

@@ -75,6 +75,14 @@ export function createPendingAttachments(files: File[]): PendingAttachment[] {
   return files.map((file) => createPendingAttachment(file));
 }
 
+// A switched-away draft may be reopened before an aborted request settles.
+// Never replay an interrupted overwrite without another conflict check.
+export function snapshotDraftFiles(files: PendingAttachment[]): PendingAttachment[] {
+  return files.map(item => item.status === "uploading"
+    ? { ...item, status: "pending", conflictPolicy: undefined }
+    : item);
+}
+
 export function isAttachmentUploadedForSession(
   item: PendingAttachment,
   sessionId: string

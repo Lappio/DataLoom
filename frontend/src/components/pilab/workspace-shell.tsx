@@ -1,17 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen, Layers, Network } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { nanoid } from "nanoid";
+import { Layers, Network } from "lucide-react";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   ResizableHandle,
   ResizablePanel,
@@ -41,6 +33,7 @@ import {
   isEmptyFileAttachment,
   reconcilePendingAttachmentsAfterUpload,
   resolvePostSendDraft,
+  snapshotDraftFiles,
   uploadPendingAttachmentsForSend,
   uploadSinglePendingAttachment,
   type PendingAttachment,
@@ -62,6 +55,7 @@ import type {
   SessionRecord,
   SwarmSummary,
 } from "@/lib/types";
+import { workspaceKey } from "@/lib/workbench";
 import { cn } from "@/lib/utils";
 import { ChatPane } from "./chat-pane";
 import { InspectorPane, type InspectorTab } from "./inspector-pane";
@@ -378,7 +372,7 @@ export function PiLabWorkspace() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [rightPaneMode, setRightPaneMode] = useState<RightPaneMode>("inspector");
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("report");
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("plan");
   const [swarmSubView, setSwarmSubView] = useState<SwarmSubView>("overview");
   const [selectedSwarmWorker, setSelectedSwarmWorker] = useState<string | null>(
     null
@@ -391,7 +385,27 @@ export function PiLabWorkspace() {
     useState<ProvidersStateResponse | null>(null);
   const [modelsLoading, setModelsLoading] = useState(false);
 
+  const [creating, setCreating] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [compact, setCompact] = useState(false);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1099px)");
+    const resize = () => {
+      setCompact(media.matches);
+      setSidebarCollapsed(media.matches);
+    };
+    resize();
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+
   const [draft, setDraft] = useState("");
+  const drafts = useRef(new Map<string, { text: string; files: PendingAttachment[] }>());
+  const draftRef = useRef("");
+  const changeDraft = useCallback((text: string) => {
+    draftRef.current = text;
+    setDraft(text);
+  }, []);
   const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([]);
   const pendingFilesRef = useRef<PendingAttachment[]>(pendingFiles);
   const uploadControllersRef = useRef(new Map<string, AbortController>());
@@ -415,10 +429,7 @@ export function PiLabWorkspace() {
     activeSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
 
-  // Open local workspace folder dialog & Settings dialog
-  const [folderDialogOpen, setFolderDialogOpen] = useState(false);
-  const [folderInput, setFolderInput] = useState("");
-  const [folderError, setFolderError] = useState<string | null>(null);
+  const [projectError, setProjectError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const activeSession =
@@ -471,7 +482,10 @@ export function PiLabWorkspace() {
       if (cancelled) return;
       setSessions(prev => [
         ...records.filter(item => !prev.some(s => s.id === item.sessionId)).map(item => ({
-          id: item.sessionId, title: item.title || "新数据科学对话",
+          id: item.sessionId,
+          title: item.title || (basenameFromPath(item.workspaceDir) === item.sessionId
+            ? "新数据科学对话" : `${basenameFromPath(item.workspaceDir)} 分析对话`),
+          temporary: basenameFromPath(item.workspaceDir) === item.sessionId,
           workspaceDir: item.workspaceDir, workspaceName: basenameFromPath(item.workspaceDir) === item.sessionId ? "临时会话" : basenameFromPath(item.workspaceDir),
           mode: item.mode, updatedAt: new Date(item.updatedAt).toLocaleTimeString("zh-CN", {
             hour: "2-digit", minute: "2-digit",
@@ -678,11 +692,11 @@ export function PiLabWorkspace() {
           return {
             ...prev,
             workspaceDir: effectiveWorkspaceDir,
+            nativeId: state.nativeId,
             messages: nextMessages,
             plan: state.plan,
             artifacts: state.artifacts.length > 0 ? state.artifacts : prev.artifacts,
-            experiments:
-              state.experiments.length > 0 ? state.experiments : prev.experiments,
+            experiments: state.experiments,
             metrics: state.metrics ?? prev.metrics,
             reportMarkdown: reportText ?? prev.reportMarkdown,
             agentFiles: mergedAgentFiles,
@@ -850,68 +864,92 @@ export function PiLabWorkspace() {
     []
   );
 
-  const resetPendingUploads = useCallback(() => {
+  const switchConversation = useCallback((id: string | null, discard = false) => {
+    const current = activeSessionIdRef.current;
+    if (id && current === id) {
+      if (window.matchMedia("(max-width: 1099px)").matches) setSidebarCollapsed(true);
+      return;
+    }
     abortAllPendingUploads();
-    applyPendingFilesUpdate(() => []);
-  }, [abortAllPendingUploads, applyPendingFilesUpdate]);
-
-  const createNewSession = useCallback(
-    async (explicitWorkspaceDir?: string) => {
-      const id = `web_${Date.now()}`;
-      const mode = defaultMode;
-      let resolvedDir = explicitWorkspaceDir?.trim() || "";
-
-      try {
-        const { provider, model } = selectedModelRef.current;
-        const created = await createBackendSession({
-          sessionId: id,
-          ...(resolvedDir ? { workspaceDir: resolvedDir } : {}),
-          ...(provider && model ? { provider, model } : {}),
-          ...capabilities(mode),
-        });
-        resolvedDir = created.workspaceDir;
-      } catch {
-        resolvedDir = resolvedDir || `workspace/${id}`;
+    if (!discard && (draftRef.current || pendingFilesRef.current.length)) {
+      const key = current ?? `web_${nanoid()}`;
+      if (!current) {
+        const entry: SessionRecord = {
+          ...createEmptySessionPlaceholder(defaultMode), id: key, localDraft: true, temporary: true,
+          title: draftRef.current.trim().split(/\r?\n/)[0] || pendingFilesRef.current[0]?.file.name || "临时草稿",
+          updatedAt: nowTimeStr(),
+        };
+        setSessions(prev => [entry, ...prev]);
       }
-
-      const workspaceName = explicitWorkspaceDir?.trim()
-        ? basenameFromPath(resolvedDir)
-        : "临时会话";
-
-      const newSession: SessionRecord = {
-        id,
-        title: explicitWorkspaceDir?.trim()
-          ? `${workspaceName} 分析对话`
-          : "新数据科学对话",
-        workspaceDir: resolvedDir,
-        workspaceName,
-        mode,
-        updatedAt: nowTimeStr(),
-        messages: [],
-        plan: null,
-        artifacts: [],
-        experiments: [],
-        metrics: null,
-        reportMarkdown: null,
-        agentFiles: [],
-      };
-
-      resetPendingUploads();
-      setSessions((prev) => {
-        const next = [newSession, ...prev];
-        sessionsRef.current = next;
-        return next;
+      drafts.current.set(key, {
+        text: draftRef.current,
+        files: snapshotDraftFiles(pendingFilesRef.current),
       });
-      activeSessionIdRef.current = id;
-      setActiveSessionId(id);
-      setSelectedFile(null);
-      setSelectedSwarmWorker(null);
-      setSwarmSubView("overview");
-      setRightPaneMode("inspector");
-      setInspectorOpen(false);
-    },
-    [defaultMode, resetPendingUploads]
-  );
+    } else if (current) {
+      drafts.current.delete(current);
+      setSessions(prev => prev.filter(s => !(s.id === current && s.localDraft)));
+    }
+    const restored = id ? drafts.current.get(id) : undefined;
+    if (id) drafts.current.delete(id);
+    changeDraft(restored?.text ?? "");
+    applyPendingFilesUpdate(() => restored?.files ?? []);
+    activeSessionIdRef.current = id;
+    setActiveSessionId(id);
+    setSessionError(null);
+    setSelectedFile(null);
+    setSelectedSwarmWorker(null);
+    setSwarmSubView("overview");
+    setRightPaneMode("inspector");
+    setInspectorTab("plan");
+    setInspectorOpen(false);
+    setNewChatCounter(c => c + 1);
+    if (window.matchMedia("(max-width: 1099px)").matches) setSidebarCollapsed(true);
+  }, [abortAllPendingUploads, applyPendingFilesUpdate, changeDraft, defaultMode]);
+
+  const createNewSession = useCallback(async (directory?: string): Promise<SessionRecord | null> => {
+    if (creatingSessionRef.current) return null;
+    creatingSessionRef.current = true;
+    setCreating(true);
+    setSessionError(null);
+    setProjectError(null);
+    const origin = activeSessionIdRef.current;
+    const original = sessionsRef.current.find(s => s.id === origin);
+    const id = (!directory && original?.localDraft) ? original.id : `web_${nanoid()}`;
+    const mode = (!directory && original?.localDraft) ? original.mode : defaultMode;
+    try {
+      const { provider, model } = selectedModelRef.current;
+      const created = await createBackendSession({
+        sessionId: id, ...(directory ? { workspaceDir: directory } : {}),
+        ...(provider && model ? { provider, model } : {}), ...capabilities(mode),
+      });
+      const workspaceName = directory ? basenameFromPath(created.workspaceDir) : "临时会话";
+      const entry: SessionRecord = {
+        ...createEmptySessionPlaceholder(mode), id, workspaceDir: created.workspaceDir,
+        workspaceName, temporary: !directory, updatedAt: nowTimeStr(),
+        title: directory ? `${workspaceName} 分析对话` : "新数据科学对话",
+      };
+      setSessions(prev => [entry, ...prev.filter(s => s.id !== id)]);
+      if (directory) {
+        switchConversation(id);
+        void refreshSessionWorkspaceState(id, created.workspaceDir);
+      } else {
+        // The first send materializes this draft in place, including pending uploads.
+        activeSessionIdRef.current = id;
+        setActiveSessionId(id);
+      }
+      return entry;
+    } catch (error) {
+      const message = error instanceof TypeError
+        ? "无法连接 PiLab 后端，请检查服务后重试。"
+        : error instanceof Error ? error.message : "创建会话失败，请重试。";
+      if (directory) setProjectError(message);
+      else setSessionError(message);
+      return null;
+    } finally {
+      creatingSessionRef.current = false;
+      setCreating(false);
+    }
+  }, [defaultMode, switchConversation, refreshSessionWorkspaceState]);
 
   const updatePendingAttachment = useCallback(
     (id: string, updater: (prev: PendingAttachment) => PendingAttachment) => {
@@ -944,103 +982,52 @@ export function PiLabWorkspace() {
     [applyPendingFilesUpdate]
   );
 
-  const ensureTargetSession = useCallback(
-    async (titleHint?: string): Promise<SessionRecord | null> => {
-      const existing =
-        sessionsRef.current.find((s) => s.id === activeSessionIdRef.current) ??
-        null;
-      if (existing) {
-        return existing;
-      }
-      if (creatingSessionRef.current) {
-        return null;
-      }
-
-      creatingSessionRef.current = true;
-      try {
-        const id = `web_${Date.now()}`;
-        let resolvedDir = `workspace/${id}`;
-        try {
-          const { provider, model } = selectedModelRef.current;
-          const created = await createBackendSession({
-            sessionId: id,
-            ...(provider && model ? { provider, model } : {}),
-            ...capabilities(defaultMode),
-          });
-          resolvedDir = created.workspaceDir;
-        } catch {
-          // Fallback when backend isn't started yet
-        }
-        const createdSession: SessionRecord = {
-          id,
-          title: titleHint?.trim().slice(0, 18) || "新分析任务",
-          workspaceDir: resolvedDir,
-          workspaceName: "临时会话",
-          mode: defaultMode,
-          updatedAt: nowTimeStr(),
-          messages: [],
-          plan: null,
-          artifacts: [],
-          experiments: [],
-          metrics: null,
-          reportMarkdown: null,
-          agentFiles: [],
-        };
-        setSessions((prev) => {
-          const next = [createdSession, ...prev];
-          sessionsRef.current = next;
-          return next;
-        });
-        activeSessionIdRef.current = id;
-        setActiveSessionId(id);
-        return createdSession;
-      } finally {
-        creatingSessionRef.current = false;
-      }
-    },
-    [defaultMode]
-  );
+  const ensureTargetSession = useCallback(async () => {
+    const existing = sessionsRef.current.find(s => s.id === activeSessionIdRef.current);
+    return existing && !existing.localDraft ? existing : createNewSession();
+  }, [createNewSession]);
 
   const handleNewChat = useCallback(() => {
-    resetPendingUploads();
-    setActiveSessionId(null);
-    activeSessionIdRef.current = null;
-    setSelectedFile(null);
-    setSelectedSwarmWorker(null);
-    setSwarmSubView("overview");
-    setRightPaneMode("inspector");
-    setDraft("");
-    setInspectorOpen(false);
-    setNewChatCounter((c) => c + 1);
-  }, [resetPendingUploads]);
+    if (!creatingSessionRef.current) switchConversation(null);
+  }, [switchConversation]);
 
-  const handleNewProject = useCallback(async () => {
-    if (pickingProjectRef.current) return;
+  async function handleNewProject() {
+    if (pickingProjectRef.current || creatingSessionRef.current) return;
     pickingProjectRef.current = true;
     setPickingProject(true);
-    setFolderError(null);
+    setProjectError(null);
     try {
-      const res = await pickLocalDirectory("选择工作目录");
-      if (!res.cancelled && res.path) {
-        await createNewSession(res.path);
-      } else if (!res.cancelled) {
-        setFolderError(
-          res.error || "未能打开系统文件夹选择器，请手动输入目录路径。"
-        );
-        setFolderDialogOpen(true);
+      const result = await pickLocalDirectory("选择项目文件夹");
+      if (result.cancelled) return;
+      if (!result.path) {
+        setProjectError(result.error === "Directory picker timed out"
+          ? "选择文件夹已超时，请重新选择。"
+          : "无法打开项目文件夹。请确认本机 PiLab 后端和桌面环境可用后重试。");
+        return;
       }
-    } catch (err) {
-      setFolderError(
-        err instanceof Error && err.message
-          ? err.message
-          : "未能打开系统文件夹选择器，请手动输入目录路径。"
+      const key = workspaceKey(result.path);
+      const existing = sessionsRef.current.find(s =>
+        !s.temporary && s.deletion !== "pending" && workspaceKey(s.workspaceDir) === key
       );
-      setFolderDialogOpen(true);
+      if (existing) selectSession(existing);
+      else await createNewSession(result.path);
     } finally {
       pickingProjectRef.current = false;
       setPickingProject(false);
     }
-  }, [createNewSession]);
+  }
+
+  function selectSession(found: SessionRecord) {
+    if (creatingSessionRef.current || found.deletion === "pending") return;
+    switchConversation(found.id);
+    if (found.hasSwarm) {
+      setRightPaneMode("swarm");
+      setInspectorOpen(true);
+    }
+    if (!found.localDraft) {
+      void refreshSessionWorkspaceState(found.id, found.workspaceDir, !found.messages.length);
+    }
+  }
 
   const handleOpenGeneratedFile = useCallback((file: GeneratedFileRecord) => {
     setSelectedFile(file);
@@ -1065,7 +1052,10 @@ export function PiLabWorkspace() {
       updateSession(sessionId, (prev) => ({ ...prev, deletion: "pending" }));
       streams.current.get(sessionId)?.abort();
       try {
-        await deleteBackendSession(sessionId);
+        if (!sessionsRef.current.find(s => s.id === sessionId)?.localDraft) {
+          await deleteBackendSession(sessionId);
+        }
+        drafts.current.delete(sessionId);
       } catch {
         updateSession(sessionId, (prev) => ({ ...prev, deletion: "failed" }));
         return;
@@ -1075,17 +1065,12 @@ export function PiLabWorkspace() {
         remaining.find((s) => s.deletion !== "pending")?.id ?? null;
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
       if (activeSessionIdRef.current === sessionId) {
-        resetPendingUploads();
-        setActiveSessionId(nextActive);
-        activeSessionIdRef.current = nextActive;
-        setSelectedFile(null);
-        setSelectedSwarmWorker(null);
-        setSwarmSubView("overview");
-        setRightPaneMode("inspector");
-        setInspectorOpen(false);
+        switchConversation(nextActive, true);
+        const next = remaining.find(s => s.id === nextActive);
+        if (next && !next.localDraft) void refreshSessionWorkspaceState(next.id, next.workspaceDir, !next.messages.length);
       }
     },
-    [resetPendingUploads, updateSession]
+    [switchConversation, refreshSessionWorkspaceState, updateSession]
   );
 
   const retryPendingFile = useCallback(
@@ -1115,7 +1100,7 @@ export function PiLabWorkspace() {
         return;
       }
 
-      const targetSession = await ensureTargetSession(draft);
+      const targetSession = await ensureTargetSession();
       if (!targetSession) return;
 
       const controller = new AbortController();
@@ -1133,7 +1118,9 @@ export function PiLabWorkspace() {
           conflict: conflictOverride,
           signal: controller.signal,
           uploader: uploadSessionFile,
-          onUpdate: updatePendingAttachment,
+          onUpdate: (fileId, update) => {
+            if (uploadControllersRef.current.get(fileId) === controller) updatePendingAttachment(fileId, update);
+          },
         });
         if (res.ok && !controller.signal.aborted) {
           void refreshSessionWorkspaceState(
@@ -1148,7 +1135,6 @@ export function PiLabWorkspace() {
       }
     },
     [
-      draft,
       ensureTargetSession,
       refreshSessionWorkspaceState,
       updatePendingAttachment,
@@ -1156,6 +1142,7 @@ export function PiLabWorkspace() {
   );
 
   const handleSend = useCallback(async () => {
+    setSessionError(null);
     const filesSnapshot = [...pendingFilesRef.current];
     if (
       creatingSessionRef.current ||
@@ -1177,7 +1164,7 @@ export function PiLabWorkspace() {
 
     // If no session exists yet, spin up a live session seamlessly and keep it active
     // so any subsequent per-file retry uploads into the exact same session workspace.
-    const targetSession = await ensureTargetSession(trimmed);
+    const targetSession = await ensureTargetSession();
     if (!targetSession) return;
 
     const sid = targetSession.id;
@@ -1208,7 +1195,11 @@ export function PiLabWorkspace() {
           workspaceDir: effectiveWorkspaceDir,
           signal: controller.signal,
           uploader: uploadSessionFile,
-          onUpdate: updatePendingAttachment,
+          onUpdate: (fileId, update) => {
+            if (streams.current.get(sid) === controller && activeSessionIdRef.current === sid) {
+              updatePendingAttachment(fileId, update);
+            }
+          },
         });
       } finally {
         if (sendUploadControllerRef.current?.controller === controller) {
@@ -1252,9 +1243,10 @@ export function PiLabWorkspace() {
 
     // Only clear draft if it is still identical to what was sent; preserve any
     // edits the user typed while session creation or file uploads were in flight.
-    setDraft((current) => resolvePostSendDraft(current, sentDraft));
+    changeDraft(resolvePostSendDraft(draftRef.current, sentDraft));
+    const uploadedIdSet = new Set(uploadedIds);
+    const sentFiles = pendingFilesRef.current.filter(item => uploadedIdSet.has(item.id));
     if (uploadedIds.length > 0) {
-      const uploadedIdSet = new Set(uploadedIds);
       applyPendingFilesUpdate((prev) =>
         prev.filter((item) => !uploadedIdSet.has(item.id))
       );
@@ -1295,16 +1287,13 @@ export function PiLabWorkspace() {
 
     updateSession(sid, (prev) => ({
       ...prev,
-      title:
-        prev.messages.length === 0 && trimmed
-          ? trimmed.slice(0, 22)
-          : prev.title,
       updatedAt: nowTimeStr(),
       messages: [...prev.messages, userMsg, asstMsg],
     }));
 
     const reasoningStartRef = { ts: 0 };
     let receivedTerminal = false;
+    let receivedEvent = false;
 
     try {
       const { provider, model } = selectedModelRef.current;
@@ -1321,7 +1310,10 @@ export function PiLabWorkspace() {
           signal: controller.signal,
         },
         (ev) => {
-          if (ev.type === "swarm_activated") {
+          receivedEvent = true;
+          if (ev.type === "session_title") {
+            updateSession(sid, prev => ({ ...prev, title: ev.title }));
+          } else if (ev.type === "swarm_activated") {
             swarm.hydrateFromActivated(ev.snapshot);
             updateSession(sid, (prev) => ({
               ...prev,
@@ -1502,6 +1494,8 @@ export function PiLabWorkspace() {
                       ...m,
                       isStreaming: false,
                       isReasoningStreaming: false,
+                      toolCalls: m.toolCalls?.map(tc => tc.state === "input-available"
+                        ? { ...tc, state: "output-error", errorText: ev.message } : tc),
                       content:
                         (m.content ? `${m.content}\n\n` : "") +
                         `> **运行出错**：${ev.message}`,
@@ -1536,6 +1530,18 @@ export function PiLabWorkspace() {
       );
     } catch (err) {
       const isAbort = controller.signal.aborted;
+      if (!receivedEvent && !isAbort && activeSessionIdRef.current === sid) {
+        if (!draftRef.current) changeDraft(sentDraft);
+        if (sentFiles.length) applyPendingFilesUpdate(prev => [...sentFiles, ...prev]);
+        setSessionError(err instanceof TypeError
+          ? "无法连接 PiLab 后端，请检查服务后重试。"
+          : err instanceof Error ? err.message : "发送失败，请重试。");
+        updateSession(sid, prev => ({
+          ...prev,
+          messages: prev.messages.filter(m => m.id !== asstId && m.id !== userMsg.id),
+        }));
+        return;
+      }
       updateSession(sid, (prev) => ({
         ...prev,
         messages: prev.messages.map((m) =>
@@ -1551,6 +1557,7 @@ export function PiLabWorkspace() {
     activeSession,
     applyPendingFilesUpdate,
     draft,
+    changeDraft,
     ensureTargetSession,
     refreshSessionWorkspaceState,
     swarm,
@@ -1582,10 +1589,131 @@ export function PiLabWorkspace() {
     }
   }, [abortAllPendingUploads, activeSession, updateSession]);
 
+  const inspector = inspectorOpen && (
+    <div className="flex h-full min-w-0 flex-col bg-background">
+      {activeHasSwarm && (
+        <div
+          data-testid="right-pane-mode-switch"
+          className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/30 px-3"
+        >
+          <div className="inline-flex items-center rounded-lg border border-border/80 bg-secondary/70 p-0.5">
+            <button
+              type="button"
+              onClick={() => setRightPaneMode("swarm")}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
+                rightPaneMode === "swarm"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Network className="size-3.5 text-brand" />
+              <span>Swarm 协作</span>
+              {activeSwarmSummary &&
+                activeSwarmSummary.workingCount > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+                    <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                    {activeSwarmSummary.workingCount}
+                  </span>
+                )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightPaneMode("inspector")}
+              className={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
+                rightPaneMode === "inspector"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Layers className="size-3.5" />
+              <span>产物检视</span>
+              {inspectorSession.artifacts.length > 0 && (
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  {inspectorSession.artifacts.length}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {rightPaneMode === "inspector" &&
+            swarm.unreadBoardCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRightPaneMode("swarm");
+                  setSwarmSubView("board");
+                }}
+                className="inline-flex items-center gap-1 rounded-full border border-brand/40 bg-brand/10 px-2 py-0.5 text-[10px] font-medium text-brand hover:bg-brand/15 cursor-pointer"
+              >
+                <span>{swarm.unreadBoardCount} 条新消息</span>
+              </button>
+            )}
+        </div>
+      )}
+
+      {activeHasSwarm && rightPaneMode === "swarm" ? (
+        <SwarmPane
+          sessionId={activeSession?.id ?? ""}
+          workspaceDir={activeSession?.workspaceDir}
+          snapshot={
+            swarm.snapshot &&
+            swarm.snapshot.sessionId === activeSession?.id
+              ? swarm.snapshot
+              : null
+          }
+          workers={swarm.workers}
+          coordinatorChatMessages={activeSession?.messages ?? []}
+          unreadBoardCount={swarm.unreadBoardCount}
+          connectionState={swarm.connectionState}
+          isLoading={swarm.isLoading}
+          providersState={providersState}
+          subView={swarmSubView}
+          onSubViewChange={setSwarmSubView}
+          selectedWorkerName={selectedSwarmWorker}
+          onSelectWorker={setSelectedSwarmWorker}
+          onRefresh={swarm.refreshSwarm}
+          onSendBoardMessage={swarm.sendBoardMessage}
+          onSwitchWorkerModel={swarm.switchWorkerModel}
+          onAbortWorker={swarm.abortWorker}
+          onKillWorker={swarm.killWorker}
+          onStopAll={swarm.stopAll}
+          onOpenFile={handleOpenGeneratedFile}
+        />
+      ) : (
+        <div className="flex-1 min-h-0">
+          <InspectorPane
+            key={inspectorSession.id}
+            session={inspectorSession}
+            activeTab={inspectorTab}
+            onTabChange={handleInspectorTabChange}
+            selectedFile={selectedFile}
+            onSelectFile={handleOpenGeneratedFile}
+            onClearSelectedFile={handleClearSelectedFile}
+            onRefresh={() => {
+              if (activeSession && !activeSession.localDraft) {
+                refreshSessionWorkspaceState(
+                  activeSession.id,
+                  activeSession.workspaceDir.startsWith("workspace/")
+                    ? undefined
+                    : activeSession.workspaceDir
+                );
+              }
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+    <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
       {/* Column 1: Left Sessions & Projects Sidebar */}
       {!sidebarCollapsed && (
+        <>
+        {compact && <button aria-label="关闭会话栏" className="fixed inset-0 z-40 bg-black/40" onClick={() => setSidebarCollapsed(true)} />}
+        <div className={compact ? "fixed inset-y-0 left-0 z-50" : "shrink-0"}>
         <SessionSidebar
           sessions={sessions}
           activeSessionId={activeSession?.id ?? null}
@@ -1593,40 +1721,20 @@ export function PiLabWorkspace() {
           defaultMode={defaultMode}
           health={health}
           onSelectSession={(id) => {
-            if (id !== activeSessionIdRef.current) {
-              resetPendingUploads();
-            }
-            activeSessionIdRef.current = id;
-            setActiveSessionId(id);
-            setSelectedFile(null);
-            setSelectedSwarmWorker(null);
-            setSwarmSubView("overview");
-            const found = sessions.find((s) => s.id === id);
-            if (found?.hasSwarm) {
-              setRightPaneMode("swarm");
-              setInspectorOpen(true);
-            } else {
-              setRightPaneMode("inspector");
-              setInspectorOpen(false);
-            }
-            if (found) {
-              refreshSessionWorkspaceState(
-                found.id,
-                found.workspaceDir.startsWith("workspace/")
-                  ? undefined
-                  : found.workspaceDir,
-                !found.messages.length
-              );
-            }
+            const found = sessions.find(s => s.id === id);
+            if (found) selectSession(found);
           }}
+          onNewProjectChat={(directory) => void createNewSession(directory)}
           onNewTempSession={handleNewChat}
           onNewProject={handleNewProject}
-          pickingProject={pickingProject}
+          pickingProject={pickingProject || creating}
+          projectError={projectError}
           onDeleteSession={handleDeleteSession}
           onToggleTheme={handleToggleTheme}
           onToggleDefaultMode={setDefaultMode}
           onCollapse={() => setSidebarCollapsed(true)}
           onJumpToMetrics={() => {
+            if (compact) setSidebarCollapsed(true);
             setSelectedFile(null);
             setRightPaneMode("inspector");
             setInspectorOpen(true);
@@ -1634,12 +1742,14 @@ export function PiLabWorkspace() {
           }}
           onOpenSettings={() => setSettingsOpen(true)}
         />
+        </div>
+        </>
       )}
 
       {/* Columns 2 & 3: Resizable Chat + Workspace Inspector */}
       <main className="flex-1 min-w-0 h-full">
         <ResizablePanelGroup orientation="horizontal" className="h-full w-full">
-          <ResizablePanel defaultSize={inspectorOpen ? 50 : 100} minSize={34}>
+          <ResizablePanel minSize={compact ? "100%" : "420px"}>
             <ChatPane
               session={activeSession}
               health={health}
@@ -1656,7 +1766,9 @@ export function PiLabWorkspace() {
               greetingSeed={newChatCounter}
               pendingFiles={pendingFiles}
               draft={draft}
-              onDraftChange={setDraft}
+              onDraftChange={changeDraft}
+              creating={creating}
+              sessionError={sessionError}
               onAddFiles={handleAddFiles}
               onRemovePendingFile={handleRemovePendingFile}
               onRetryPendingFile={retryPendingFile}
@@ -1666,8 +1778,6 @@ export function PiLabWorkspace() {
               onRefreshModels={handleRefreshModels}
               onExpandSidebar={() => setSidebarCollapsed(false)}
               onToggleInspector={() => setInspectorOpen((v) => !v)}
-              onNewProject={handleNewProject}
-              pickingProject={pickingProject}
               onOpenGeneratedFile={handleOpenGeneratedFile}
               onOpenSettings={() => setSettingsOpen(true)}
               hasSwarm={activeHasSwarm}
@@ -1684,195 +1794,26 @@ export function PiLabWorkspace() {
             />
           </ResizablePanel>
 
-          {inspectorOpen && (
+          {inspectorOpen && !compact && (
             <>
               <ResizableHandle withHandle />
-              <ResizablePanel defaultSize={50} minSize={28}>
-                <div className="flex h-full min-w-0 flex-col bg-background">
-                  {activeHasSwarm && (
-                    <div
-                      data-testid="right-pane-mode-switch"
-                      className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/30 px-3"
-                    >
-                      <div className="inline-flex items-center rounded-lg border border-border/80 bg-secondary/70 p-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setRightPaneMode("swarm")}
-                          className={cn(
-                            "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
-                            rightPaneMode === "swarm"
-                              ? "bg-background text-foreground shadow-xs"
-                              : "text-muted-foreground hover:text-foreground"
-                          )}
-                        >
-                          <Network className="size-3.5 text-brand" />
-                          <span>Swarm 协作</span>
-                          {activeSwarmSummary &&
-                            activeSwarmSummary.workingCount > 0 && (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
-                                <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                                {activeSwarmSummary.workingCount}
-                              </span>
-                            )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRightPaneMode("inspector")}
-                          className={cn(
-                            "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
-                            rightPaneMode === "inspector"
-                              ? "bg-background text-foreground shadow-xs"
-                              : "text-muted-foreground hover:text-foreground"
-                          )}
-                        >
-                          <Layers className="size-3.5" />
-                          <span>产物检视</span>
-                          {inspectorSession.artifacts.length > 0 && (
-                            <span className="font-mono text-[10px] text-muted-foreground">
-                              {inspectorSession.artifacts.length}
-                            </span>
-                          )}
-                        </button>
-                      </div>
-
-                      {rightPaneMode === "inspector" &&
-                        swarm.unreadBoardCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRightPaneMode("swarm");
-                              setSwarmSubView("board");
-                            }}
-                            className="inline-flex items-center gap-1 rounded-full border border-brand/40 bg-brand/10 px-2 py-0.5 text-[10px] font-medium text-brand hover:bg-brand/15 cursor-pointer"
-                          >
-                            <span>{swarm.unreadBoardCount} 条新消息</span>
-                          </button>
-                        )}
-                    </div>
-                  )}
-
-                  {activeHasSwarm && rightPaneMode === "swarm" ? (
-                    <SwarmPane
-                      sessionId={activeSession?.id ?? ""}
-                      workspaceDir={activeSession?.workspaceDir}
-                      snapshot={
-                        swarm.snapshot &&
-                        swarm.snapshot.sessionId === activeSession?.id
-                          ? swarm.snapshot
-                          : null
-                      }
-                      workers={swarm.workers}
-                      coordinatorChatMessages={activeSession?.messages ?? []}
-                      unreadBoardCount={swarm.unreadBoardCount}
-                      connectionState={swarm.connectionState}
-                      isLoading={swarm.isLoading}
-                      providersState={providersState}
-                      subView={swarmSubView}
-                      onSubViewChange={setSwarmSubView}
-                      selectedWorkerName={selectedSwarmWorker}
-                      onSelectWorker={setSelectedSwarmWorker}
-                      onRefresh={swarm.refreshSwarm}
-                      onSendBoardMessage={swarm.sendBoardMessage}
-                      onSwitchWorkerModel={swarm.switchWorkerModel}
-                      onAbortWorker={swarm.abortWorker}
-                      onKillWorker={swarm.killWorker}
-                      onStopAll={swarm.stopAll}
-                      onOpenFile={handleOpenGeneratedFile}
-                    />
-                  ) : (
-                    <div className="flex-1 min-h-0">
-                      <InspectorPane
-                        session={inspectorSession}
-                        activeTab={inspectorTab}
-                        onTabChange={handleInspectorTabChange}
-                        selectedFile={selectedFile}
-                        onSelectFile={handleOpenGeneratedFile}
-                        onClearSelectedFile={handleClearSelectedFile}
-                        onRefresh={() => {
-                          if (activeSession) {
-                            refreshSessionWorkspaceState(
-                              activeSession.id,
-                              activeSession.workspaceDir.startsWith("workspace/")
-                                ? undefined
-                                : activeSession.workspaceDir
-                            );
-                          }
-                        }}
-                      />
-                    </div>
-                  )}
-                </div>
+              <ResizablePanel defaultSize="38%" minSize="360px">
+                {inspector}
               </ResizablePanel>
             </>
           )}
         </ResizablePanelGroup>
       </main>
 
-      {/* Open Local Folder Dialog (Antigravity-style decoupled workspaceDir) */}
-      <Dialog
-        open={folderDialogOpen}
-        onOpenChange={(open) => {
-          setFolderDialogOpen(open);
-          if (!open) setFolderError(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <FolderOpen className="size-4 text-brand" />
-              打开本地数据工作区目录
-            </DialogTitle>
-            <DialogDescription>
-              输入任意本地文件夹路径作为本次会话的 <code className="font-mono">workspaceDir</code>。
-              Agent 与 Python Kernel 将直接在该目录读写文件；留空则创建隔离的临时会话目录。
-            </DialogDescription>
-          </DialogHeader>
-          {folderError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-            >
-              {folderError}
-            </div>
-          )}
-          <div className="py-2">
-            <Input
-              value={folderInput}
-              onChange={(e) => setFolderInput(e.target.value)}
-              placeholder="例如 D:\04_Projects\my_dataset_folder"
-              className="font-mono text-xs"
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  setFolderDialogOpen(false);
-                  setFolderError(null);
-                  createNewSession(folderInput);
-                }
-              }}
-            />
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setFolderDialogOpen(false);
-                setFolderError(null);
-              }}
-            >
-              取消
-            </Button>
-            <Button
-              className="bg-brand text-brand-foreground hover:bg-brand/90"
-              onClick={() => {
-                setFolderDialogOpen(false);
-                setFolderError(null);
-                createNewSession(folderInput);
-              }}
-            >
-              打开并新建会话
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {compact && inspectorOpen && (
+        <Dialog open onOpenChange={setInspectorOpen}>
+          <DialogContent className="inset-y-0 right-0 left-auto top-0 h-dvh w-full max-w-full translate-x-0 translate-y-0 grid-rows-[auto_minmax(0,1fr)] gap-0 rounded-none p-0 sm:max-w-lg">
+            <DialogHeader className="px-4 py-3"><DialogTitle>实验工作区</DialogTitle></DialogHeader>
+            {inspector}
+          </DialogContent>
+        </Dialog>
+      )}
+
       {/* Settings Modal */}
       <SettingsDialog
         open={settingsOpen}

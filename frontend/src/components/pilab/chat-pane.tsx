@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
   ArrowUp,
   ArrowUpRight,
   CheckCircle2,
+  ChevronRight,
   FileCode2,
   FileSpreadsheet,
   FileText,
@@ -93,8 +94,8 @@ interface ChatPaneProps {
   onStop: () => void;
   onExpandSidebar: () => void;
   onToggleInspector: () => void;
-  onNewProject: () => void;
-  pickingProject?: boolean;
+  sessionError: string | null;
+  creating: boolean;
   greetingSeed?: number;
   onOpenGeneratedFile: (file: GeneratedFileRecord) => void;
   onOpenSettings: () => void;
@@ -130,18 +131,8 @@ export const TOOL_LABELS: Record<string, string> = {
 
 export function ToolCard({ tc }: { tc: ToolCallItem }) {
   const isPython = tc.name === "execute_python" && typeof tc.args?.code === "string";
-  const [initialOpen] = useState(
-    () => tc.state === "input-available" || tc.state === "output-error"
-  );
-  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
-  const open = manualOpen ?? (tc.state === "output-error" ? true : initialOpen);
-
-  const handleOpenChange = useCallback((nextOpen: boolean) => {
-    setManualOpen(nextOpen);
-  }, []);
-
   return (
-    <Tool open={open} onOpenChange={handleOpenChange}>
+    <Tool defaultOpen={false} className="mb-0">
       <ToolHeader
         type="dynamic-tool"
         toolName={tc.name}
@@ -173,6 +164,32 @@ export function ToolCard({ tc }: { tc: ToolCallItem }) {
         )}
       </ToolContent>
     </Tool>
+  );
+}
+
+function ToolActivity({ calls }: { calls: ToolCallItem[] }) {
+  const [open, setOpen] = useState(false);
+  const running = calls.filter(tc => tc.state === "input-available");
+  const failures = calls.filter(tc => tc.state === "output-error");
+  const current = running.at(-1);
+  const reason = failures.at(-1)?.errorText?.trim().split("\n").at(-1);
+  return (
+    <div className="min-w-0 text-xs text-muted-foreground">
+      <button type="button" className="flex max-w-full items-center gap-1.5 rounded py-1 hover:text-foreground"
+        aria-expanded={open} onClick={() => setOpen(value => !value)}>
+        <ChevronRight className={cn("size-3.5 shrink-0", open && "rotate-90")} />
+        {current ? <>
+          <Loader2 className="size-3.5 shrink-0 animate-spin text-brand" />
+          <span className="truncate">正在执行 {TOOL_LABELS[current.name]?.split(" · ").at(-1) ?? current.name}</span>
+          <span className="shrink-0">{calls.length - running.length}/{calls.length}</span>
+        </> : <span>已完成 {calls.length} 项操作</span>}
+        {failures.length > 0 && <span className="shrink-0 text-destructive">· {failures.length} 项失败</span>}
+      </button>
+      {reason && <p className="line-clamp-2 break-all pl-5 text-destructive">{reason}</p>}
+      {open && <div className="mt-2 max-h-[45dvh] space-y-1.5 overflow-auto">
+        {calls.map(tc => <ToolCard key={tc.id} tc={tc} />)}
+      </div>}
+    </div>
   );
 }
 
@@ -264,8 +281,8 @@ export function ChatPane({
   onStop,
   onExpandSidebar,
   onToggleInspector,
-  onNewProject,
-  pickingProject,
+  sessionError,
+  creating,
   greetingSeed = 0,
   onOpenGeneratedFile,
   onOpenSettings,
@@ -315,6 +332,27 @@ export function ChatPane({
     }
   }, [greetingSeed]);
 
+  const resizeComposer = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = el.scrollHeight + "px";
+  }, []);
+  useLayoutEffect(resizeComposer, [draft, resizeComposer]);
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth !== width) {
+        width = el.clientWidth;
+        resizeComposer();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [resizeComposer]);
+
   const matchingSlashCommands = useMemo(() => {
     if (
       !draft.startsWith("/") ||
@@ -346,6 +384,7 @@ export function ChatPane({
 
   const hasBlockingAttachments = hasBlockingPendingAttachments(pendingFiles);
   const canSend =
+    !creating &&
     !isStreaming &&
     !isUploading &&
     session?.deletion !== "pending" &&
@@ -354,6 +393,7 @@ export function ChatPane({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       if (showSlashMenu) {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -397,7 +437,7 @@ export function ChatPane({
 
   return (
     <section
-      className="relative flex h-full min-w-0 flex-col bg-background"
+      className="@container relative flex h-full min-w-0 flex-col bg-background"
       onDragOver={(e) => {
         e.preventDefault();
         if (!isDragging) setIsDragging(true);
@@ -421,20 +461,13 @@ export function ChatPane({
               <PanelLeftOpen className="size-4" />
             </Button>
           )}
-          <button
-            type="button"
-            onClick={onNewProject}
-            disabled={pickingProject}
-            className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
-            title={session?.workspaceDir ?? "新建项目并选择本地数据工作区目录"}
-          >
+          <div className="flex min-w-0 items-center gap-1.5 px-1.5 text-xs text-muted-foreground"
+            title={session?.workspaceDir ?? "临时会话"}>
             <FolderOpen className="size-3.5 shrink-0" />
-            <span className="truncate max-w-[140px]">
-              {session?.workspaceName ?? "临时会话"}
-            </span>
-          </button>
+            <span className="max-w-[140px] truncate">{session?.workspaceName ?? "临时会话"}</span>
+          </div>
           <span className="text-muted-foreground/40 text-xs">/</span>
-          <h1 className="truncate text-xs font-medium text-foreground">
+          <h1 title={session?.title} className="truncate text-xs font-medium text-foreground">
             {session?.title ?? "新数据科学对话"}
           </h1>
         </div>
@@ -484,7 +517,7 @@ export function ChatPane({
             <Badge
               variant="outline"
               className={cn(
-                "h-5 px-2 text-[10px] font-mono",
+                "hidden @md:inline-flex h-5 px-2 text-[10px] font-mono",
                 session.mode === "full"
                   ? "border-brand/40 text-brand bg-brand/10"
                   : "border-muted-foreground/30 text-muted-foreground"
@@ -528,7 +561,7 @@ export function ChatPane({
             <p className="text-xs text-muted-foreground">
               {session?.workspaceDir
                 ? `文件将直接写入当前工作区：${session.workspaceDir}`
-                : "松开后将自动创建新会话并上传数据集"}
+                : "发送时将创建临时会话并上传数据集"}
             </p>
           </div>
         </div>
@@ -548,7 +581,7 @@ export function ChatPane({
           </p>
         </div>
       ) : (
-        <Conversation className="flex-1 min-h-0">
+        <Conversation key={session.id} className="flex-1 min-h-0">
           <ConversationContent className="mx-auto w-full max-w-3xl gap-6 px-5 py-6">
             {session.messages.map((msg) => (
               <Message key={msg.id} from={msg.role}>
@@ -573,6 +606,7 @@ export function ChatPane({
                   <div className="flex w-full flex-col gap-3">
                     {msg.reasoning && (
                       <Reasoning
+                        defaultOpen={false}
                         isStreaming={Boolean(msg.isReasoningStreaming)}
                         duration={msg.reasoningDurationSec}
                         className="mb-0"
@@ -583,7 +617,7 @@ export function ChatPane({
                               <span className="text-xs text-brand">正在思考与规划…</span>
                             ) : (
                               <span className="text-xs text-muted-foreground">
-                                已思考 {duration ?? 3}s
+                                {duration ? `已思考 ${duration}s` : "已完成思考"}
                               </span>
                             )
                           }
@@ -594,13 +628,11 @@ export function ChatPane({
                       </Reasoning>
                     )}
 
-                    {msg.toolCalls && msg.toolCalls.length > 0 && (
-                      <div className="space-y-2">
-                        {msg.toolCalls.map((tc) => (
-                          <ToolCard key={tc.id} tc={tc} />
-                        ))}
-                      </div>
-                    )}
+                    {msg.toolCalls?.length ? <ToolActivity calls={msg.toolCalls} /> :
+                      msg.toolSummary && <p className="text-xs text-muted-foreground">
+                        已完成 {msg.toolSummary.total} 项操作
+                        {msg.toolSummary.failed > 0 && <span className="text-destructive"> · {msg.toolSummary.failed} 项失败</span>}
+                      </p>}
 
                     {msg.content && (
                       <MessageContent className="w-full max-w-none bg-transparent p-0 text-sm leading-relaxed">
@@ -698,11 +730,12 @@ export function ChatPane({
             </div>
           )}
 
+          {sessionError && <div role="alert" className="mb-2 break-words rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">{sessionError}</div>}
           <div className="rounded-2xl border border-input bg-card shadow-sm transition-colors focus-within:border-brand/60">
             {/* Pending file attachments */}
             {pendingFiles.length > 0 && (
               <div
-                className="flex flex-wrap gap-1.5 px-3 pt-2.5"
+                className="flex max-h-[22dvh] flex-wrap gap-1.5 overflow-y-auto px-3 pt-2.5"
                 data-testid="pending-attachments"
               >
                 {pendingFiles.map((item) => {
@@ -915,12 +948,13 @@ export function ChatPane({
               onChange={(e) => onDraftChange(e.target.value)}
               onKeyDown={handleKeyDown}
               rows={2}
+              aria-label="输入消息"
               placeholder="Ask PiLab"
-              className="w-full resize-none bg-transparent px-4 pt-3 pb-2 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
+              className="block max-h-[min(200px,32dvh)] w-full resize-none overflow-y-auto bg-transparent px-4 pt-3 pb-2 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
             />
 
-            <div className="flex items-center justify-between px-3 pb-2.5">
-              <div className="flex items-center gap-1.5">
+            <div className="flex items-center justify-between gap-2 px-3 pb-2.5">
+              <div className="flex min-w-0 items-center gap-1.5 [&>div]:min-w-0 [&>div>button]:max-w-full">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -986,9 +1020,9 @@ export function ChatPane({
                           : "发送消息"
                     }
                     className="size-8 rounded-full bg-brand text-brand-foreground hover:bg-brand/90 disabled:opacity-40"
-                    aria-label={isUploading ? "正在上传文件" : "发送消息"}
+                    aria-label={creating ? "正在建立对话" : isUploading ? "正在上传文件" : "发送消息"}
                   >
-                    {isUploading ? (
+                    {creating || isUploading ? (
                       <Loader2 className="size-4 animate-spin" />
                     ) : (
                       <ArrowUp className="size-4" />

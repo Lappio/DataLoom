@@ -59,6 +59,7 @@ const {
   isRetryableAttachmentError,
   reconcilePendingAttachmentsAfterUpload,
   resolvePostSendDraft,
+  snapshotDraftFiles,
   uploadPendingAttachmentsForSend,
   uploadSinglePendingAttachment,
 } = uploadsMod;
@@ -66,6 +67,19 @@ const {
 function makeFile(name: string, content: string): File {
   return new File([content], name, { type: "text/csv" });
 }
+
+it("switching chats preserves staged files and never replays an interrupted overwrite", () => {
+  const item = createPendingAttachment(makeFile("raw.csv", "id"));
+  const completed: PendingAttachment = { ...item, status: "uploaded", uploadedSessionId: "A" };
+  const pending: PendingAttachment = { ...item, id: "next", status: "uploading", conflictPolicy: "overwrite" };
+  const saved = snapshotDraftFiles([completed, pending]);
+  assert.ok(isAttachmentUploadedForSession(saved[0], "A"));
+  assert.ok(!isAttachmentUploadedForSession(saved[0], "B"));
+  assert.equal(saved[1].status, "pending");
+  assert.equal(saved[1].file, pending.file);
+  assert.equal(saved[1].conflictPolicy, undefined);
+  assert.equal(pending.status, "uploading");
+});
 
 describe("frontend package version", () => {
   it("is bumped to 0.3.0", () => {

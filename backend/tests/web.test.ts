@@ -7,8 +7,18 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { WebSessions } from "../src/core/web-sessions.js";
+import { parseWebPrompt, WebSessions } from "../src/core/web-sessions.js";
 import { createBackendServer } from "../src/server.js";
+
+test("web titles strip upload prompts, commands and markdown without splitting graphemes", () => {
+  const prefix = "Uploaded dataset file(s) in workspace: sample.csv.\n\n";
+  assert.equal(parseWebPrompt(prefix + "请先概览数据集并制定完整数据科学分析计划。").title, "分析 sample.csv");
+  const prompt = parseWebPrompt(prefix + "/swarm **对比模型**。输出报告\n要求如下");
+  assert.equal(prompt.title, "对比模型");
+  assert.deepEqual(prompt.attachments, ["sample.csv"]);
+  assert.ok(!prompt.content.includes("workspace:"));
+  assert.equal(parseWebPrompt("样".repeat(24) + "🧪测试").title, "样".repeat(24) + "🧪…");
+});
 
 async function listen(server: http.Server) {
   server.listen(0, "127.0.0.1");
@@ -88,6 +98,7 @@ test("SSE, private plans and native Web history survive backend restart", { time
   const state = async (id: string) =>
     (await fetch(base + "/api/sessions/" + id + "/state?history=1")).json() as any;
   const result = await (await post("/A/chat", { prompt: "start", workspaceDir })).text();
+  assert.match(result, /event: session_title/);
   assert.match(result, /event: plan_update/);
   assert.match(result, /report 1/);
   const a = await state("A");
@@ -103,9 +114,12 @@ test("SSE, private plans and native Web history survive backend restart", { time
   const saved = await state("A");
   assert.equal(saved.messages[0].content, "start");
   assert.equal(saved.messages.at(-1).content, "report 1");
+  assert.deepEqual(saved.messages.at(-1).toolSummary, { total: 1, failed: 0 });
+  assert.equal(saved.messages.at(-1).toolCalls, undefined);
   assert.equal(saved.metrics.runId, a.metrics.runId);
   const resumed = await (await post("/A/chat", { prompt: "resume" })).text();
   assert.match(resumed, /report 2/);
+  assert.match(resumed, /"title":"start"/);
   const next = await state("A");
   assert.notEqual(next.metrics.runId, a.metrics.runId);
   assert.notEqual(next.metrics.kernelId, a.metrics.kernelId);

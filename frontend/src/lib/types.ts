@@ -35,6 +35,9 @@ export interface ArtifactRecord {
 
 export interface ExperimentEntry {
   exp_id: string;
+  session_id?: string;
+  run_id?: string;
+  worker_name?: string;
   timestamp?: string;
   model: string;
   preprocessing?: string;
@@ -114,6 +117,7 @@ export interface ChatMessage {
   reasoning?: string;
   isReasoningStreaming?: boolean;
   reasoningDurationSec?: number;
+  toolSummary?: { total: number; failed: number };
   toolCalls?: ToolCallItem[];
   attachments?: string[];
   generatedFiles?: GeneratedFileRecord[];
@@ -123,6 +127,9 @@ export interface ChatMessage {
 
 export interface SessionRecord {
   id: string;
+  nativeId?: string;
+  localDraft?: boolean;
+  temporary?: boolean;
   deletion?: "pending" | "failed";
   title: string;
   workspaceDir: string;

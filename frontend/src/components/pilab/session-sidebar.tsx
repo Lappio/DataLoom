@@ -4,6 +4,7 @@ import { version } from "../../../package.json";
 import { useMemo, useState } from "react";
 import {
   Activity,
+  ChevronRight,
   FolderOpen,
   FolderPlus,
   Layers,
@@ -31,6 +32,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { groupSessions } from "@/lib/workbench";
 import { cn } from "@/lib/utils";
 import type { BackendHealth, Profile, SessionRecord } from "@/lib/types";
 
@@ -43,7 +45,9 @@ interface SessionSidebarProps {
   onSelectSession: (id: string) => void;
   onNewTempSession: () => void;
   onNewProject: () => void;
+  onNewProjectChat: (directory: string) => void;
   pickingProject?: boolean;
+  projectError?: string | null;
   onDeleteSession: (id: string) => void;
   onToggleTheme: () => void;
   onToggleDefaultMode: (mode: Profile) => void;
@@ -61,7 +65,9 @@ export function SessionSidebar({
   onSelectSession,
   onNewTempSession,
   onNewProject,
+  onNewProjectChat,
   pickingProject = false,
+  projectError,
   onDeleteSession,
   onToggleTheme,
   onToggleDefaultMode,
@@ -71,19 +77,14 @@ export function SessionSidebar({
 }: SessionSidebarProps) {
   const [deleteTarget, setDeleteTarget] = useState<SessionRecord | null>(null);
 
-  const grouped = useMemo(() => {
-    const map = new Map<string, { workspaceDir: string; items: SessionRecord[] }>();
-    for (const s of sessions) {
-      const key = s.workspaceName || "临时会话";
-      const existing = map.get(key);
-      if (existing) {
-        existing.items.push(s);
-      } else {
-        map.set(key, { workspaceDir: s.workspaceDir, items: [s] });
-      }
-    }
-    return Array.from(map.entries());
-  }, [sessions]);
+  const grouped = useMemo(() => groupSessions(sessions), [sessions]);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const toggle = (key: string) => setCollapsed(prev => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
 
   const backendOnline = health?.status === "ok";
   const backendReady = backendOnline && Boolean(health.hasConfiguredAuth);
@@ -164,11 +165,12 @@ export function SessionSidebar({
       <div className="p-2.5 space-y-1">
         <button
           type="button"
+          disabled={pickingProject}
           onClick={onNewTempSession}
           className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium bg-sidebar-accent/85 hover:bg-sidebar-accent text-sidebar-accent-foreground transition-colors"
         >
           <Plus className="size-4 text-brand" />
-          <span>新建对话</span>
+          <span>新建临时对话</span>
         </button>
 
         <button
@@ -206,7 +208,7 @@ export function SessionSidebar({
             项目管理
           </span>
           <span className="text-[10px] font-mono text-muted-foreground/70">
-            {sessions.length}
+            {grouped.filter(([key]) => key).length}
           </span>
         </div>
         <Tooltip>
@@ -226,28 +228,42 @@ export function SessionSidebar({
               </Button>
             }
           />
-          <TooltipContent side="top">新建项目</TooltipContent>
+          <TooltipContent side="top">新建项目或打开目录</TooltipContent>
         </Tooltip>
       </div>
 
+      {projectError && (
+        <p role="alert" className="mx-3 mb-2 break-words rounded-lg bg-destructive/10 p-2 text-xs text-destructive">
+          {projectError}
+        </p>
+      )}
       <ScrollArea className="flex-1 px-2">
         <div className="space-y-3 pb-4">
           {grouped.length === 0 ? (
             <div className="px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
-              暂无历史会话，点击上方「新建对话」或直接发送消息开始。
+              点击「新建项目」选择本地目录，或直接发送消息开始临时对话。
             </div>
           ) : (
-            grouped.map(([workspaceName, group]) => (
-              <div key={workspaceName} className="space-y-0.5">
-                <div
-                  className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium text-muted-foreground/90"
-                  title={group.workspaceDir}
-                >
-                  <FolderOpen className="size-3 shrink-0 text-muted-foreground/70" />
-                  <span className="truncate">{workspaceName}</span>
+            grouped.map(([key, group]) => (
+              <div key={key} className="space-y-0.5">
+                <div className="flex items-center gap-1 px-1 text-xs font-medium text-muted-foreground">
+                  <button type="button" title={key ? group.workspaceDir : "临时会话"}
+                    aria-expanded={!collapsed.has(key)} onClick={() => toggle(key)}
+                    className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-1.5 hover:bg-sidebar-accent">
+                    <ChevronRight className={cn("size-3 shrink-0", !collapsed.has(key) && "rotate-90")} />
+                    {key && <FolderOpen className="size-3.5 shrink-0" />}
+                    <span className="truncate">{group.name}</span>
+                    {key && grouped.some(([other, g]) => key !== other && g.name === group.name) &&
+                      <span className="max-w-20 truncate text-[10px]" dir="rtl">{group.workspaceDir.split(/[\\/]/).slice(0,-1).join("/")}</span>}
+                  </button>
+                  {key && <Button size="icon-xs" variant="ghost" disabled={pickingProject}
+                    title="在此项目中新建对话" aria-label={`在 ${group.name} 中新建对话`}
+                    onClick={() => { if (collapsed.has(key)) toggle(key); onNewProjectChat(group.workspaceDir); }}>
+                    <Plus className="size-3.5" />
+                  </Button>}
                 </div>
 
-                {group.items.map((session) => {
+                {!collapsed.has(key) && group.items.map((session) => {
                   const active = session.id === activeSessionId;
                   return (
                     <div
@@ -258,11 +274,13 @@ export function SessionSidebar({
                           ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
                           : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50 hover:text-foreground"
                       )}
-                      onClick={() => onSelectSession(session.id)}
                     >
-                      <div className="flex min-w-0 items-center gap-1.5 pr-1">
+                      <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 pr-1 text-left"
+                        title={session.title} aria-current={active ? "page" : undefined}
+                        onClick={() => onSelectSession(session.id)}>
+                        {session.localDraft && <span className="shrink-0 text-[10px] text-brand">草稿</span>}
                         <span className="truncate">{session.title}</span>
-                      </div>
+                      </button>
 
                       <div className="flex shrink-0 items-center gap-1">
                         {session.deletion === "pending" ? (

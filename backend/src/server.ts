@@ -106,7 +106,15 @@ function readJsonlIfExists(filePath: string): unknown[] {
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
-      .map((line) => JSON.parse(line));
+      .flatMap(line => {
+        try {
+          const row = JSON.parse(line);
+          return row && typeof row === "object" && !Array.isArray(row) ? [row] : [];
+        } catch {
+          // A partially written last line must not erase earlier experiments.
+          return [];
+        }
+      });
   } catch {
     return [];
   }
@@ -948,7 +956,7 @@ export function createBackendServer(
           }
 
           if (res.destroyed) return;
-          history.save(sessionId, entry.handle, rawPrompt);
+          const title = history.save(sessionId, entry.handle, rawPrompt);
           disconnect = () => { if (!res.writableEnded) void entry.handle.abort(); };
           res.once("close", disconnect);
           res.writeHead(200, {
@@ -962,6 +970,7 @@ export function createBackendServer(
           sendSse = (ev: PiLabStreamEvent) => {
             res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
           };
+          if (title) sendSse({ type: "session_title", title });
 
           const existingSwarm = hasSessionSwarm(sessionId);
           if (wantsSwarm || existingSwarm) {
@@ -1244,6 +1253,7 @@ export function createBackendServer(
             : null,
           hasDefaultReport: fs.existsSync(path.join(sessionWorkspace, "reports", "analysis_report.md")),
           artifacts: loadArtifacts(sessionWorkspace),
+          nativeId: sessions.get(sessionId)?.handle.sessionId ?? history.get(sessionId)?.nativeId,
           experiments: readJsonlIfExists(path.join(sessionWorkspace, "experiment_log.jsonl")),
           metrics: readJsonIfExists(path.join(metricsDir, "run_metrics.json")),
           hasSwarm,
