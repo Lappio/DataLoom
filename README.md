@@ -2,7 +2,7 @@
 
 ![PiLab banner](./assets/banner.jpg)
 
-# PiLab 0.3.0
+# PiLab 0.3.1
 
 **Autonomous Data Science Agent Workbench — Multi-Agent Swarm, Stateful Jupyter Kernels, Plug-and-Play Skills & Dual-Theme UI**
 
