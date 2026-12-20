@@ -69,7 +69,7 @@ test("Swarm worker experiments under the same Web session are included in 本对
     nativeId: "native_coord_1",
     metrics: { sessionId: "native_coord_1", runId: "run_coord_1" },
     experiments: [coordBaseline, workerHuber, otherWebWorker, legacyNative, legacyRunOnly, untagged],
-  } as SessionRecord;
+  } as unknown as SessionRecord;
 
   const own = sessionExperiments(session);
   assert.deepEqual(own, [coordBaseline, workerHuber, legacyNative, legacyRunOnly]);
