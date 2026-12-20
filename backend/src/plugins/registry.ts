@@ -45,7 +45,7 @@ export const BUILTIN_PLUGINS: readonly PluginManifest[] = [
     name: "上下文洞察",
     description:
       "跨会话上下文热力图、六大类 Token 构成、Token/耗时联动条带、系统提示词 Diff、手动压缩与上下文剪枝。",
-    version: "0.4.0",
+    version: "0.4.1",
     icon: "context-insights",
     builtin: true,
     enabled: true,
@@ -59,7 +59,7 @@ export const BUILTIN_PLUGINS: readonly PluginManifest[] = [
     subtitle: "Swarm Multi-Agent",
     description:
       "多智能体协同数据科学工作流：Coordinator 统筹、独立 Jupyter 内核 Worker 并行实验与共享消息板。",
-    version: "0.4.0",
+    version: "0.4.1",
     icon: "swarm",
     builtin: true,
     enabled: true,

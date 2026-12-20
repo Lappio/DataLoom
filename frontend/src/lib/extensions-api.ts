@@ -91,7 +91,7 @@ export const DEFAULT_EXTENSIONS_STATE: ExtensionsStateResponse = {
       name: "上下文洞察",
       description:
         "实时洞察会话上下文六大类构成、Token 与耗时联动、演化时间线、手动压缩与剪枝，以及跨会话热力图分析。",
-      version: "0.4.0",
+      version: "0.4.1",
       icon: "context-insights",
       builtin: true,
       enabled: true,
@@ -110,7 +110,7 @@ export const DEFAULT_EXTENSIONS_STATE: ExtensionsStateResponse = {
       subtitle: "Swarm Multi-Agent",
       description:
         "多智能体协作编排面板，支持 Coordinator + Workers 分工执行、共享消息板与独立工作区隔离。",
-      version: "0.4.0",
+      version: "0.4.1",
       icon: "swarm",
       builtin: true,
       enabled: true,
