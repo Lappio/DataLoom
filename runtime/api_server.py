@@ -35,9 +35,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="PiLab Stateful Python Kernel Runtime",
+    title="DataLoom Stateful Python Kernel Runtime",
     version="0.4.0",
-    description="Isolated stateful Jupyter Kernel execution service for PiLab Data Science Agent.",
+    description="Isolated stateful Jupyter Kernel execution service for DataLoom Data Science Agent.",
     lifespan=lifespan,
 )
 

@@ -1,12 +1,13 @@
 {
-  "name": "pilab-backend",
+  "name": "dataloom-backend",
   "version": "0.4.0",
   "private": true,
   "type": "module",
   "bin": {
+    "dataloom": "./bin/pilab.mjs",
     "pilab": "./bin/pilab.mjs"
   },
-  "description": "Pi Coding Agent SDK backend, plug-and-play data science tools, skills, CLI, and SSE server for PiLab",
+  "description": "Pi Coding Agent SDK backend, plug-and-play data science tools, skills, CLI, and SSE server for DataLoom",
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",

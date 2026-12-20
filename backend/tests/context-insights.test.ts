@@ -7,6 +7,7 @@ import test from "node:test";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { DataScienceAgentHandle } from "../src/agent.js";
+import { createNativeModelRuntime } from "../src/core/model-service.js";
 import type { SessionContext } from "../src/core/session-context.js";
 import { stateDirectory } from "../src/core/session-context.js";
 import { WebSessions } from "../src/core/web-sessions.js";
@@ -28,6 +29,7 @@ import {
   type ContextRoutesDeps,
 } from "../src/plugins/context/index.js";
 import { SwarmStore } from "../src/swarm/store.js";
+import { upsertCustomModelInModelsJson } from "../src/tui-auth-extension.js";
 
 function makeTempDir(prefix = "pilab-ctx-test-"): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -99,7 +101,7 @@ function makeAssistantMessage(opts: {
     content,
     api: "anthropic-messages",
     provider: opts.provider ?? "anthropic",
-    model: opts.model ?? "claude-sonnet-4-20250514",
+    model: opts.model ?? "claude-haiku-4-5",
     usage: {
       input: opts.input,
       output: opts.output,
@@ -231,7 +233,7 @@ test("createContextTelemetryExtension writes deduped prompt snapshots, timings, 
     factory(mockPi);
 
     const mockExtCtx = {
-      model: { provider: "anthropic", id: "claude-sonnet-4-20250514", contextWindow: 200_000 },
+      model: { provider: "anthropic", id: "claude-haiku-4-5", contextWindow: 200_000 },
       getSystemPrompt: () => "System v1",
       getContextUsage: () => ({ tokens: 3200, contextWindow: 200_000, percent: 1.6 }),
     } as unknown as ExtensionContext;
@@ -331,7 +333,7 @@ test("createContextTelemetryExtension writes deduped prompt snapshots, timings, 
   }
 });
 
-test("historical JSONL analysis: 6-category provider-anchored normalization, prompt diff, Fleet, and prune persistence", () => {
+test("historical JSONL analysis: 6-category provider-anchored normalization, prompt diff, Fleet, and prune persistence", async () => {
   const tmpHome = makeTempDir();
   const workspaceDir = makeTempDir("pilab-ws-");
   try {
@@ -340,7 +342,7 @@ test("historical JSONL analysis: 6-category provider-anchored normalization, pro
     fs.mkdirSync(sessionsDir, { recursive: true });
 
     const sm = SessionManager.create(workspaceDir, sessionsDir, { id: sessionId });
-    sm.appendModelChange("anthropic", "claude-sonnet-4-20250514");
+    sm.appendModelChange("anthropic", "claude-haiku-4-5");
     const userId = sm.appendMessage({
       role: "user",
       content: "请加载 train.csv 并做探索性数据分析。",
@@ -474,7 +476,7 @@ test("historical JSONL analysis: 6-category provider-anchored normalization, pro
           workspaceDir,
           outputSubdir: "",
           kernelId: sessionId,
-          model: { provider: "anthropic", model: "claude-sonnet-4-20250514" },
+          model: { provider: "anthropic", model: "claude-haiku-4-5" },
           lastReadSeq: 1,
           createdAt: "2026-12-20T08:00:00Z",
           updatedAt: "2026-12-20T08:00:05Z",
@@ -489,7 +491,7 @@ test("historical JSONL analysis: 6-category provider-anchored normalization, pro
           workspaceDir,
           outputSubdir: "workers/eda",
           kernelId: `${sessionId}__eda`,
-          model: { provider: "anthropic", model: "claude-sonnet-4-20250514" },
+          model: { provider: "anthropic", model: "claude-haiku-4-5" },
           lastReadSeq: 1,
           createdAt: "2026-12-20T08:00:01Z",
           updatedAt: "2026-12-20T08:00:04Z",
@@ -518,16 +520,18 @@ test("historical JSONL analysis: 6-category provider-anchored normalization, pro
     const history = new WebSessions(tmpHome);
 
     // Analyze historical session
+    const modelCatalog = await createNativeModelRuntime(path.join(tmpHome, "agent"));
     const snap = analyzeSessionContext({
       pilabHomeDir: tmpHome,
       sessionId,
       workspaceDir,
       history,
+      modelCatalog,
     });
 
     assert.equal(snap.sessionId, sessionId);
     assert.equal(snap.model.provider, "anthropic");
-    assert.equal(snap.model.modelId, "claude-sonnet-4-20250514");
+    assert.equal(snap.model.modelId, "claude-haiku-4-5");
     assert.equal(snap.model.contextWindow, 200_000);
 
     // Provider-anchored normalization: last assistant usage prompt anchor = 2000 + 1500 + 500 = 4000
@@ -798,13 +802,14 @@ test("handleContextRoutes serves insights, session context, quick, prune, and co
   });
   const history = new WebSessions(tmpHome);
 
+  let live = true;
   const mockLiveHandle = {
     sessionId,
     sessionWorkspace: workspaceDir,
     metricsDir: stateDirectory(tmpHome, sessionId),
     session: {
       sessionManager: sm,
-      model: { provider: "anthropic", id: "claude-sonnet-4-20250514", contextWindow: 200_000 },
+      model: { provider: "anthropic", id: "claude-haiku-4-5", contextWindow: 200_000 },
       systemPrompt: "You are PiLab.",
       getActiveToolNames: () => [],
       getAllTools: () => [],
@@ -828,7 +833,7 @@ test("handleContextRoutes serves insights, session context, quick, prune, and co
   const deps: ContextRoutesDeps = {
     pilabHomeDir: tmpHome,
     history,
-    getActiveSessionHandle: (id) => (id === sessionId ? mockLiveHandle : null),
+    getActiveSessionHandle: (id) => (live && id === sessionId ? mockLiveHandle : null),
     getOrCreateSessionHandle: async () => mockLiveHandle,
     resolveSessionDirs: () => ({
       sessionWorkspace: workspaceDir,
@@ -912,10 +917,128 @@ test("handleContextRoutes serves insights, session context, quick, prune, and co
     assert.equal(compactJson.tokensBefore, 1250);
     assert.equal(compactJson.tokensAfter, 180);
     assert.ok(compactJson.summary.includes("Keep KPI figures"));
+
+    // The last recorded request used Anthropic, but the restored session selects a custom model.
+    live = false;
+    fs.mkdirSync(stateDirectory(tmpHome, sessionId), { recursive: true });
+    fs.appendFileSync(path.join(stateDirectory(tmpHome, sessionId), "context_ledger.jsonl"), JSON.stringify({
+      type: "turn_metrics",
+      ts: new Date().toISOString(),
+      provider: "anthropic",
+      model: "claude-haiku-4-5",
+      contextWindow: 200_000,
+    }) + "\n");
+    const modelsPath = path.join(tmpHome, "agent", "models.json");
+    const customModel = { providerId: "local-gateway", modelId: "local-chat", baseUrl: "http://localhost:9000/v1" };
+    upsertCustomModelInModelsJson(modelsPath, { ...customModel, contextWindow: 32_768 });
+    upsertCustomModelInModelsJson(modelsPath, customModel);
+    sm.appendModelChange(customModel.providerId, customModel.modelId);
+    const restored = await (await fetch(`${baseUrl}/api/sessions/${sessionId}/context/quick`)).json();
+    assert.equal(restored.model.modelId, customModel.modelId);
+    assert.equal(restored.occupancy.contextWindow, 32_768);
+    assert.equal(restored.recentTurns[0].contextWindow, 200_000);
+
+    const dashboard = await (await fetch(`${baseUrl}/api/context/insights`)).json();
+    assert.equal(dashboard.sessions[0].contextWindow, 32_768);
+    assert.equal(dashboard.sessions[0].occupancyPercent, restored.occupancy.percent);
+
+    sm.appendModelChange("openai", "gpt-5.4");
+    const builtIn = await (await fetch(`${baseUrl}/api/sessions/${sessionId}/context/quick`)).json();
+    assert.equal(builtIn.occupancy.contextWindow, 272_000);
+
+    sm.appendModelChange("unconfigured", "gpt-5-unknown");
+    const unknown = await (await fetch(`${baseUrl}/api/sessions/${sessionId}/context/quick`)).json();
+    assert.equal(unknown.occupancy.contextWindow, 0);
+    assert.equal(unknown.occupancy.percent, null);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+test("archived run totals never stand in for active context usage", (t) => {
+  const pilabHomeDir = makeTempDir();
+  t.after(() => fs.rmSync(pilabHomeDir, { recursive: true, force: true }));
+  const now = new Date();
+  for (const [sessionId, contextUsage] of [
+    ["without-snapshot", undefined],
+    ["with-snapshot", { tokens: 8_192, contextWindow: 32_768, percent: 25 }],
+  ] as const) {
+    const runDir = path.join(pilabHomeDir, "metrics", sessionId);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "run_metrics.json"), JSON.stringify({
+      sessionId,
+      model: "local/local-chat",
+      startedAt: now.toISOString(),
+      tokens: { input: 300_000, output: 1_000, cacheRead: 50_000, cacheWrite: 0 },
+      contextUsage,
+    }));
+  }
+  const dashboard = new InsightsAggregator().buildDashboard({
+    pilabHomeDir,
+    history: new WebSessions(pilabHomeDir),
+    now,
+  });
+  const prior = dashboard.sessions.find((card) => card.sessionId === "without-snapshot");
+  const current = dashboard.sessions.find((card) => card.sessionId === "with-snapshot");
+  assert.equal(prior?.totalTokens, 351_000);
+  assert.equal(prior?.occupancyTokens, null);
+  assert.equal(prior?.occupancyPercent, null);
+  assert.equal(current?.contextWindow, 32_768);
+  assert.equal(current?.occupancyPercent, 25);
+  assert.equal(dashboard.kpis.avgOccupancyPercent, 25);
+});
+
+test("legacy OpenCode Go DeepSeek windows are corrected for sessions, turns and archived runs", async (t) => {
+  const pilabHomeDir = makeTempDir();
+  t.after(() => fs.rmSync(pilabHomeDir, { recursive: true, force: true }));
+  const workspaceDir = path.join(pilabHomeDir, "workspace");
+  const agentDir = path.join(pilabHomeDir, "agent");
+  const sessionsDir = path.join(agentDir, "sessions");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const modelCatalog = await createNativeModelRuntime(agentDir);
+  const now = new Date();
+  const sessionId = "legacy-web";
+  const provider = "opencode-go";
+  const model = "deepseek-v4.1-flash";
+  const sm = SessionManager.create(workspaceDir, sessionsDir, { id: sessionId });
+  sm.appendMessage({ role: "user", content: "Analyze the data", timestamp: now.getTime() });
+  const entryId = sm.appendMessage(makeAssistantMessage({
+    provider, model, text: "Analysis complete", input: 306_000, output: 100, cacheRead: 0, cacheWrite: 0,
+  }));
+  const stateDir = stateDirectory(pilabHomeDir, sessionId);
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, "context_ledger.jsonl"), JSON.stringify({
+    type: "turn_metrics",
+    ts: now.toISOString(),
+    entryId,
+    provider,
+    model,
+    contextWindow: 128_000,
+  }) + "\n");
+  writeWebRecord(pilabHomeDir, { sessionId, workspaceDir, title: "Legacy web", updatedAt: now.toISOString() });
+  const archivedSessionId = "legacy-archive";
+  const runDir = path.join(pilabHomeDir, "metrics", archivedSessionId);
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.writeFileSync(path.join(runDir, "run_metrics.json"), JSON.stringify({
+    sessionId: archivedSessionId,
+    model: `${provider}/${model}`,
+    startedAt: now.toISOString(),
+    contextUsage: { tokens: 306_000, contextWindow: 128_000, percent: 239.06 },
+  }));
+  const history = new WebSessions(pilabHomeDir);
+  const quick = analyzeQuickContext({ pilabHomeDir, sessionId, workspaceDir, history, modelCatalog });
+  assert.equal(quick.occupancy.contextWindow, 1_000_000);
+  assert.equal(quick.occupancy.percent, 30.6);
+  assert.equal(quick.recentTurns[0]?.contextWindow, 1_000_000);
+  assert.equal(quick.recentTurns[0]?.occupancyPercent, 30.6);
+  const dashboard = new InsightsAggregator().buildDashboard({ pilabHomeDir, history, modelCatalog, now });
+  assert.equal(dashboard.sessions.length, 2);
+  for (const card of dashboard.sessions) {
+    assert.equal(card.contextWindow, 1_000_000);
+    assert.equal(card.occupancyPercent, 30.6);
   }
 });
 
@@ -1171,7 +1294,7 @@ test("H-5: post-compaction tokensAfter includes kept projection messages, system
 
     const mockExtCtx = {
       sessionManager: sm,
-      model: { provider: "anthropic", id: "claude-sonnet-4-20250514", contextWindow: 200_000 },
+      model: { provider: "anthropic", id: "claude-haiku-4-5", contextWindow: 200_000 },
       getSystemPrompt: () => "System instructions. ".repeat(80),
       // Real Pi post-compaction behavior: tokens is null until next assistant turn
       getContextUsage: () => ({ tokens: null, contextWindow: 200_000, percent: null }),

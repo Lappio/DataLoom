@@ -43,7 +43,7 @@ export interface ContextModelInfo {
 export interface ContextOccupancy {
   tokens: number;
   contextWindow: number;
-  percent: number;
+  percent: number | null;
   source: "provider_anchored" | "estimated";
 }
 
@@ -100,7 +100,8 @@ export interface ContextTurnPoint {
   reasoningTokens: number;
   answerTokens: number;
   contextTokens: number;
-  occupancyPercent: number;
+  contextWindow: number;
+  occupancyPercent: number | null;
   estimatedCostUsd: number;
   cacheHitRate: number;
   reasoningMs: number;
@@ -193,8 +194,8 @@ export interface ContextFleetMember {
   parentName: string | null;
   model: string | null;
   contextWindow: number;
-  occupancyTokens: number;
-  occupancyPercent: number;
+  occupancyTokens: number | null;
+  occupancyPercent: number | null;
   turns: number;
   toolCalls: number;
   totalTokens: number;
@@ -277,7 +278,7 @@ export interface ContextInsightsKpis {
   cacheHitRate: number;
   estimatedCostUsd: number;
   totalToolCalls: number;
-  avgOccupancyPercent: number;
+  avgOccupancyPercent: number | null;
 }
 
 export interface ContextDailyTrendPoint {
@@ -317,8 +318,8 @@ export interface ContextInsightSessionCard {
   cacheHitRate: number;
   estimatedCostUsd: number;
   toolCalls: number;
-  occupancyPercent: number;
-  occupancyTokens: number;
+  occupancyPercent: number | null;
+  occupancyTokens: number | null;
   contextWindow: number;
   compactionCount: number;
   hasSwarm: boolean;

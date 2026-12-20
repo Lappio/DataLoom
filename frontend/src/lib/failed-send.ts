@@ -11,7 +11,7 @@ import type {
 
 export function formatChatSendError(err: unknown): string {
   if (err instanceof TypeError) {
-    return "无法连接 PiLab 后端，请检查服务后重试。";
+    return "无法连接 DataLoom 后端，请检查服务后重试。";
   }
   if (err instanceof Error && err.message.trim()) {
     return err.message.trim();

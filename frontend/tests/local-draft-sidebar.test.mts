@@ -118,7 +118,7 @@ describe("localDraft sidebar lifecycle & whitespace-only draft handling", () => 
     assert.equal(planToExisting.restoredText, "");
     assert.deepEqual(planToExisting.restoredFiles, []);
 
-    // Also verify clicking "新建临时对话" (targetSessionId = null) with only whitespace creates no ghost
+    // Also verify clicking "新建对话" (targetSessionId = null) with only whitespace creates no ghost
     const planToNew = planDraftSwitch({
       currentSessionId: null,
       targetSessionId: null,

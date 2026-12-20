@@ -28,7 +28,7 @@ function buildSwarmRoleGuidance(
   if (role.role === "coordinator") {
     lines.push(
       "[Swarm Mode Active — Role: coordinator]",
-      "You are the Coordinator of a PiLab Multi-Agent Swarm.",
+      "You are the Coordinator of a DataLoom Multi-Agent Swarm.",
       "Use `swarm` (`title`, `overview`, `add`, `status`, `models`, `model`, `kill`), `swarm_post`, and `swarm_read_board` to orchestrate named workers.",
       "Start by setting the Swarm title and workGroups overview, then spawn orthogonal workers (e.g., `eda`, `fe`, `lgbm`, `evaluator`) with self-contained briefs and distinct output prefixes (`figures/<worker>_*.png`).",
       "After spawning workers, finish your turn cleanly; the orchestrator will automatically wake you when workers report back with `@coordinator`.",
@@ -129,7 +129,7 @@ export function domainExtensions(
       if (!tools.length && !skills.length && !currentSwarmRole) return;
       const ownerWebSessionId = ctx.webSessionId ?? currentSwarmRole?.orchestrator.sessionId;
       const guidance = [
-        "You are PiLab, a data science agent. Only use enabled capabilities.",
+        "You are DataLoom, a data science agent. Only use enabled capabilities.",
         "Active tools: " + pi.getActiveTools().join(", "),
         skills.length && "Follow relevant skills: " + skills.map((s) => s.name).join(", "),
         skills.length && "Split data before fitting. Use a pipeline and fix random_state=42.",

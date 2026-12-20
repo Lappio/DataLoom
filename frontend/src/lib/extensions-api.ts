@@ -89,7 +89,6 @@ export const DEFAULT_EXTENSIONS_STATE: ExtensionsStateResponse = {
     {
       id: "pilab-context",
       name: "上下文洞察",
-      subtitle: "dsh-context",
       description:
         "实时洞察会话上下文六大类构成、Token 与耗时联动、演化时间线、手动压缩与剪枝，以及跨会话热力图分析。",
       version: "0.4.0",

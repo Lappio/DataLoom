@@ -140,7 +140,7 @@ class _KernelSession:
                 "-f",
                 "{connection_file}",
             ],
-            display_name="PiLab Python",
+            display_name="DataLoom Python",
             language="python",
         )
         env = os.environ.copy()

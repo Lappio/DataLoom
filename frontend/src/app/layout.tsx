@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "PiLab — Data Science Agent Workbench",
+  title: "DataLoom — Data Science Agent Workbench",
   description:
     "Stateful Jupyter Kernel + Plug-and-Play Skills Data Science Agent built on Pi Coding Agent SDK & Vercel AI Elements",
 };

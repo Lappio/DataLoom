@@ -343,7 +343,7 @@ describe("finalizeAssistantMessageOnStreamError", () => {
     );
 
     assert.equal(settled.isStreaming, false);
-    assert.ok(settled.content.includes("无法连接 PiLab 后端服务"));
+    assert.ok(settled.content.includes("无法连接 DataLoom 后端服务"));
     assert.ok(settled.content.includes("Failed to fetch"));
   });
 

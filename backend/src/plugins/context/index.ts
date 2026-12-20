@@ -4,7 +4,6 @@ export {
   createEmptyCategoryMap,
   estimateContentTokens,
   estimateTextTokens,
-  inferContextWindow,
   normalizeCompositionToAnchor,
 } from "./token-estimator.js";
 export {

@@ -17,14 +17,16 @@ import type { SwarmBoardMessage, SwarmSnapshot } from "../../swarm/types.js";
 import { readContextLedger, sha256Hex } from "./telemetry-extension.js";
 import {
   byteLength,
+  contextOccupancyPercent,
   createEmptyCategoryMap,
   estimateContentTokens,
   estimateTextTokens,
-  inferContextWindow,
+  historicalContextWindow,
   normalizeCompositionToAnchor,
   round2,
   round4,
   safeJsonStringify,
+  type ContextModelCatalog,
 } from "./token-estimator.js";
 import type {
   CompactContextResult,
@@ -58,6 +60,7 @@ export interface AnalyzeSessionOptions {
   history?: WebSessions;
   liveHandle?: DataScienceAgentHandle | null;
   swarmSnapshot?: SwarmSnapshot | null;
+  modelCatalog?: ContextModelCatalog;
 }
 
 export interface PruneSessionEntryOptions extends AnalyzeSessionOptions {
@@ -500,18 +503,22 @@ function estimateWorkerOccupancy(
   workerName: string,
   kernelId: string,
   workspaceDir: string,
+  modelCatalog: ContextModelCatalog | undefined,
   modelProvider?: string,
   modelId?: string,
 ): {
-  occupancyTokens: number;
+  occupancyTokens: number | null;
   contextWindow: number;
   totalTokens: number;
   estimatedCostUsd: number;
   toolCalls: number;
 } {
   const workerDir = path.join(swarmDirectory(pilabHomeDir, sessionId), "workers", workerName);
-  const contextWindow = inferContextWindow(modelProvider, modelId);
-  let occupancyTokens = 0;
+  const recordedWindow = readContextLedger(stateDirectory(pilabHomeDir, kernelId)).reverse().find(
+    (record) => record.type === "turn_metrics" && record.provider === modelProvider &&
+      record.model === modelId && (record.contextWindow ?? 0) > 0,
+  );
+  let occupancyTokens: number | null = null;
   let totalTokens = 0;
   let estimatedCostUsd = 0;
   let toolCalls = 0;
@@ -540,10 +547,11 @@ function estimateWorkerOccupancy(
           estimatedCostUsd += am.usage?.cost?.total ?? 0;
         }
       }
-      if (occupancyTokens === 0 && proj.messages.length > 0) {
-        for (const msg of proj.messages) {
-          occupancyTokens += estimateContentTokens((msg as { content?: unknown }).content).tokens;
-        }
+      if (occupancyTokens === null) {
+        occupancyTokens = proj.messages.reduce(
+          (sum, msg) => sum + estimateContentTokens((msg as { content?: unknown }).content).tokens,
+          0,
+        );
       }
     }
   } catch {
@@ -555,13 +563,15 @@ function estimateWorkerOccupancy(
     if (totalTokens === 0) totalTokens = metrics.tokens?.total ?? 0;
     if (estimatedCostUsd === 0) estimatedCostUsd = metrics.estimatedCostUsd ?? 0;
     toolCalls = metrics.totalToolCalls ?? 0;
-    if (occupancyTokens === 0 && metrics.tokens) {
-      occupancyTokens =
-        (metrics.tokens.input ?? 0) +
-        (metrics.tokens.cacheRead ?? 0) +
-        (metrics.tokens.cacheWrite ?? 0);
-    }
   }
+  const savedUsage = metrics?.model === `${modelProvider}/${modelId}` ? metrics?.contextUsage : undefined;
+  occupancyTokens ??= savedUsage?.tokens ?? null;
+  const contextWindow = historicalContextWindow(
+    modelCatalog,
+    modelProvider,
+    modelId,
+    (recordedWindow?.type === "turn_metrics" ? recordedWindow.contextWindow : undefined) || savedUsage?.contextWindow,
+  );
 
   return { occupancyTokens, contextWindow, totalTokens, estimatedCostUsd, toolCalls };
 }
@@ -573,6 +583,7 @@ function buildFleetSnapshot(
   coordinatorModel: ContextModelInfo,
   coordinatorOccupancyTokens: number,
   coordinatorTotals: ContextTotals,
+  modelCatalog: ContextModelCatalog | undefined,
 ): ContextFleetSnapshot {
   const swarm = swarmSnapshot ?? readPersistedSwarmReadOnly(pilabHomeDir, sessionId);
   if (!swarm) {
@@ -582,14 +593,16 @@ function buildFleetSnapshot(
   const members: ContextFleetMember[] = (swarm.members ?? []).map((m) => {
     const modelStr = m.model ? `${m.model.provider}/${m.model.model}` : null;
     if (m.role === "coordinator") {
-      const cw = coordinatorModel.contextWindow || 128_000;
-      const pct = cw > 0 ? round2((coordinatorOccupancyTokens / cw) * 100) : 0;
+      const cw = coordinatorModel.contextWindow;
+      const pct = contextOccupancyPercent(coordinatorOccupancyTokens, cw);
       return {
         name: m.name,
         role: "coordinator",
         state: m.state,
         parentName: m.parentName,
-        model: modelStr ?? (coordinatorModel.modelId ? `${coordinatorModel.provider}/${coordinatorModel.modelId}` : null),
+        model: coordinatorModel.modelId === "unknown"
+          ? modelStr
+          : `${coordinatorModel.provider}/${coordinatorModel.modelId}`,
         contextWindow: cw,
         occupancyTokens: coordinatorOccupancyTokens,
         occupancyPercent: pct,
@@ -608,10 +621,11 @@ function buildFleetSnapshot(
       m.name,
       m.kernelId,
       m.workspaceDir,
+      modelCatalog,
       m.model?.provider,
       m.model?.model,
     );
-    const occTokens = workerEst.occupancyTokens || m.stats?.tokens || 0;
+    const occTokens = workerEst.occupancyTokens;
     const cw = workerEst.contextWindow;
     return {
       name: m.name,
@@ -621,7 +635,7 @@ function buildFleetSnapshot(
       model: modelStr,
       contextWindow: cw,
       occupancyTokens: occTokens,
-      occupancyPercent: cw > 0 ? round2((occTokens / cw) * 100) : 0,
+      occupancyPercent: contextOccupancyPercent(occTokens, cw),
       turns: m.stats?.turns ?? 0,
       toolCalls: Math.max(m.stats?.toolCalls ?? 0, workerEst.toolCalls),
       totalTokens: Math.max(m.stats?.tokens ?? 0, workerEst.totalTokens),
@@ -721,9 +735,12 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
   );
 
   // 3. Determine model & contextWindow
-  let provider = liveHandle?.session?.model?.provider ?? projection?.model?.provider ?? "";
-  let modelId = liveHandle?.session?.model?.id ?? projection?.model?.modelId ?? "";
-  let contextWindow = liveHandle?.session?.model?.contextWindow ?? 0;
+  const liveModel = liveHandle?.session?.model;
+  const selectedModel = liveModel?.provider === "unknown" ? undefined : liveModel;
+  const liveUsage = selectedModel ? liveHandle?.session?.getContextUsage?.() : undefined;
+  const modelCatalog = liveHandle?.session?.modelRuntime ?? options.modelCatalog;
+  let provider = selectedModel?.provider ?? projection?.model?.provider ?? "";
+  let modelId = selectedModel?.id ?? projection?.model?.modelId ?? "";
 
   if (!provider || !modelId) {
     for (let i = branchEntries.length - 1; i >= 0; i--) {
@@ -751,10 +768,16 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
       modelId = runMetrics.model;
     }
   }
-  if (!contextWindow) {
+  if (!modelId) {
     const lastLedgerTurn = ledgerTurnMetrics.at(-1);
-    contextWindow = lastLedgerTurn?.contextWindow || inferContextWindow(provider, modelId);
+    provider = lastLedgerTurn?.provider ?? "";
+    modelId = lastLedgerTurn?.model ?? "";
   }
+  const recordedWindow = [...ledgerTurnMetrics].reverse().find(
+    (turn) => turn.provider === provider && turn.model === modelId && (turn.contextWindow ?? 0) > 0,
+  )?.contextWindow;
+  const contextWindow = liveUsage?.contextWindow || selectedModel?.contextWindow
+    || historicalContextWindow(modelCatalog, provider, modelId, recordedWindow);
   const modelInfo: ContextModelInfo = {
     provider: provider || "unknown",
     modelId: modelId || "unknown",
@@ -1251,7 +1274,7 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
   if (lastUsageEntryIndex >= 0) {
     for (let i = lastUsageEntryIndex + 1; i < branchEntries.length; i++) {
       const e = branchEntries[i];
-      if (e.type === "context_edit" || e.type === "compaction") {
+      if (e.type === "context_edit" || e.type === "compaction" || e.type === "model_change") {
         hasMutationAfterLastUsage = true;
         break;
       }
@@ -1260,28 +1283,20 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
 
   let anchorTokens: number | null = null;
   if (!hasMutationAfterLastUsage) {
-    const liveContextUsage = liveHandle?.session?.getContextUsage?.();
     if (
-      liveContextUsage &&
-      typeof liveContextUsage.tokens === "number" &&
-      liveContextUsage.tokens > 0 &&
+      typeof liveUsage?.tokens === "number" &&
+      liveUsage.tokens > 0 &&
       lastUsageAnchorTokens === null
     ) {
-      anchorTokens = liveContextUsage.tokens;
+      anchorTokens = liveUsage.tokens;
     } else if (lastUsageAnchorTokens !== null && lastUsageAnchorTokens > 0) {
       anchorTokens = lastUsageAnchorTokens + trailingTokensAfterLastUsage;
-    } else if (
-      liveContextUsage &&
-      typeof liveContextUsage.tokens === "number" &&
-      liveContextUsage.tokens > 0
-    ) {
-      anchorTokens = liveContextUsage.tokens;
     }
   }
 
   const normalized = normalizeCompositionToAnchor(rawCategories, anchorTokens, contextWindow);
   const occupancyTokens = normalized.totalTokens;
-  const occupancyPercent = contextWindow > 0 ? round2((occupancyTokens / contextWindow) * 100) : 0;
+  const occupancyPercent = contextOccupancyPercent(occupancyTokens, contextWindow);
 
   // 9. Walk full branchEntries to compute turns, totals, strips, topTools, and lifecycle events
   const toolTimingByCallId = new Map<string, Extract<ContextLedgerRecord, { type: "tool_timing" }>>();
@@ -1672,6 +1687,11 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
       const promptTok = inTok + crTok + cwTok;
       const turnContextTokens =
         promptTok > 0 ? promptTok : estimateContentTokens(am.content).tokens;
+      const recordedTurnWindow = ledgerTurn?.provider === am.provider && ledgerTurn?.model === am.model
+        ? ledgerTurn.contextWindow
+        : undefined;
+      const turnContextWindow = historicalContextWindow(modelCatalog, am.provider, am.model, recordedTurnWindow)
+        || (am.provider === provider && am.model === modelId ? contextWindow : 0);
       const turnCacheHitRate = promptTok > 0 ? round4(crTok / promptTok) : 0;
 
       turns.push({
@@ -1685,7 +1705,8 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
         reasoningTokens: thinkingTok,
         answerTokens: answerTok,
         contextTokens: turnContextTokens,
-        occupancyPercent: contextWindow > 0 ? round2((turnContextTokens / contextWindow) * 100) : 0,
+        contextWindow: turnContextWindow,
+        occupancyPercent: contextOccupancyPercent(turnContextTokens, turnContextWindow),
         estimatedCostUsd: round4(costUsd),
         cacheHitRate: turnCacheHitRate,
         reasoningMs,
@@ -1827,6 +1848,7 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
     modelInfo,
     occupancyTokens,
     totals,
+    modelCatalog,
   );
 
   // 13. Sort lifecycle events chronologically

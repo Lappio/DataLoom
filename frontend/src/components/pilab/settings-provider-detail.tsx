@@ -26,6 +26,7 @@ export interface ProviderSavePayload {
   modelId?: string;
   baseUrl?: string;
   apiProtocol?: string;
+  contextWindow?: number;
   setAsDefault?: boolean;
 }
 
@@ -76,6 +77,8 @@ export function SettingsProviderDetail({
   const [customModelId, setCustomModelId] = useState(
     defaultModelId || provider?.models[0]?.id || ""
   );
+  const [customContextWindow, setCustomContextWindow] = useState("");
+  const configuredContextWindow = provider?.models.find((model) => model.id === customModelId.trim())?.contextWindow;
   const [selectedModel, setSelectedModel] = useState(
     defaultModelId || provider?.models[0]?.id || ""
   );
@@ -127,6 +130,7 @@ export function SettingsProviderDetail({
         baseUrl: url,
         apiProtocol,
         modelId: mid,
+        ...(customContextWindow.trim() ? { contextWindow: Number(customContextWindow) } : {}),
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         setAsDefault: true,
       });
@@ -316,6 +320,18 @@ export function SettingsProviderDetail({
                 </div>
               )}
             </div>
+            <label className="block space-y-1.5 text-[11px] font-medium text-muted-foreground">
+              <span>上下文窗口（tokens）</span>
+              <Input
+                type="number"
+                min={1}
+                step={1}
+                value={customContextWindow}
+                onChange={(e) => setCustomContextWindow(e.target.value)}
+                placeholder={String(configuredContextWindow ?? 128_000)}
+                className="h-8 font-mono text-xs"
+              />
+            </label>
           </div>
         )}
 

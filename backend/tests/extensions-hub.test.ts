@@ -38,7 +38,7 @@ test("PluginRegistry persists built-in overrides, sidebar preferences, local plu
   assert.ok(ctxPlugin);
   assert.ok(swarmPlugin);
   assert.equal(ctxPlugin.name, "上下文洞察");
-  assert.equal(ctxPlugin.subtitle, "dsh-context");
+  assert.equal(ctxPlugin.subtitle, undefined);
   assert.equal(ctxPlugin.supportsSidebarPin, true);
   assert.equal(ctxPlugin.showInSidebar, true);
   assert.equal(ctxPlugin.icon, "context-insights");

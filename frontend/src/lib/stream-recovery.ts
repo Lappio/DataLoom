@@ -77,6 +77,6 @@ export function finalizeAssistantMessageOnStreamError(
     isStreaming: false,
     isReasoningStreaming: false,
     toolCalls,
-    content: `无法连接 PiLab 后端服务（\`${BACKEND_URL}\`）。\n\n请先运行 \`npm --prefix backend run dev\` 启动后端 SSE 服务（Python 计算底座会在首次执行代码时自动懒加载）。\n\n> 错误详情：${err instanceof Error ? err.message : String(err)}`,
+    content: `无法连接 DataLoom 后端服务（\`${BACKEND_URL}\`）。\n\n请先运行 \`dataloom web\` 启动工作台（Python 计算底座会在首次执行代码时自动懒加载）。\n\n> 错误详情：${err instanceof Error ? err.message : String(err)}`,
   };
 }

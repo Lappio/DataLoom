@@ -40,6 +40,7 @@ import {
   filterBrowserItems,
   filterLifecycleEvents,
   formatBytes,
+  formatContextWindow,
   formatCostUsd,
   formatDurationMs,
   formatOccupancyPercent,
@@ -424,7 +425,7 @@ export function ContextSessionPanel({
               </span>
               <span className="text-muted-foreground">
                 {formatTokens(occupancy?.tokens)} /{" "}
-                {formatTokens(occupancy?.contextWindow)}
+                {formatContextWindow(occupancy?.contextWindow)}
               </span>
             </div>
 
@@ -746,7 +747,6 @@ export function ContextSessionPanel({
                   </div>
                   <EvolutionTimelineChart
                     turns={snapshot.turns}
-                    contextWindow={snapshot.occupancy.contextWindow}
                     selectedTurnIndex={pinnedTurn}
                     onSelectTurn={setPinnedTurn}
                   />
@@ -1421,7 +1421,7 @@ export function ContextSessionPanel({
                         const mToneCls = occupancyToneClasses(mTone);
                         const mPct = Math.max(
                           0,
-                          Math.min(100, member.occupancyPercent)
+                          Math.min(100, member.occupancyPercent ?? 0)
                         );
                         return (
                           <div
@@ -1467,7 +1467,7 @@ export function ContextSessionPanel({
                                   member.occupancyPercent
                                 )}{" "}
                                 ({formatTokens(member.occupancyTokens)}/
-                                {formatTokens(member.contextWindow)})
+                                {formatContextWindow(member.contextWindow)})
                               </span>
                             </div>
 

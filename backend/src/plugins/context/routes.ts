@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import type { DataScienceAgentHandle } from "../../agent.js";
 import { validateSessionId } from "../../config.js";
 import type { WebSessions } from "../../core/web-sessions.js";
+import { createNativeModelRuntime } from "../../core/model-service.js";
 import type { SwarmSnapshot } from "../../swarm/types.js";
 import {
   analyzeQuickContext,
@@ -74,6 +76,7 @@ export async function handleContextRoutes(
 ): Promise<boolean> {
   const pathname = url.pathname;
   const method = req.method ?? "GET";
+  const loadModelCatalog = () => createNativeModelRuntime(path.join(deps.pilabHomeDir, "agent"));
 
   // 1. Global Context Insights dashboard
   if (method === "GET" && pathname === "/api/context/insights") {
@@ -92,6 +95,7 @@ export async function handleContextRoutes(
       getActiveSessionHandle: deps.getActiveSessionHandle,
       getSwarmSnapshot: deps.getSwarmSnapshot,
       hasSessionSwarm: deps.hasSessionSwarm,
+      modelCatalog: await loadModelCatalog(),
     });
     deps.sendJson(res, 200, dashboard);
     return true;
@@ -102,6 +106,7 @@ export async function handleContextRoutes(
   if (method === "GET" && quickMatch) {
     const sessionId = validateSessionId(decodeURIComponent(quickMatch[1]));
     const explicitWorkspace = url.searchParams.get("workspaceDir") ?? undefined;
+    const modelCatalog = await loadModelCatalog();
     const liveHandle = deps.getActiveSessionHandle(sessionId) ?? null;
     const dirs = deps.resolveSessionDirs(sessionId, explicitWorkspace);
     const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
@@ -114,6 +119,7 @@ export async function handleContextRoutes(
       history: deps.history,
       liveHandle,
       swarmSnapshot,
+      modelCatalog,
     });
     deps.sendJson(res, 200, snapshot);
     return true;
@@ -124,6 +130,7 @@ export async function handleContextRoutes(
   if (method === "GET" && fullMatch) {
     const sessionId = validateSessionId(decodeURIComponent(fullMatch[1]));
     const explicitWorkspace = url.searchParams.get("workspaceDir") ?? undefined;
+    const modelCatalog = await loadModelCatalog();
     const liveHandle = deps.getActiveSessionHandle(sessionId) ?? null;
     const dirs = deps.resolveSessionDirs(sessionId, explicitWorkspace);
     const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
@@ -136,6 +143,7 @@ export async function handleContextRoutes(
       history: deps.history,
       liveHandle,
       swarmSnapshot,
+      modelCatalog,
     });
     deps.sendJson(res, 200, snapshot);
     return true;
@@ -264,6 +272,7 @@ export async function handleContextRoutes(
         swarmSnapshot,
         entryId: trimmedEntryId,
         replacementText: body.replacementText,
+        modelCatalog: await loadModelCatalog(),
       });
     };
 

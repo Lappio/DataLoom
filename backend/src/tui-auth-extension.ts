@@ -38,6 +38,7 @@ export interface SaveProviderConfigInput {
   modelId?: string;
   baseUrl?: string;
   apiProtocol?: string;
+  contextWindow?: number;
   setAsDefault?: boolean;
   thinkingLevel?: ThinkingLevelOption;
 }
@@ -53,6 +54,7 @@ export function upsertCustomModelInModelsJson(
     modelId: string;
     apiKey?: string;
     apiProtocol?: string;
+    contextWindow?: number;
     reasoning?: boolean;
   },
 ): void {
@@ -76,6 +78,12 @@ export function upsertCustomModelInModelsJson(
     : [];
 
   const api = input.apiProtocol || existingProvider.api || "openai-completions";
+  const idx = existingModels.findIndex((m) => m.id === input.modelId);
+  const existingModel = existingModels[idx];
+  const previousWindow = existingModel?.contextWindow;
+  const contextWindow = input.contextWindow
+    ?? (typeof previousWindow === "number" ? previousWindow : 128_000);
+  const previousMaxTokens = existingModel?.maxTokens;
   const modelEntry = {
     id: input.modelId,
     name: input.modelId,
@@ -84,11 +92,10 @@ export function upsertCustomModelInModelsJson(
     reasoning: Boolean(input.reasoning),
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
-    maxTokens: 8_192,
+    contextWindow,
+    maxTokens: Math.min(typeof previousMaxTokens === "number" ? previousMaxTokens : 8_192, contextWindow),
   };
 
-  const idx = existingModels.findIndex((m) => m.id === input.modelId);
   if (idx >= 0) {
     existingModels[idx] = { ...existingModels[idx], ...modelEntry };
   } else {
@@ -134,6 +141,7 @@ export async function saveProviderCredentialNative(
       modelId,
       apiKey,
       apiProtocol: input.apiProtocol,
+      contextWindow: input.contextWindow ?? modelRuntime.getModel(providerId, modelId)?.contextWindow,
       reasoning: (input.thinkingLevel ?? "off") !== "off",
     });
     await modelRuntime.refresh();
