@@ -110,6 +110,30 @@ export interface GeneratedFileRecord {
   previewUrl?: string;
 }
 
+export interface RetryAttachmentRecord {
+  id: string;
+  file: File;
+  uploadedFilename?: string;
+  uploadedSessionId?: string;
+  conflictPolicy?: "reject" | "rename" | "overwrite";
+  resolution?: "created" | "renamed" | "overwritten";
+}
+
+export interface RetryMessagePayload {
+  /** Original trimmed user prompt text before attachment header expansion. */
+  trimmedDraft: string;
+  /** Exact prompt sent to the backend chat endpoint. */
+  finalPrompt: string;
+  /** Uploaded filenames attached to this message. */
+  uploadedNames: string[];
+  /** Preserved File references & upload metadata in case retry needs re-upload. */
+  files: RetryAttachmentRecord[];
+  /** Whether this turn requested Swarm mode. */
+  isSwarmCommand?: boolean;
+}
+
+export type ChatMessageSendStatus = "failed" | "retrying";
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -123,6 +147,9 @@ export interface ChatMessage {
   generatedFiles?: GeneratedFileRecord[];
   createdAt: string;
   isStreaming?: boolean;
+  sendStatus?: ChatMessageSendStatus;
+  sendError?: string;
+  retryPayload?: RetryMessagePayload;
 }
 
 export interface SessionRecord {

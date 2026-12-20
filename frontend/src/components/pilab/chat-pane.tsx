@@ -91,6 +91,7 @@ interface ChatPaneProps {
     conflictOverride?: UploadConflictPolicy
   ) => void;
   onSend: () => void;
+  onRetryMessage?: (messageId: string) => void;
   onStop: () => void;
   onExpandSidebar: () => void;
   onToggleInspector: () => void;
@@ -278,6 +279,7 @@ export function ChatPane({
   onRemovePendingFile,
   onRetryPendingFile,
   onSend,
+  onRetryMessage,
   onStop,
   onExpandSidebar,
   onToggleInspector,
@@ -586,22 +588,73 @@ export function ChatPane({
             {session.messages.map((msg) => (
               <Message key={msg.id} from={msg.role}>
                 {msg.role === "user" ? (
-                  <MessageContent className="rounded-2xl border border-border/70 bg-secondary/90 px-4 py-3 text-sm leading-relaxed">
-                    {msg.attachments && msg.attachments.length > 0 && (
-                      <div className="mb-1.5 flex flex-wrap gap-1.5">
-                        {msg.attachments.map((name, idx) => (
-                          <span
-                            key={`${name}-${idx}`}
-                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-0.5 font-mono text-[11px] text-foreground/85"
+                  <div className="ml-auto flex max-w-full flex-col items-end gap-1.5">
+                    <MessageContent
+                      data-testid="user-message"
+                      data-send-status={msg.sendStatus ?? "sent"}
+                      className={cn(
+                        "rounded-2xl border px-4 py-3 text-sm leading-relaxed",
+                        msg.sendStatus === "failed"
+                          ? "border-destructive/50 bg-destructive/10 group-[.is-user]:bg-destructive/10"
+                          : msg.sendStatus === "retrying"
+                            ? "border-brand/45 bg-secondary/80 group-[.is-user]:bg-secondary/80 opacity-85"
+                            : "border-border/70 bg-secondary/90"
+                      )}
+                    >
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <div className="mb-1.5 flex flex-wrap gap-1.5">
+                          {msg.attachments.map((name, idx) => (
+                            <span
+                              key={`${name}-${idx}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-0.5 font-mono text-[11px] text-foreground/85"
+                            >
+                              <FileSpreadsheet className="size-3 text-brand" />
+                              {name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <p className="whitespace-pre-wrap">{msg.content}</p>
+                    </MessageContent>
+
+                    {msg.sendStatus === "failed" && (
+                      <div
+                        role="alert"
+                        data-testid="failed-message-status"
+                        className="flex max-w-full flex-wrap items-center justify-end gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-1.5 break-words">
+                          <AlertCircle className="size-3.5 shrink-0" />
+                          <span>{msg.sendError || "发送失败，请重试。"}</span>
+                        </span>
+                        {onRetryMessage && msg.retryPayload && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid="retry-message-button"
+                            disabled={isStreaming || session.deletion === "pending"}
+                            onClick={() => onRetryMessage(msg.id)}
+                            className="h-6 shrink-0 gap-1 rounded-md border-destructive/40 bg-background/90 px-2 text-[11px] text-foreground hover:bg-background"
                           >
-                            <FileSpreadsheet className="size-3 text-brand" />
-                            {name}
-                          </span>
-                        ))}
+                            <RotateCw className="size-3" />
+                            重试
+                          </Button>
+                        )}
                       </div>
                     )}
-                    <p className="whitespace-pre-wrap">{msg.content}</p>
-                  </MessageContent>
+
+                    {msg.sendStatus === "retrying" && (
+                      <div
+                        role="status"
+                        data-testid="retrying-message-status"
+                        className="inline-flex items-center gap-1.5 px-1 text-xs text-muted-foreground"
+                      >
+                        <Loader2 className="size-3.5 animate-spin text-brand" />
+                        <span>正在重新发送…</span>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <div className="flex w-full flex-col gap-3">
                     {msg.reasoning && (

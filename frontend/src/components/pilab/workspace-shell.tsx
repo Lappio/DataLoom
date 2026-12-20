@@ -33,11 +33,24 @@ import {
   isEmptyFileAttachment,
   reconcilePendingAttachmentsAfterUpload,
   resolvePostSendDraft,
-  snapshotDraftFiles,
   uploadPendingAttachmentsForSend,
   uploadSinglePendingAttachment,
   type PendingAttachment,
 } from "@/lib/pending-uploads";
+import {
+  applyDraftSessionTransition,
+  planDraftSwitch,
+} from "@/lib/draft-sessions";
+import {
+  attachAssistantForRetry,
+  clearMessageRetryState,
+  formatChatSendError,
+  markMessageRetrying,
+  markPreStreamSendFailed,
+  markRetryFailedBeforeStream,
+  prepareRetryAttachments,
+  toRetryAttachmentRecords,
+} from "@/lib/failed-send";
 import { finalizeAssistantMessageOnStreamError } from "@/lib/stream-recovery";
 import {
   applyCoordinatorTurnToMessages,
@@ -52,6 +65,7 @@ import type {
   GeneratedFileRecord,
   Profile,
   ProvidersStateResponse,
+  RetryMessagePayload,
   SessionRecord,
   SwarmSummary,
 } from "@/lib/types";
@@ -871,28 +885,29 @@ export function PiLabWorkspace() {
       return;
     }
     abortAllPendingUploads();
-    if (!discard && (draftRef.current || pendingFilesRef.current.length)) {
-      const key = current ?? `web_${nanoid()}`;
-      if (!current) {
-        const entry: SessionRecord = {
-          ...createEmptySessionPlaceholder(defaultMode), id: key, localDraft: true, temporary: true,
-          title: draftRef.current.trim().split(/\r?\n/)[0] || pendingFilesRef.current[0]?.file.name || "临时草稿",
-          updatedAt: nowTimeStr(),
-        };
-        setSessions(prev => [entry, ...prev]);
-      }
-      drafts.current.set(key, {
-        text: draftRef.current,
-        files: snapshotDraftFiles(pendingFilesRef.current),
-      });
-    } else if (current) {
-      drafts.current.delete(current);
-      setSessions(prev => prev.filter(s => !(s.id === current && s.localDraft)));
+    const { sessionAction, restoredText, restoredFiles } = planDraftSwitch({
+      currentSessionId: current,
+      targetSessionId: id,
+      discard,
+      draftText: draftRef.current,
+      pendingFiles: pendingFilesRef.current,
+      drafts: drafts.current,
+      nowTime: nowTimeStr(),
+      createLocalDraftSession: (key, title, updatedAt) => ({
+        ...createEmptySessionPlaceholder(defaultMode),
+        id: key,
+        localDraft: true,
+        temporary: true,
+        title,
+        updatedAt,
+      }),
+      generateDraftId: () => `web_${nanoid()}`,
+    });
+    if (sessionAction.type !== "none") {
+      setSessions((prev) => applyDraftSessionTransition(prev, sessionAction));
     }
-    const restored = id ? drafts.current.get(id) : undefined;
-    if (id) drafts.current.delete(id);
-    changeDraft(restored?.text ?? "");
-    applyPendingFilesUpdate(() => restored?.files ?? []);
+    changeDraft(restoredText);
+    applyPendingFilesUpdate(() => restoredFiles);
     activeSessionIdRef.current = id;
     setActiveSessionId(id);
     setSessionError(null);
@@ -1141,6 +1156,289 @@ export function PiLabWorkspace() {
     ]
   );
 
+  const runChatStreamTurn = useCallback(
+    async (params: {
+      targetSession: SessionRecord;
+      userMsgId: string;
+      asstId: string;
+      retryPayload: RetryMessagePayload;
+      controller: AbortController;
+    }) => {
+      const { targetSession, userMsgId, asstId, retryPayload, controller } = params;
+      const sid = targetSession.id;
+      const reasoningStartRef = { ts: 0 };
+      let receivedTerminal = false;
+      let receivedEvent = false;
+
+      try {
+        const { provider, model } = selectedModelRef.current;
+        await streamSessionChat(
+          {
+            sessionId: sid,
+            prompt: retryPayload.finalPrompt,
+            workspaceDir: targetSession.workspaceDir.startsWith("workspace/")
+              ? undefined
+              : targetSession.workspaceDir,
+            ...(provider && model ? { provider, model } : {}),
+            ...capabilities(targetSession.mode),
+            ...(retryPayload.isSwarmCommand ? { swarm: true } : {}),
+            signal: controller.signal,
+          },
+          (ev) => {
+            const isFirstEvent = !receivedEvent;
+            receivedEvent = true;
+            if (isFirstEvent) {
+              updateSession(sid, (prev) => ({
+                ...prev,
+                messages: clearMessageRetryState(prev.messages, userMsgId),
+              }));
+            }
+            if (ev.type === "session_title") {
+              updateSession(sid, prev => ({ ...prev, title: ev.title }));
+            } else if (ev.type === "swarm_activated") {
+              swarm.hydrateFromActivated(ev.snapshot);
+              updateSession(sid, (prev) => ({
+                ...prev,
+                hasSwarm: true,
+                swarmSummary: deriveSwarmSummary(ev.snapshot),
+              }));
+              if (activeSessionIdRef.current === sid) {
+                setRightPaneMode("swarm");
+                setInspectorOpen(true);
+              }
+            } else if (ev.type === "thinking_delta") {
+              if (!reasoningStartRef.ts) reasoningStartRef.ts = Date.now();
+              updateSession(sid, (prev) => ({
+                ...prev,
+                messages: prev.messages.map((m) =>
+                  m.id === asstId
+                    ? {
+                        ...m,
+                        reasoning: (m.reasoning ?? "") + ev.delta,
+                        isReasoningStreaming: true,
+                      }
+                    : m
+                ),
+              }));
+            } else if (ev.type === "text_delta") {
+              const elapsedSec = reasoningStartRef.ts
+                ? Math.max(1, Math.round((Date.now() - reasoningStartRef.ts) / 1000))
+                : undefined;
+              updateSession(sid, (prev) => ({
+                ...prev,
+                messages: prev.messages.map((m) =>
+                  m.id === asstId
+                    ? {
+                        ...m,
+                        content: m.content + ev.delta,
+                        isReasoningStreaming: false,
+                        ...(elapsedSec && !m.reasoningDurationSec
+                          ? { reasoningDurationSec: elapsedSec }
+                          : {}),
+                      }
+                    : m
+                ),
+              }));
+            } else if (ev.type === "tool_start") {
+              updateSession(sid, (prev) => ({
+                ...prev,
+                messages: prev.messages.map((m) =>
+                  m.id === asstId
+                    ? {
+                        ...m,
+                        isReasoningStreaming: false,
+                        toolCalls: [
+                          ...(m.toolCalls ?? []),
+                          {
+                            id: ev.toolCallId,
+                            name: ev.toolName,
+                            args: (ev.args as Record<string, unknown>) ?? {},
+                            state: "input-available",
+                          },
+                        ],
+                      }
+                    : m
+                ),
+              }));
+            } else if (ev.type === "tool_end") {
+              updateSession(sid, (prev) => {
+                let extracted: GeneratedFileRecord[] = [];
+                const nextMessages: ChatMessage[] = prev.messages.map((m) => {
+                  if (m.id !== asstId) return m;
+                  const matchedTc = (m.toolCalls ?? []).find(
+                    (tc) => tc.id === ev.toolCallId
+                  );
+                  if (!ev.isError) {
+                    extracted = extractGeneratedFilesFromToolCall(
+                      ev.toolName,
+                      matchedTc?.args,
+                      ev.details,
+                      prev.workspaceDir
+                    );
+                  }
+                  return {
+                    ...m,
+                    toolCalls: (m.toolCalls ?? []).map((tc) =>
+                      tc.id === ev.toolCallId
+                        ? {
+                            ...tc,
+                            state: ev.isError
+                              ? ("output-error" as const)
+                              : ("output-available" as const),
+                            outputText: ev.isError ? undefined : ev.text,
+                            errorText: ev.isError ? ev.text : undefined,
+                            details: ev.details,
+                          }
+                        : tc
+                    ),
+                    ...(extracted.length > 0
+                      ? {
+                          generatedFiles: mergeGeneratedFiles(
+                            m.generatedFiles ?? [],
+                            extracted
+                          ),
+                        }
+                      : {}),
+                  };
+                });
+                return {
+                  ...prev,
+                  messages: nextMessages,
+                  agentFiles:
+                    extracted.length > 0
+                      ? mergeGeneratedFiles(prev.agentFiles, extracted)
+                      : prev.agentFiles,
+                };
+              });
+            } else if (ev.type === "plan_update") {
+              updateSession(sid, (prev) => ({ ...prev, plan: ev.plan }));
+            } else if (ev.type === "artifact_registered") {
+              updateSession(sid, (prev) => {
+                const prevArtifactPaths = new Set(
+                  prev.artifacts.map((a) => normalizeRelativePath(a.path))
+                );
+                const allGenerated = ev.artifacts.map(artifactToGeneratedFile);
+                const singleGenerated = artifactToGeneratedFile(ev.artifact);
+                const diffGenerated = allGenerated.filter(
+                  (f) => !prevArtifactPaths.has(f.path)
+                );
+                const turnGenerated = mergeGeneratedFiles(
+                  [singleGenerated],
+                  diffGenerated
+                );
+
+                return {
+                  ...prev,
+                  artifacts: ev.artifacts,
+                  agentFiles: mergeGeneratedFiles(prev.agentFiles, allGenerated),
+                  messages: prev.messages.map((m) =>
+                    m.id === asstId
+                      ? {
+                          ...m,
+                          generatedFiles: mergeGeneratedFiles(
+                            m.generatedFiles ?? [],
+                            turnGenerated
+                          ),
+                        }
+                      : m
+                  ),
+                };
+              });
+            } else if (ev.type === "metrics") {
+              updateSession(sid, (prev) => ({
+                ...prev,
+                metrics: ev.metrics,
+              }));
+            } else if (ev.type === "done") {
+              receivedTerminal = true;
+              updateSession(sid, (prev) => ({
+                ...prev,
+                metrics: ev.metrics,
+                messages: prev.messages.map((m) =>
+                  m.id === asstId
+                    ? {
+                        ...m,
+                        isStreaming: false,
+                        isReasoningStreaming: false,
+                        content:
+                          !m.content && ev.finalText ? ev.finalText : m.content,
+                      }
+                    : m
+                ),
+              }));
+            } else if (ev.type === "error") {
+              receivedTerminal = true;
+              updateSession(sid, (prev) => ({
+                ...prev,
+                messages: prev.messages.map((m) =>
+                  m.id === asstId
+                    ? {
+                        ...m,
+                        isStreaming: false,
+                        isReasoningStreaming: false,
+                        toolCalls: m.toolCalls?.map(tc => tc.state === "input-available"
+                          ? { ...tc, state: "output-error", errorText: ev.message } : tc),
+                        content:
+                          (m.content ? `${m.content}\n\n` : "") +
+                          `> **运行出错**：${ev.message}`,
+                      }
+                    : m
+                ),
+              }));
+            }
+          }
+        );
+
+        if (controller.signal.aborted) {
+          if (!receivedTerminal) {
+            updateSession(sid, (prev) => ({
+              ...prev,
+              messages: clearMessageRetryState(prev.messages, userMsgId).map((m) =>
+                m.id === asstId
+                  ? finalizeAssistantMessageOnStreamError(m, null, true)
+                  : m
+              ),
+            }));
+          }
+          return;
+        }
+        void refreshSessionWorkspaceState(
+          sid,
+          targetSession.workspaceDir.startsWith("workspace/")
+            ? undefined
+            : targetSession.workspaceDir,
+          false,
+          asstId
+        );
+      } catch (err) {
+        const isAbort = controller.signal.aborted;
+        if (!receivedEvent && !isAbort) {
+          updateSession(sid, (prev) => ({
+            ...prev,
+            messages: markPreStreamSendFailed(prev.messages, {
+              userMessageId: userMsgId,
+              assistantMessageId: asstId,
+              errorMessage: formatChatSendError(err),
+              retryPayload,
+            }),
+          }));
+          return;
+        }
+        updateSession(sid, (prev) => ({
+          ...prev,
+          messages: clearMessageRetryState(prev.messages, userMsgId).map((m) =>
+            m.id === asstId
+              ? finalizeAssistantMessageOnStreamError(m, err, isAbort)
+              : m
+          ),
+        }));
+      } finally {
+        if (streams.current.get(sid) === controller) streams.current.delete(sid);
+      }
+    },
+    [refreshSessionWorkspaceState, swarm, updateSession]
+  );
+
   const handleSend = useCallback(async () => {
     setSessionError(null);
     const filesSnapshot = [...pendingFilesRef.current];
@@ -1180,6 +1478,7 @@ export function PiLabWorkspace() {
     // 1. Upload attached CSV/Excel files first without clearing draft or pendingFiles.
     let uploadedNames: string[] = [];
     let uploadedIds: string[] = [];
+    let sentFiles: PendingAttachment[] = [];
     if (filesSnapshot.length > 0) {
       const snapshotIds = new Set(filesSnapshot.map((item) => item.id));
       sendUploadControllerRef.current = {
@@ -1231,6 +1530,7 @@ export function PiLabWorkspace() {
 
       uploadedNames = reconciled.uploadedNames;
       uploadedIds = reconciled.uploadedIds;
+      sentFiles = reconciled.uploadedAttachments;
 
       if (!trimmed && uploadedNames.length === 0) {
         if (streams.current.get(sid) === controller) streams.current.delete(sid);
@@ -1245,7 +1545,6 @@ export function PiLabWorkspace() {
     // edits the user typed while session creation or file uploads were in flight.
     changeDraft(resolvePostSendDraft(draftRef.current, sentDraft));
     const uploadedIdSet = new Set(uploadedIds);
-    const sentFiles = pendingFilesRef.current.filter(item => uploadedIdSet.has(item.id));
     if (uploadedIds.length > 0) {
       applyPendingFilesUpdate((prev) =>
         prev.filter((item) => !uploadedIdSet.has(item.id))
@@ -1265,15 +1564,23 @@ export function PiLabWorkspace() {
       setInspectorOpen(true);
     }
 
+    const retryPayload: RetryMessagePayload = {
+      trimmedDraft: trimmed,
+      finalPrompt,
+      uploadedNames,
+      files: toRetryAttachmentRecords(sentFiles),
+      isSwarmCommand,
+    };
+
     const userMsg: ChatMessage = {
-      id: `u_${Date.now()}`,
+      id: `u_${Date.now()}_${nanoid(4)}`,
       role: "user",
       content: userContent,
       attachments,
       createdAt: nowTimeStr(),
     };
 
-    const asstId = `a_${Date.now() + 1}`;
+    const asstId = `a_${Date.now()}_${nanoid(4)}`;
     const asstMsg: ChatMessage = {
       id: asstId,
       role: "assistant",
@@ -1291,279 +1598,153 @@ export function PiLabWorkspace() {
       messages: [...prev.messages, userMsg, asstMsg],
     }));
 
-    const reasoningStartRef = { ts: 0 };
-    let receivedTerminal = false;
-    let receivedEvent = false;
-
-    try {
-      const { provider, model } = selectedModelRef.current;
-      await streamSessionChat(
-        {
-          sessionId: sid,
-          prompt: finalPrompt,
-          workspaceDir: targetSession.workspaceDir.startsWith("workspace/")
-            ? undefined
-            : targetSession.workspaceDir,
-          ...(provider && model ? { provider, model } : {}),
-          ...capabilities(targetSession.mode),
-          ...(isSwarmCommand ? { swarm: true } : {}),
-          signal: controller.signal,
-        },
-        (ev) => {
-          receivedEvent = true;
-          if (ev.type === "session_title") {
-            updateSession(sid, prev => ({ ...prev, title: ev.title }));
-          } else if (ev.type === "swarm_activated") {
-            swarm.hydrateFromActivated(ev.snapshot);
-            updateSession(sid, (prev) => ({
-              ...prev,
-              hasSwarm: true,
-              swarmSummary: deriveSwarmSummary(ev.snapshot),
-            }));
-            if (activeSessionIdRef.current === sid) {
-              setRightPaneMode("swarm");
-              setInspectorOpen(true);
-            }
-          } else if (ev.type === "thinking_delta") {
-            if (!reasoningStartRef.ts) reasoningStartRef.ts = Date.now();
-            updateSession(sid, (prev) => ({
-              ...prev,
-              messages: prev.messages.map((m) =>
-                m.id === asstId
-                  ? {
-                      ...m,
-                      reasoning: (m.reasoning ?? "") + ev.delta,
-                      isReasoningStreaming: true,
-                    }
-                  : m
-              ),
-            }));
-          } else if (ev.type === "text_delta") {
-            const elapsedSec = reasoningStartRef.ts
-              ? Math.max(1, Math.round((Date.now() - reasoningStartRef.ts) / 1000))
-              : undefined;
-            updateSession(sid, (prev) => ({
-              ...prev,
-              messages: prev.messages.map((m) =>
-                m.id === asstId
-                  ? {
-                      ...m,
-                      content: m.content + ev.delta,
-                      isReasoningStreaming: false,
-                      ...(elapsedSec && !m.reasoningDurationSec
-                        ? { reasoningDurationSec: elapsedSec }
-                        : {}),
-                    }
-                  : m
-              ),
-            }));
-          } else if (ev.type === "tool_start") {
-            updateSession(sid, (prev) => ({
-              ...prev,
-              messages: prev.messages.map((m) =>
-                m.id === asstId
-                  ? {
-                      ...m,
-                      isReasoningStreaming: false,
-                      toolCalls: [
-                        ...(m.toolCalls ?? []),
-                        {
-                          id: ev.toolCallId,
-                          name: ev.toolName,
-                          args: (ev.args as Record<string, unknown>) ?? {},
-                          state: "input-available",
-                        },
-                      ],
-                    }
-                  : m
-              ),
-            }));
-          } else if (ev.type === "tool_end") {
-            updateSession(sid, (prev) => {
-              let extracted: GeneratedFileRecord[] = [];
-              const nextMessages: ChatMessage[] = prev.messages.map((m) => {
-                if (m.id !== asstId) return m;
-                const matchedTc = (m.toolCalls ?? []).find(
-                  (tc) => tc.id === ev.toolCallId
-                );
-                if (!ev.isError) {
-                  extracted = extractGeneratedFilesFromToolCall(
-                    ev.toolName,
-                    matchedTc?.args,
-                    ev.details,
-                    prev.workspaceDir
-                  );
-                }
-                return {
-                  ...m,
-                  toolCalls: (m.toolCalls ?? []).map((tc) =>
-                    tc.id === ev.toolCallId
-                      ? {
-                          ...tc,
-                          state: ev.isError
-                            ? ("output-error" as const)
-                            : ("output-available" as const),
-                          outputText: ev.isError ? undefined : ev.text,
-                          errorText: ev.isError ? ev.text : undefined,
-                          details: ev.details,
-                        }
-                      : tc
-                  ),
-                  ...(extracted.length > 0
-                    ? {
-                        generatedFiles: mergeGeneratedFiles(
-                          m.generatedFiles ?? [],
-                          extracted
-                        ),
-                      }
-                    : {}),
-                };
-              });
-              return {
-                ...prev,
-                messages: nextMessages,
-                agentFiles:
-                  extracted.length > 0
-                    ? mergeGeneratedFiles(prev.agentFiles, extracted)
-                    : prev.agentFiles,
-              };
-            });
-          } else if (ev.type === "plan_update") {
-            updateSession(sid, (prev) => ({ ...prev, plan: ev.plan }));
-          } else if (ev.type === "artifact_registered") {
-            updateSession(sid, (prev) => {
-              const prevArtifactPaths = new Set(
-                prev.artifacts.map((a) => normalizeRelativePath(a.path))
-              );
-              const allGenerated = ev.artifacts.map(artifactToGeneratedFile);
-              const singleGenerated = artifactToGeneratedFile(ev.artifact);
-              const diffGenerated = allGenerated.filter(
-                (f) => !prevArtifactPaths.has(f.path)
-              );
-              const turnGenerated = mergeGeneratedFiles(
-                [singleGenerated],
-                diffGenerated
-              );
-
-              return {
-                ...prev,
-                artifacts: ev.artifacts,
-                agentFiles: mergeGeneratedFiles(prev.agentFiles, allGenerated),
-                messages: prev.messages.map((m) =>
-                  m.id === asstId
-                    ? {
-                        ...m,
-                        generatedFiles: mergeGeneratedFiles(
-                          m.generatedFiles ?? [],
-                          turnGenerated
-                        ),
-                      }
-                    : m
-                ),
-              };
-            });
-          } else if (ev.type === "metrics") {
-            updateSession(sid, (prev) => ({
-              ...prev,
-              metrics: ev.metrics,
-            }));
-          } else if (ev.type === "done") {
-            receivedTerminal = true;
-            updateSession(sid, (prev) => ({
-              ...prev,
-              metrics: ev.metrics,
-              messages: prev.messages.map((m) =>
-                m.id === asstId
-                  ? {
-                      ...m,
-                      isStreaming: false,
-                      isReasoningStreaming: false,
-                      content:
-                        !m.content && ev.finalText ? ev.finalText : m.content,
-                    }
-                  : m
-              ),
-            }));
-          } else if (ev.type === "error") {
-            receivedTerminal = true;
-            updateSession(sid, (prev) => ({
-              ...prev,
-              messages: prev.messages.map((m) =>
-                m.id === asstId
-                  ? {
-                      ...m,
-                      isStreaming: false,
-                      isReasoningStreaming: false,
-                      toolCalls: m.toolCalls?.map(tc => tc.state === "input-available"
-                        ? { ...tc, state: "output-error", errorText: ev.message } : tc),
-                      content:
-                        (m.content ? `${m.content}\n\n` : "") +
-                        `> **运行出错**：${ev.message}`,
-                    }
-                  : m
-              ),
-            }));
-          }
-        }
-      );
-
-      if (controller.signal.aborted) {
-        if (!receivedTerminal) {
-          updateSession(sid, (prev) => ({
-            ...prev,
-            messages: prev.messages.map((m) =>
-              m.id === asstId
-                ? finalizeAssistantMessageOnStreamError(m, null, true)
-                : m
-            ),
-          }));
-        }
-        return;
-      }
-      void refreshSessionWorkspaceState(
-        sid,
-        targetSession.workspaceDir.startsWith("workspace/")
-          ? undefined
-          : targetSession.workspaceDir,
-        false,
-        asstId
-      );
-    } catch (err) {
-      const isAbort = controller.signal.aborted;
-      if (!receivedEvent && !isAbort && activeSessionIdRef.current === sid) {
-        if (!draftRef.current) changeDraft(sentDraft);
-        if (sentFiles.length) applyPendingFilesUpdate(prev => [...sentFiles, ...prev]);
-        setSessionError(err instanceof TypeError
-          ? "无法连接 PiLab 后端，请检查服务后重试。"
-          : err instanceof Error ? err.message : "发送失败，请重试。");
-        updateSession(sid, prev => ({
-          ...prev,
-          messages: prev.messages.filter(m => m.id !== asstId && m.id !== userMsg.id),
-        }));
-        return;
-      }
-      updateSession(sid, (prev) => ({
-        ...prev,
-        messages: prev.messages.map((m) =>
-          m.id === asstId
-            ? finalizeAssistantMessageOnStreamError(m, err, isAbort)
-            : m
-        ),
-      }));
-    } finally {
-      if (streams.current.get(sid) === controller) streams.current.delete(sid);
-    }
+    await runChatStreamTurn({
+      targetSession,
+      userMsgId: userMsg.id,
+      asstId,
+      retryPayload,
+      controller,
+    });
   }, [
     activeSession,
     applyPendingFilesUpdate,
     draft,
     changeDraft,
     ensureTargetSession,
-    refreshSessionWorkspaceState,
-    swarm,
+    runChatStreamTurn,
     updatePendingAttachment,
     updateSession,
   ]);
+
+  const handleRetryMessage = useCallback(
+    async (messageId: string) => {
+      const targetSession = sessionsRef.current.find(
+        (s) => s.id === activeSessionIdRef.current
+      );
+      if (
+        !targetSession ||
+        targetSession.localDraft ||
+        targetSession.deletion === "pending" ||
+        creatingSessionRef.current ||
+        streams.current.has(targetSession.id)
+      ) {
+        return;
+      }
+
+      const failedMsg = targetSession.messages.find(
+        (m) =>
+          m.id === messageId &&
+          m.role === "user" &&
+          m.sendStatus === "failed" &&
+          Boolean(m.retryPayload)
+      );
+      if (!failedMsg || !failedMsg.retryPayload) return;
+
+      const sid = targetSession.id;
+      const initialRetryPayload = failedMsg.retryPayload;
+      const controller = new AbortController();
+      streams.current.set(sid, controller);
+
+      const effectiveWorkspaceDir = targetSession.workspaceDir.startsWith(
+        "workspace/"
+      )
+        ? undefined
+        : targetSession.workspaceDir;
+
+      updateSession(sid, (prev) => ({
+        ...prev,
+        messages: markMessageRetrying(prev.messages, messageId),
+      }));
+
+      const prepared = await prepareRetryAttachments({
+        files: initialRetryPayload.files,
+        sessionId: sid,
+        workspaceDir: effectiveWorkspaceDir,
+        signal: controller.signal,
+        uploader: uploadSessionFile,
+      });
+
+      if (!prepared.ok || controller.signal.aborted) {
+        const updatedPayload: RetryMessagePayload = {
+          ...initialRetryPayload,
+          files: prepared.files,
+        };
+        updateSession(sid, (prev) => ({
+          ...prev,
+          messages: markRetryFailedBeforeStream(prev.messages, {
+            messageId,
+            errorMessage: controller.signal.aborted
+              ? "已取消发送，可重新重试。"
+              : prepared.errorMessage || "附件上传失败，请重试。",
+            retryPayload: updatedPayload,
+          }),
+        }));
+        if (streams.current.get(sid) === controller) {
+          streams.current.delete(sid);
+        }
+        return;
+      }
+
+      const effectiveUploadedNames =
+        initialRetryPayload.files.length > 0
+          ? prepared.uploadedNames
+          : initialRetryPayload.uploadedNames;
+
+      const { finalPrompt, userContent, attachments } = buildSendMessagePayload(
+        initialRetryPayload.trimmedDraft,
+        effectiveUploadedNames
+      );
+      const nextRetryPayload: RetryMessagePayload = {
+        trimmedDraft: initialRetryPayload.trimmedDraft,
+        finalPrompt,
+        uploadedNames: effectiveUploadedNames,
+        files: prepared.files,
+        isSwarmCommand: initialRetryPayload.isSwarmCommand,
+      };
+
+      if (nextRetryPayload.isSwarmCommand) {
+        updateSession(sid, (prev) => ({ ...prev, hasSwarm: true }));
+        if (activeSessionIdRef.current === sid) {
+          setRightPaneMode("swarm");
+          setSwarmSubView("overview");
+          setInspectorOpen(true);
+        }
+      }
+
+      const asstId = `a_${Date.now()}_${nanoid(4)}`;
+      const asstMsg: ChatMessage = {
+        id: asstId,
+        role: "assistant",
+        content: "",
+        reasoning: "",
+        isReasoningStreaming: false,
+        toolCalls: [],
+        createdAt: nowTimeStr(),
+        isStreaming: true,
+      };
+
+      updateSession(sid, (prev) => ({
+        ...prev,
+        updatedAt: nowTimeStr(),
+        messages: attachAssistantForRetry(prev.messages, {
+          messageId,
+          content: userContent,
+          attachments,
+          retryPayload: nextRetryPayload,
+          assistantMessage: asstMsg,
+        }),
+      }));
+
+      await runChatStreamTurn({
+        targetSession,
+        userMsgId: messageId,
+        asstId,
+        retryPayload: nextRetryPayload,
+        controller,
+      });
+    },
+    [runChatStreamTurn, updateSession]
+  );
 
   const handleStop = useCallback(() => {
     abortAllPendingUploads();
@@ -1575,16 +1756,29 @@ export function PiLabWorkspace() {
     }
     if (
       activeSession.messages.some(
-        (m) => m.isStreaming || m.isReasoningStreaming
+        (m) =>
+          m.isStreaming ||
+          m.isReasoningStreaming ||
+          m.sendStatus === "retrying"
       )
     ) {
       updateSession(activeSession.id, (prev) => ({
         ...prev,
-        messages: prev.messages.map((m) =>
-          m.isStreaming || m.isReasoningStreaming
-            ? finalizeAssistantMessageOnStreamError(m, null, true)
-            : m
-        ),
+        messages: prev.messages.map((m) => {
+          if (m.isStreaming || m.isReasoningStreaming) {
+            return finalizeAssistantMessageOnStreamError(m, null, true);
+          }
+          if (m.sendStatus === "retrying") {
+            return m.retryPayload
+              ? {
+                  ...m,
+                  sendStatus: "failed" as const,
+                  sendError: "已取消发送，可重新重试。",
+                }
+              : { ...m, sendStatus: undefined, sendError: undefined };
+          }
+          return m;
+        }),
       }));
     }
   }, [abortAllPendingUploads, activeSession, updateSession]);
@@ -1756,7 +1950,9 @@ export function PiLabWorkspace() {
               providersState={providersState}
               modelsLoading={modelsLoading}
               isStreaming={Boolean(
-                activeSession?.messages.some((m) => m.isStreaming)
+                activeSession?.messages.some(
+                  (m) => m.isStreaming || m.sendStatus === "retrying"
+                )
               )}
               isUploading={pendingFiles.some(
                 (item) => item.status === "uploading"
@@ -1773,6 +1969,7 @@ export function PiLabWorkspace() {
               onRemovePendingFile={handleRemovePendingFile}
               onRetryPendingFile={retryPendingFile}
               onSend={handleSend}
+              onRetryMessage={handleRetryMessage}
               onStop={handleStop}
               onSelectModel={handleSelectModel}
               onRefreshModels={handleRefreshModels}
