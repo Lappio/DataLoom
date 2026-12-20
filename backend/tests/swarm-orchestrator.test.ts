@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createDataScienceSession } from "../src/agent.js";
+import { createDataScienceSession, type DataScienceAgentHandle } from "../src/agent.js";
 import { loadConfig, SESSION_ID_REGEX } from "../src/config.js";
 import { PiLabApplication } from "../src/core/application.js";
 import {
@@ -619,4 +619,290 @@ test("SwarmOrchestrator enforces switchModel state check and maxAutonomousTurns 
   // User message resets the loop guard
   orch.resetAutonomousGuard();
   assert.equal(orch.getSnapshot().pausedReason, undefined);
+});
+
+function createMockWorkerHandle(options: {
+  kernelId: string;
+  model?: { provider: string; model: string };
+  onPrompt: (prompt: string) => Promise<string>;
+  onSetModel?: (provider: string, model: string) => Promise<{ provider: string; model: string }>;
+  onAbort?: () => Promise<void>;
+}): DataScienceAgentHandle {
+  let resolvedModel = options.model ?? { provider: "local", model: "mock" };
+  return {
+    kernelId: options.kernelId,
+    get resolvedModel() {
+      return resolvedModel;
+    },
+    setModel: async (provider: string, model: string) => {
+      resolvedModel = options.onSetModel
+        ? await options.onSetModel(provider, model)
+        : { provider, model };
+      return resolvedModel;
+    },
+    runPrompt: async (prompt: string) => {
+      const finalText = await options.onPrompt(prompt);
+      return {
+        finalText,
+        metrics: {
+          totalToolCalls: 0,
+          tokens: { total: 10 },
+          estimatedCostUsd: 0,
+        },
+      };
+    },
+    abort: async () => {
+      await options.onAbort?.();
+    },
+    dispose: async () => {},
+  } as unknown as DataScienceAgentHandle;
+}
+
+test("SwarmOrchestrator enforces default 24-turn limit across 36 queued worker tasks", { timeout: 30000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-swarm-budget-queue-"));
+  const workspaceDir = path.join(root, "ws");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const cfg = loadConfig({
+    pilabHomeDir: path.join(root, "home"),
+    workspaceRoot: root,
+    provider: "local",
+    model: "mock",
+  });
+  const app = new PiLabApplication(cfg);
+
+  let modelCalls = 0;
+  let createCalls = 0;
+
+  const orch = new SwarmOrchestrator({
+    sessionId: "budget_queue_test",
+    workspaceDir,
+    config: cfg,
+    application: app,
+    // Keep default maxConcurrentWorkers (4) and default maxAutonomousTurns (24)
+    createWorkerAgent: async (opts) => {
+      createCalls += 1;
+      return createMockWorkerHandle({
+        kernelId: opts.kernelIdOverride ?? opts.sessionId,
+        onPrompt: async () => {
+          modelCalls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return `done-${modelCalls}`;
+        },
+      });
+    },
+  });
+
+  t.after(async () => {
+    await orch.dispose();
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  orch.activate("Queued Budget Test");
+
+  // Enqueue 36 tasks simultaneously (3 batches x 12 workers) under default 24-turn limit
+  await Promise.all([
+    orch.addWorker("coordinator", { name: "batch-a", n: 12, brief: "Run task slice" }),
+    orch.addWorker("coordinator", { name: "batch-b", n: 12, brief: "Run task slice" }),
+    orch.addWorker("coordinator", { name: "batch-c", n: 12, brief: "Run task slice" }),
+  ]);
+
+  await orch.waitForIdle(15000);
+
+  assert.equal(modelCalls, 24, `Expected exactly 24 model calls, got ${modelCalls}`);
+  assert.equal(createCalls, 24, `Expected only 24 worker handles initialized, got ${createCalls}`);
+
+  const snap = orch.getSnapshot();
+  assert.ok(snap.pausedReason, "Expected pausedReason to be recorded once 24-turn limit is reached");
+  assert.match(snap.pausedReason!, /Autonomous turn limit \(24\) reached/);
+
+  const workers = snap.members.filter((m) => m.role === "worker");
+  assert.equal(workers.length, 36);
+  assert.equal(workers.filter((w) => w.stats.turns === 1).length, 24);
+  assert.equal(workers.filter((w) => w.stats.turns === 0).length, 12);
+  assert.ok(workers.every((w) => w.state === "waiting"));
+});
+
+test("abortMember during worker startup returns true and prevents the first model request", { timeout: 30000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-swarm-abort-init-"));
+  const workspaceDir = path.join(root, "ws");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const cfg = loadConfig({
+    pilabHomeDir: path.join(root, "home"),
+    workspaceRoot: root,
+    provider: "local",
+    model: "mock",
+  });
+  const app = new PiLabApplication(cfg);
+
+  let modelCalls = 0;
+  let resolveInitStarted!: () => void;
+  const initStarted = new Promise<void>((resolve) => {
+    resolveInitStarted = resolve;
+  });
+  let releaseInit!: () => void;
+  const initGate = new Promise<void>((resolve) => {
+    releaseInit = resolve;
+  });
+
+  const orch = new SwarmOrchestrator({
+    sessionId: "abort_init_test",
+    workspaceDir,
+    config: cfg,
+    application: app,
+    createWorkerAgent: async (opts) => {
+      resolveInitStarted();
+      await initGate;
+      return createMockWorkerHandle({
+        kernelId: opts.kernelIdOverride ?? opts.sessionId,
+        onPrompt: async () => {
+          modelCalls += 1;
+          return "should-not-run";
+        },
+      });
+    },
+  });
+
+  t.after(async () => {
+    releaseInit();
+    await orch.dispose();
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  orch.activate("Startup Abort Test");
+  await orch.addWorker("coordinator", { name: "starter", brief: "Initial task" });
+
+  // Wait until worker is in "Starting turn" and blocked inside createWorkerAgent
+  await initStarted;
+  const startingMember = orch.getMember("starter");
+  assert.equal(startingMember?.state, "working");
+  assert.equal(startingMember?.currentActivity, "Starting turn");
+
+  // Click Stop while worker is still starting up
+  const aborted = await orch.abortMember("starter");
+  assert.equal(aborted, true, "Expected abortMember during startup to return true");
+
+  // Unblock initialization and wait for orchestrator to settle
+  releaseInit();
+  await orch.waitForIdle(10000);
+
+  assert.equal(modelCalls, 0, "Aborted worker should not issue its first model request");
+  const afterAbort = orch.getMember("starter");
+  assert.equal(afterAbort?.state, "waiting");
+  assert.equal(afterAbort?.currentActivity, undefined);
+  assert.equal(afterAbort?.lastError, undefined);
+  assert.equal(afterAbort?.stats.turns, 0);
+
+  // Subsequent task after startup abort should still work normally
+  orch.postToBoard("user", "@starter second task after abort");
+  await orch.waitForIdle(10000);
+  assert.equal(modelCalls, 1);
+  assert.equal(orch.getMember("starter")?.stats.turns, 1);
+});
+
+test("abortMember cancels workers waiting in semaphore queue or switching model before runPrompt", { timeout: 30000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-swarm-abort-edges-"));
+  const workspaceDir = path.join(root, "ws");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const cfg = loadConfig({
+    pilabHomeDir: path.join(root, "home"),
+    workspaceRoot: root,
+    provider: "local",
+    model: "mock",
+  });
+  const app = new PiLabApplication(cfg);
+
+  const callsByWorker = new Map<string, number>();
+  let releaseBlocker!: () => void;
+  const blockerGate = new Promise<void>((resolve) => {
+    releaseBlocker = resolve;
+  });
+  let resolveBlockerRunning!: () => void;
+  const blockerRunning = new Promise<void>((resolve) => {
+    resolveBlockerRunning = resolve;
+  });
+
+  let resolveSetModelStarted!: () => void;
+  const setModelStarted = new Promise<void>((resolve) => {
+    resolveSetModelStarted = resolve;
+  });
+  let releaseSetModel!: () => void;
+  const setModelGate = new Promise<void>((resolve) => {
+    releaseSetModel = resolve;
+  });
+
+  const orch = new SwarmOrchestrator({
+    sessionId: "abort_edges_test",
+    workspaceDir,
+    config: cfg,
+    application: app,
+    maxConcurrentWorkers: 1,
+    createWorkerAgent: async (opts) => {
+      const workerName = opts.swarmRole?.memberName ?? "unknown";
+      return createMockWorkerHandle({
+        kernelId: opts.kernelIdOverride ?? opts.sessionId,
+        model: workerName === "switcher" ? { provider: "other", model: "old" } : { provider: "local", model: "mock" },
+        onSetModel: async (provider, model) => {
+          if (workerName === "switcher") {
+            resolveSetModelStarted();
+            await setModelGate;
+          }
+          return { provider, model };
+        },
+        onPrompt: async () => {
+          callsByWorker.set(workerName, (callsByWorker.get(workerName) ?? 0) + 1);
+          if (workerName === "blocker") {
+            resolveBlockerRunning();
+            await blockerGate;
+          }
+          return `ok-${workerName}`;
+        },
+      });
+    },
+  });
+
+  t.after(async () => {
+    releaseBlocker();
+    releaseSetModel();
+    await orch.dispose();
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  orch.activate("Abort Edge Cases");
+
+  // 1. Occupy the single concurrency slot with blocker, queue queued-worker behind it
+  await orch.addWorker("coordinator", { name: "blocker", brief: "Hold slot" });
+  await blockerRunning;
+  await orch.addWorker("coordinator", { name: "queued-worker", brief: "Wait in queue" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const abortedQueued = await orch.abortMember("queued-worker");
+  assert.equal(abortedQueued, true, "Expected abortMember on queued worker to return true");
+
+  // Unblock blocker and ensure queued-worker never calls the model
+  releaseBlocker();
+  await orch.waitForIdle(10000);
+  assert.equal(callsByWorker.get("blocker"), 1);
+  assert.equal(callsByWorker.get("queued-worker") ?? 0, 0);
+
+  // 2. Abort while handle.setModel() is in flight before runPrompt
+  await orch.addWorker("coordinator", {
+    name: "switcher",
+    model: "local/mock",
+    brief: "Switch model then run",
+  });
+  await setModelStarted;
+
+  const abortedSwitching = await orch.abortMember("switcher");
+  assert.equal(abortedSwitching, true, "Expected abortMember during setModel to return true");
+
+  releaseSetModel();
+  await orch.waitForIdle(10000);
+  assert.equal(callsByWorker.get("switcher") ?? 0, 0, "Aborted worker must not call runPrompt after setModel");
+  assert.equal(orch.getMember("switcher")?.state, "waiting");
 });

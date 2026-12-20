@@ -175,6 +175,7 @@ export class SwarmOrchestrator {
   }> = [];
 
   private autonomousTurnCount = 0;
+  private autonomousGuardEpoch = 0;
   private stopRequested = false;
   private disposed = false;
 
@@ -332,6 +333,7 @@ export class SwarmOrchestrator {
 
   resetAutonomousGuard(): void {
     this.autonomousTurnCount = 0;
+    this.autonomousGuardEpoch += 1;
     this.stopRequested = false;
     if (this.pausedReason) {
       this.pausedReason = undefined;
@@ -849,17 +851,25 @@ export class SwarmOrchestrator {
     const slot = this.workerSlots.get(name);
     if (!slot) return false;
 
+    let removedFromQueue = false;
     // Remove from semaphore wait queue if queued
     const queuedIdx = this.semaphoreQueue.findIndex((item) => item.workerName === name);
     if (queuedIdx >= 0) {
       const [removed] = this.semaphoreQueue.splice(queuedIdx, 1);
       removed.resolve(false);
+      removedFromQueue = true;
     }
 
     slot.pendingWake = false;
-    if (slot.running && slot.handle) {
+    if (slot.running || removedFromQueue) {
       slot.abortedThisTurn = true;
-      await slot.handle.abort();
+      if (slot.handle) {
+        await slot.handle.abort();
+      } else if (member.state === "working") {
+        member.currentActivity = "Stopping";
+        member.updatedAt = new Date().toISOString();
+        this.emitMemberStatus(member);
+      }
       return true;
     }
     return false;
@@ -944,17 +954,19 @@ export class SwarmOrchestrator {
 
     for (const [name, slot] of this.workerSlots.entries()) {
       slot.pendingWake = false;
-      if (slot.running && slot.handle) {
+      if (slot.running) {
         slot.abortedThisTurn = true;
-        aborts.push(slot.handle.abort().catch(() => undefined));
-      } else {
-        const member = this.members.get(name);
-        if (member && member.state === "working") {
-          member.state = "waiting";
-          member.currentActivity = undefined;
-          member.updatedAt = new Date().toISOString();
-          this.emitMemberStatus(member);
+        if (slot.handle) {
+          aborts.push(slot.handle.abort().catch(() => undefined));
+          continue;
         }
+      }
+      const member = this.members.get(name);
+      if (member && member.state === "working") {
+        member.state = "waiting";
+        member.currentActivity = undefined;
+        member.updatedAt = new Date().toISOString();
+        this.emitMemberStatus(member);
       }
     }
 
@@ -1077,6 +1089,14 @@ export class SwarmOrchestrator {
     return true;
   }
 
+  private tryConsumeAutonomousTurn(): boolean {
+    if (!this.checkAutonomousGuard()) {
+      return false;
+    }
+    this.autonomousTurnCount += 1;
+    return true;
+  }
+
   private async ensureWorkerHandle(
     member: SwarmMemberRecord,
     slot: WorkerRuntimeSlot,
@@ -1193,30 +1213,63 @@ export class SwarmOrchestrator {
     return this.members.get(workerName)?.state === "killed";
   }
 
+  private isWorkerTurnCancelled(workerName: string, slot: WorkerRuntimeSlot): boolean {
+    return (
+      this.disposed ||
+      this.stopRequested ||
+      this.isWorkerKilled(workerName) ||
+      slot.abortedThisTurn
+    );
+  }
+
   private async runWorkerLoop(workerName: string, slot: WorkerRuntimeSlot): Promise<void> {
     try {
       while (!this.disposed && !this.stopRequested) {
         const member = this.members.get(workerName);
         if (!member || this.isWorkerKilled(workerName)) break;
 
-        const unread = this.board.filter(
+        const initialUnread = this.board.filter(
           (m) => m.seq > member.lastReadSeq && m.from !== workerName,
         );
-        if (unread.length === 0) break;
+        if (initialUnread.length === 0) break;
 
         if (!this.checkAutonomousGuard()) break;
 
         const acquired = await this.acquireWorkerSlot(workerName);
-        if (!acquired || this.disposed || this.stopRequested || this.isWorkerKilled(workerName)) {
+        if (!acquired) {
           break;
         }
 
+        let startedTurn = false;
+        let promptStarted = false;
+        let wasAborted = false;
+        let turnEpoch = this.autonomousGuardEpoch;
         const turnId = `turn_${randomUUID().slice(0, 10)}`;
-        const now = new Date().toISOString();
-        const prompt = this.buildWorkerPrompt(member, unread);
 
         try {
-          this.autonomousTurnCount += 1;
+          if (this.isWorkerTurnCancelled(workerName, slot)) {
+            wasAborted = slot.abortedThisTurn;
+            break;
+          }
+
+          const unread = this.board.filter(
+            (m) => m.seq > member.lastReadSeq && m.from !== workerName,
+          );
+          if (unread.length === 0) {
+            break;
+          }
+
+          // Re-check and consume autonomous turn budget after acquiring a worker slot
+          // so already-queued tasks cannot bypass maxAutonomousTurns.
+          turnEpoch = this.autonomousGuardEpoch;
+          if (!this.tryConsumeAutonomousTurn()) {
+            break;
+          }
+          startedTurn = true;
+
+          const now = new Date().toISOString();
+          const prompt = this.buildWorkerPrompt(member, unread);
+
           member.lastReadSeq = unread[unread.length - 1].seq;
           member.state = "working";
           member.currentActivity = "Starting turn";
@@ -1242,42 +1295,43 @@ export class SwarmOrchestrator {
           slot.activeMessages = { turnId, user: userMsg, assistant: assistantMsg };
 
           const handle = await this.ensureWorkerHandle(member, slot);
-          if (member.model) {
-            const cur = handle.resolvedModel;
-            if (
-              !cur ||
-              cur.provider !== member.model.provider ||
-              cur.model !== member.model.model
-            ) {
-              await handle.setModel(member.model.provider, member.model.model);
+          if (!this.isWorkerTurnCancelled(workerName, slot)) {
+            if (member.model) {
+              const cur = handle.resolvedModel;
+              if (
+                !cur ||
+                cur.provider !== member.model.provider ||
+                cur.model !== member.model.model
+              ) {
+                await handle.setModel(member.model.provider, member.model.model);
+              }
+            } else if (handle.resolvedModel) {
+              member.model = { ...handle.resolvedModel };
             }
-          } else if (handle.resolvedModel) {
-            member.model = { ...handle.resolvedModel };
           }
 
-          if (this.disposed || this.stopRequested || this.isWorkerKilled(workerName)) {
-            break;
-          }
+          if (!this.isWorkerTurnCancelled(workerName, slot)) {
+            promptStarted = true;
+            const result = await handle.runPrompt(prompt);
+            if (!assistantMsg.content && result.finalText) {
+              assistantMsg.content = result.finalText;
+            }
+            assistantMsg.isStreaming = false;
 
-          const result = await handle.runPrompt(prompt);
-          if (!assistantMsg.content && result.finalText) {
-            assistantMsg.content = result.finalText;
-          }
-          assistantMsg.isStreaming = false;
+            // Persist completed messages
+            const history = this.workerHistory.get(workerName) ?? [];
+            history.push(userMsg, { ...assistantMsg });
+            this.workerHistory.set(workerName, history);
+            this.store.appendWorkerMessage(workerName, userMsg);
+            this.store.appendWorkerMessage(workerName, assistantMsg);
 
-          // Persist completed messages
-          const history = this.workerHistory.get(workerName) ?? [];
-          history.push(userMsg, { ...assistantMsg });
-          this.workerHistory.set(workerName, history);
-          this.store.appendWorkerMessage(workerName, userMsg);
-          this.store.appendWorkerMessage(workerName, assistantMsg);
-
-          member.stats.turns += 1;
-          member.stats.toolCalls += result.metrics.totalToolCalls ?? 0;
-          member.stats.tokens += result.metrics.tokens.total ?? 0;
-          member.stats.costUsd += result.metrics.estimatedCostUsd ?? 0;
-          if (handle.resolvedModel) {
-            member.model = { ...handle.resolvedModel };
+            member.stats.turns += 1;
+            member.stats.toolCalls += result.metrics.totalToolCalls ?? 0;
+            member.stats.tokens += result.metrics.tokens.total ?? 0;
+            member.stats.costUsd += result.metrics.estimatedCostUsd ?? 0;
+            if (handle.resolvedModel) {
+              member.model = { ...handle.resolvedModel };
+            }
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -1302,16 +1356,32 @@ export class SwarmOrchestrator {
             });
           }
         } finally {
+          wasAborted = wasAborted || slot.abortedThisTurn;
+          if (
+            startedTurn &&
+            !promptStarted &&
+            (wasAborted || this.stopRequested || this.disposed || this.isWorkerKilled(workerName)) &&
+            this.autonomousGuardEpoch === turnEpoch
+          ) {
+            this.autonomousTurnCount = Math.max(0, this.autonomousTurnCount - 1);
+          }
           slot.activeMessages = undefined;
           slot.abortedThisTurn = false;
           this.releaseWorkerSlot();
-          if (!this.isWorkerKilled(workerName)) {
+          if (startedTurn && !this.isWorkerKilled(workerName)) {
             member.state = "waiting";
             member.currentActivity = undefined;
             member.updatedAt = new Date().toISOString();
             this.persistMetadata();
             this.emitMemberStatus(member);
           }
+        }
+
+        if (this.disposed || this.stopRequested || this.isWorkerKilled(workerName)) {
+          break;
+        }
+        if (wasAborted && !slot.pendingWake) {
+          break;
         }
 
         if (!slot.pendingWake) {
@@ -1328,6 +1398,7 @@ export class SwarmOrchestrator {
     } finally {
       slot.running = false;
       slot.pendingWake = false;
+      slot.abortedThisTurn = false;
       this.maybeWakeCoordinatorAfterActivity();
     }
   }
@@ -1405,9 +1476,8 @@ export class SwarmOrchestrator {
         const unread = this.getUnreadCoordinatorMessages();
         if (unread.length === 0) break;
 
-        if (!this.checkAutonomousGuard()) break;
+        if (!this.tryConsumeAutonomousTurn()) break;
 
-        this.autonomousTurnCount += 1;
         coord.lastReadSeq = unread[unread.length - 1].seq;
         coord.state = "working";
         coord.currentActivity = "Synthesizing worker updates";
