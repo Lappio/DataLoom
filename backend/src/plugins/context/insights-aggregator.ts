@@ -1,0 +1,555 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { DataScienceAgentHandle } from "../../agent.js";
+import { stateDirectory } from "../../core/session-context.js";
+import type { WebSessions } from "../../core/web-sessions.js";
+import type { RunMetricsSnapshot } from "../../metrics.js";
+import { hasPersistedSwarm, swarmDirectory } from "../../swarm/store.js";
+import type { SwarmSnapshot } from "../../swarm/types.js";
+import { analyzeSessionContext, findPiSessionFile } from "./analyzer.js";
+import { ledgerPathForStateDir } from "./telemetry-extension.js";
+import { createEmptyCategoryMap, inferContextWindow, round2, round4 } from "./token-estimator.js";
+import {
+  CONTEXT_CATEGORY_LABELS,
+  CONTEXT_CATEGORY_ORDER,
+  type ContextCategoryBreakdown,
+  type ContextCategoryKey,
+  type ContextDailyTrendPoint,
+  type ContextHeatmapCell,
+  type ContextInsightSessionCard,
+  type ContextInsightsDashboard,
+} from "./types.js";
+
+export interface GlobalInsightsOptions {
+  pilabHomeDir: string;
+  history: WebSessions;
+  days?: number;
+  date?: string | null;
+  workspaceDir?: string | null;
+  now?: Date;
+  getActiveSessionHandle?: (sessionId: string) => DataScienceAgentHandle | null | undefined;
+  getSwarmSnapshot?: (sessionId: string) => SwarmSnapshot | null | undefined;
+  hasSessionSwarm?: (sessionId: string) => boolean;
+}
+
+interface CachedSessionInsight {
+  signature: string;
+  card: ContextInsightSessionCard;
+  categoryTokens: Record<ContextCategoryKey, number>;
+  categoryBytes: Record<ContextCategoryKey, number>;
+  categoryItems: Record<ContextCategoryKey, number>;
+  cacheWriteTokens: number;
+}
+
+function toUtcDateKey(isoOrDate: string | Date): string {
+  const d = typeof isoOrDate === "string" ? new Date(isoOrDate) : isoOrDate;
+  if (Number.isNaN(d.getTime())) {
+    return new Date().toISOString().slice(0, 10);
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+function addUtcDays(baseDateKey: string, deltaDays: number): string {
+  const [y, m, d] = baseDateKey.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
+function safeMtimeMs(filePath: string | null | undefined): number {
+  if (!filePath) return 0;
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function readJsonIfExists<T>(filePath: string): T | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+function computeHeatmapLevel(tokens: number, sessions: number, maxTokens: number): 0 | 1 | 2 | 3 | 4 {
+  if (tokens <= 0 && sessions <= 0) return 0;
+  if (maxTokens <= 0) return 1;
+  const ratio = tokens / maxTokens;
+  if (ratio <= 0.15) return 1;
+  if (ratio <= 0.4) return 2;
+  if (ratio <= 0.72) return 3;
+  return 4;
+}
+
+export class InsightsAggregator {
+  private readonly cache = new Map<string, CachedSessionInsight>();
+  private readonly maxCacheEntries: number;
+
+  constructor(maxCacheEntries = 500) {
+    this.maxCacheEntries = maxCacheEntries;
+  }
+
+  clearCache(): void {
+    this.cache.clear();
+  }
+
+  private setCache(key: string, value: CachedSessionInsight): void {
+    if (this.cache.has(key)) {
+      this.cache.delete(key);
+    } else if (this.cache.size >= this.maxCacheEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
+    this.cache.set(key, value);
+  }
+
+  private summarizeWebSession(
+    pilabHomeDir: string,
+    history: WebSessions,
+    record: ReturnType<WebSessions["list"]>[number],
+    liveHandle: DataScienceAgentHandle | null,
+    swarmSnapshot: SwarmSnapshot | null,
+    hasSwarm: boolean,
+  ): CachedSessionInsight {
+    const stateDir = stateDirectory(pilabHomeDir, record.nativeId);
+    const located = findPiSessionFile(
+      pilabHomeDir,
+      record.sessionId,
+      record.nativeId,
+      record.workspaceDir,
+    );
+    const ledgerFile = ledgerPathForStateDir(stateDir);
+    const metricsFile = path.join(stateDir, "run_metrics.json");
+    const swarmFile = path.join(swarmDirectory(pilabHomeDir, record.sessionId), "swarm.json");
+
+    const signature = [
+      record.updatedAt,
+      record.title ?? "",
+      safeMtimeMs(located?.file),
+      safeMtimeMs(ledgerFile),
+      safeMtimeMs(metricsFile),
+      safeMtimeMs(swarmFile),
+      hasSwarm ? "1" : "0",
+    ].join("|");
+
+    if (!liveHandle) {
+      const cached = this.cache.get(record.sessionId);
+      if (cached && cached.signature === signature) {
+        return cached;
+      }
+    }
+
+    const snap = analyzeSessionContext({
+      pilabHomeDir,
+      sessionId: record.sessionId,
+      workspaceDir: record.workspaceDir,
+      metricsDir: stateDir,
+      history,
+      liveHandle,
+      swarmSnapshot,
+    });
+
+    const categoryTokens = {
+      system: 0,
+      tools: 0,
+      injected: 0,
+      user: 0,
+      assistant: 0,
+      tool_results: 0,
+    };
+    const categoryBytes = {
+      system: 0,
+      tools: 0,
+      injected: 0,
+      user: 0,
+      assistant: 0,
+      tool_results: 0,
+    };
+    const categoryItems = {
+      system: 0,
+      tools: 0,
+      injected: 0,
+      user: 0,
+      assistant: 0,
+      tool_results: 0,
+    };
+    for (const item of snap.composition) {
+      categoryTokens[item.category] = item.tokens;
+      categoryBytes[item.category] = item.bytes;
+      categoryItems[item.category] = item.itemCount;
+    }
+
+    const updatedAt = snap.updatedAt || record.updatedAt;
+    const modelStr =
+      snap.model.provider !== "unknown" && snap.model.modelId !== "unknown"
+        ? `${snap.model.provider}/${snap.model.modelId}`
+        : snap.model.modelId !== "unknown"
+          ? snap.model.modelId
+          : "unknown";
+
+    const card: ContextInsightSessionCard = {
+      sessionId: record.sessionId,
+      nativeId: record.nativeId,
+      title: record.title || snap.title || record.sessionId,
+      workspaceName: record.workspaceDir ? path.basename(record.workspaceDir) : record.sessionId,
+      workspaceDir: record.workspaceDir,
+      updatedAt,
+      date: toUtcDateKey(updatedAt),
+      model: modelStr,
+      mode: record.mode,
+      totalTokens: snap.totals.totalTokens,
+      inputTokens: snap.totals.inputTokens,
+      outputTokens: snap.totals.outputTokens,
+      cacheReadTokens: snap.totals.cacheReadTokens,
+      cacheHitRate: snap.totals.cacheHitRate,
+      estimatedCostUsd: snap.totals.estimatedCostUsd,
+      toolCalls: snap.totals.toolCalls,
+      occupancyPercent: snap.occupancy.percent,
+      occupancyTokens: snap.occupancy.tokens,
+      contextWindow: snap.occupancy.contextWindow,
+      compactionCount: snap.totals.compactionCount,
+      hasSwarm: hasSwarm || snap.fleet.active,
+    };
+
+    const result: CachedSessionInsight = {
+      signature,
+      card,
+      categoryTokens,
+      categoryBytes,
+      categoryItems,
+      cacheWriteTokens: snap.totals.cacheWriteTokens,
+    };
+    if (!liveHandle) {
+      this.setCache(record.sessionId, result);
+    }
+    return result;
+  }
+
+  private collectArchivedCliMetrics(
+    pilabHomeDir: string,
+    knownSessionIds: Set<string>,
+  ): CachedSessionInsight[] {
+    const metricsRoot = path.join(pilabHomeDir, "metrics");
+    if (!fs.existsSync(metricsRoot)) return [];
+
+    const bySession = new Map<string, RunMetricsSnapshot[]>();
+    try {
+      for (const ent of fs.readdirSync(metricsRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const file = path.join(metricsRoot, ent.name, "run_metrics.json");
+        const m = readJsonIfExists<RunMetricsSnapshot>(file);
+        if (!m || !m.sessionId) continue;
+        // Skip sessions already covered by WebSessions (including Swarm worker runs owned by a web session)
+        if (knownSessionIds.has(m.sessionId)) continue;
+        if (m.webSessionId && knownSessionIds.has(m.webSessionId)) continue;
+        const list = bySession.get(m.sessionId) ?? [];
+        list.push(m);
+        bySession.set(m.sessionId, list);
+      }
+    } catch {
+      return [];
+    }
+
+    const extra: CachedSessionInsight[] = [];
+    for (const [sessionId, runs] of bySession.entries()) {
+      runs.sort((a, b) => (a.startedAt || "").localeCompare(b.startedAt || ""));
+      const latest = runs.at(-1)!;
+      const inputTokens = runs.reduce((s, r) => s + (r.tokens?.input ?? 0), 0);
+      const outputTokens = runs.reduce((s, r) => s + (r.tokens?.output ?? 0), 0);
+      const cacheReadTokens = runs.reduce((s, r) => s + (r.tokens?.cacheRead ?? 0), 0);
+      const cacheWriteTokens = runs.reduce((s, r) => s + (r.tokens?.cacheWrite ?? 0), 0);
+      const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+      const estimatedCostUsd = round4(runs.reduce((s, r) => s + (r.estimatedCostUsd ?? 0), 0));
+      const toolCalls = runs.reduce((s, r) => s + (r.totalToolCalls ?? 0), 0);
+      const promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+      const cacheHitRate = promptTokens > 0 ? round4(cacheReadTokens / promptTokens) : 0;
+
+      const modelStr = latest.model || "unknown";
+      const [prov, mod] = modelStr.includes("/") ? modelStr.split("/", 2) : ["", modelStr];
+      const contextWindow = inferContextWindow(prov, mod);
+      const lastPrompt =
+        (latest.tokens?.input ?? 0) +
+        (latest.tokens?.cacheRead ?? 0) +
+        (latest.tokens?.cacheWrite ?? 0);
+      const occupancyPercent = contextWindow > 0 ? round2((lastPrompt / contextWindow) * 100) : 0;
+      const updatedAt = latest.finishedAt || latest.startedAt || new Date().toISOString();
+      const workspaceDir = latest.workspaceId || "";
+
+      const card: ContextInsightSessionCard = {
+        sessionId,
+        nativeId: sessionId,
+        title: sessionId,
+        workspaceName: workspaceDir ? path.basename(workspaceDir) : sessionId,
+        workspaceDir,
+        updatedAt,
+        date: toUtcDateKey(updatedAt),
+        model: modelStr,
+        mode: latest.mode || "full",
+        totalTokens,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheHitRate,
+        estimatedCostUsd,
+        toolCalls,
+        occupancyPercent,
+        occupancyTokens: lastPrompt,
+        contextWindow,
+        compactionCount: 0,
+        hasSwarm: false,
+      };
+
+      extra.push({
+        signature: `cli|${sessionId}|${updatedAt}|${totalTokens}`,
+        card,
+        categoryTokens: {
+          system: Math.round(lastPrompt * 0.2),
+          tools: Math.round(lastPrompt * 0.15),
+          injected: Math.round(lastPrompt * 0.05),
+          user: Math.round(lastPrompt * 0.2),
+          assistant: Math.round(lastPrompt * 0.2),
+          tool_results: Math.max(0, lastPrompt - Math.round(lastPrompt * 0.8)),
+        },
+        categoryBytes: { system: 0, tools: 0, injected: 0, user: 0, assistant: 0, tool_results: 0 },
+        categoryItems: { system: 0, tools: 0, injected: 0, user: 0, assistant: 0, tool_results: 0 },
+        cacheWriteTokens,
+      });
+    }
+
+    return extra;
+  }
+
+  buildDashboard(options: GlobalInsightsOptions): ContextInsightsDashboard {
+    const { pilabHomeDir, history } = options;
+    const rangeDays = Math.max(1, Math.min(365, Math.round(options.days ?? 90)));
+    const selectedDate =
+      options.date && /^\d{4}-\d{2}-\d{2}$/.test(options.date.trim())
+        ? options.date.trim()
+        : null;
+    const workspaceFilter = options.workspaceDir?.trim()
+      ? path.resolve(options.workspaceDir.trim())
+      : null;
+
+    const now = options.now ?? new Date();
+    const todayKey = toUtcDateKey(now);
+    const rangeStartKey = addUtcDays(todayKey, -(rangeDays - 1));
+    const heatmapDays = Math.max(90, rangeDays);
+    const heatmapStartKey = addUtcDays(todayKey, -(heatmapDays - 1));
+
+    const webRecords = history.list();
+    const knownSessionIds = new Set<string>();
+    const allInsights: CachedSessionInsight[] = [];
+
+    for (const rec of webRecords) {
+      knownSessionIds.add(rec.sessionId);
+      knownSessionIds.add(rec.nativeId);
+      const liveHandle = options.getActiveSessionHandle?.(rec.sessionId) ?? null;
+      const swarmSnapshot = options.getSwarmSnapshot?.(rec.sessionId) ?? null;
+      const hasSwarm =
+        options.hasSessionSwarm?.(rec.sessionId) ??
+        Boolean(swarmSnapshot) ??
+        hasPersistedSwarm(pilabHomeDir, rec.sessionId);
+      allInsights.push(
+        this.summarizeWebSession(pilabHomeDir, history, rec, liveHandle, swarmSnapshot, hasSwarm),
+      );
+    }
+
+    const cliExtra = this.collectArchivedCliMetrics(pilabHomeDir, knownSessionIds);
+    for (const item of cliExtra) {
+      allInsights.push(item);
+    }
+
+    const workspaceScoped = workspaceFilter
+      ? allInsights.filter((item) => {
+          if (!item.card.workspaceDir) return false;
+          try {
+            return path.resolve(item.card.workspaceDir) === workspaceFilter;
+          } catch {
+            return item.card.workspaceDir === workspaceFilter;
+          }
+        })
+      : allInsights;
+
+    // Build daily buckets across heatmap window
+    const dailyMap = new Map<
+      string,
+      {
+        sessions: number;
+        tokens: number;
+        inputTokens: number;
+        outputTokens: number;
+        cacheReadTokens: number;
+        estimatedCostUsd: number;
+        toolCalls: number;
+      }
+    >();
+
+    for (const item of workspaceScoped) {
+      const dateKey = item.card.date;
+      let bucket = dailyMap.get(dateKey);
+      if (!bucket) {
+        bucket = {
+          sessions: 0,
+          tokens: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          estimatedCostUsd: 0,
+          toolCalls: 0,
+        };
+        dailyMap.set(dateKey, bucket);
+      }
+      bucket.sessions += 1;
+      bucket.tokens += item.card.totalTokens;
+      bucket.inputTokens += item.card.inputTokens;
+      bucket.outputTokens += item.card.outputTokens;
+      bucket.cacheReadTokens += item.card.cacheReadTokens;
+      bucket.estimatedCostUsd += item.card.estimatedCostUsd;
+      bucket.toolCalls += item.card.toolCalls;
+    }
+
+    // Heatmap cells (heatmapDays ending today)
+    const rawHeatmapDays: Array<{
+      date: string;
+      sessions: number;
+      tokens: number;
+      estimatedCostUsd: number;
+    }> = [];
+    let maxHeatmapTokens = 0;
+    for (let i = 0; i < heatmapDays; i++) {
+      const dateKey = addUtcDays(heatmapStartKey, i);
+      const b = dailyMap.get(dateKey);
+      const tokens = b?.tokens ?? 0;
+      if (tokens > maxHeatmapTokens) maxHeatmapTokens = tokens;
+      rawHeatmapDays.push({
+        date: dateKey,
+        sessions: b?.sessions ?? 0,
+        tokens,
+        estimatedCostUsd: round4(b?.estimatedCostUsd ?? 0),
+      });
+    }
+    const heatmap: ContextHeatmapCell[] = rawHeatmapDays.map((cell) => ({
+      ...cell,
+      level: computeHeatmapLevel(cell.tokens, cell.sessions, maxHeatmapTokens),
+    }));
+
+    // Daily trend over rangeDays ending today
+    const dailyTrend: ContextDailyTrendPoint[] = [];
+    for (let i = 0; i < rangeDays; i++) {
+      const dateKey = addUtcDays(rangeStartKey, i);
+      const b = dailyMap.get(dateKey);
+      dailyTrend.push({
+        date: dateKey,
+        sessions: b?.sessions ?? 0,
+        tokens: b?.tokens ?? 0,
+        inputTokens: b?.inputTokens ?? 0,
+        outputTokens: b?.outputTokens ?? 0,
+        cacheReadTokens: b?.cacheReadTokens ?? 0,
+        estimatedCostUsd: round4(b?.estimatedCostUsd ?? 0),
+        toolCalls: b?.toolCalls ?? 0,
+      });
+    }
+
+    // Filter sessions by selectedDate or rangeDays
+    const filtered = workspaceScoped.filter((item) => {
+      if (selectedDate) {
+        return item.card.date === selectedDate;
+      }
+      return item.card.date >= rangeStartKey && item.card.date <= todayKey;
+    });
+
+    // Aggregate KPIs & 6-category composition
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheWriteTokens = 0;
+    let totalTokens = 0;
+    let estimatedCostUsd = 0;
+    let totalToolCalls = 0;
+    let occupancySum = 0;
+
+    const aggRaw = createEmptyCategoryMap();
+    for (const item of filtered) {
+      inputTokens += item.card.inputTokens;
+      outputTokens += item.card.outputTokens;
+      cacheReadTokens += item.card.cacheReadTokens;
+      cacheWriteTokens += item.cacheWriteTokens;
+      totalTokens += item.card.totalTokens;
+      estimatedCostUsd += item.card.estimatedCostUsd;
+      totalToolCalls += item.card.toolCalls;
+      occupancySum += item.card.occupancyPercent;
+
+      for (const cat of CONTEXT_CATEGORY_ORDER) {
+        aggRaw[cat].tokens += item.categoryTokens[cat] ?? 0;
+        aggRaw[cat].bytes += item.categoryBytes[cat] ?? 0;
+        aggRaw[cat].itemCount += item.categoryItems[cat] ?? 0;
+      }
+    }
+
+    const aggCatTotal = CONTEXT_CATEGORY_ORDER.reduce((s, cat) => s + aggRaw[cat].tokens, 0);
+    const aggregateComposition: ContextCategoryBreakdown[] = CONTEXT_CATEGORY_ORDER.map(
+      (category) => {
+        const tokens = aggRaw[category].tokens;
+        const ratio = aggCatTotal > 0 ? round4(tokens / aggCatTotal) : 0;
+        return {
+          category,
+          label: CONTEXT_CATEGORY_LABELS[category],
+          tokens,
+          bytes: aggRaw[category].bytes,
+          ratio,
+          windowRatio: ratio,
+          itemCount: aggRaw[category].itemCount,
+        };
+      },
+    );
+
+    const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens;
+    const cacheHitRate = promptTotal > 0 ? round4(cacheReadTokens / promptTotal) : 0;
+    const avgOccupancyPercent =
+      filtered.length > 0 ? round2(occupancySum / filtered.length) : 0;
+
+    const sessions = filtered
+      .map((item) => item.card)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+    return {
+      generatedAt: now.toISOString(),
+      rangeDays,
+      selectedDate,
+      kpis: {
+        totalSessions: workspaceScoped.length,
+        activeSessionsInRange: filtered.length,
+        totalTokens,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        cacheHitRate,
+        estimatedCostUsd: round4(estimatedCostUsd),
+        totalToolCalls,
+        avgOccupancyPercent,
+      },
+      dailyTrend,
+      heatmap,
+      aggregateComposition,
+      sessions,
+    };
+  }
+}
+
+const aggregatorsByHome = new Map<string, InsightsAggregator>();
+
+export function getInsightsAggregator(pilabHomeDir: string): InsightsAggregator {
+  let agg = aggregatorsByHome.get(pilabHomeDir);
+  if (!agg) {
+    agg = new InsightsAggregator();
+    aggregatorsByHome.set(pilabHomeDir, agg);
+  }
+  return agg;
+}
+
+export function buildGlobalContextInsights(options: GlobalInsightsOptions): ContextInsightsDashboard {
+  return getInsightsAggregator(options.pilabHomeDir).buildDashboard(options);
+}

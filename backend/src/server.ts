@@ -17,8 +17,11 @@ import { annotateSessionExperiments } from "./core/experiment.js";
 import { stateDirectory } from "./core/session-context.js";
 import { saveUploadedFile, UploadError } from "./core/upload.js";
 import { WebSessions } from "./core/web-sessions.js";
+import { handleContextRoutes } from "./plugins/context/index.js";
+import { handleExtensionsRoutes } from "./plugins/extensions-routes.js";
 import { SwarmOrchestrator } from "./swarm/orchestrator.js";
 import {
+  buildSnapshotFromLoaded,
   hasPersistedSwarm,
   readPersistedSwarmMemberSessionIds,
   readPersistedSwarmSummary,
@@ -738,6 +741,47 @@ export function createBackendServer(
           removed: providerId,
           ...(await buildProvidersPayload()),
         });
+        return;
+      }
+
+      // 4b. Extensions Hub: plugins, skills, sub-agents, MCP servers & sidebar preferences
+      if (
+        await handleExtensionsRoutes(req, res, url, {
+          config: loadConfig(configOverrides),
+          agentDir,
+          sendJson,
+          readJsonBody,
+          onExtensionsMutated: () => invalidateIdleSessions(),
+        })
+      ) {
+        return;
+      }
+
+      // 4c. Context Insights (pilab-context): global dashboard, session context, compact & prune
+      if (
+        await handleContextRoutes(req, res, url, {
+          pilabHomeDir: baseConfig.pilabHomeDir,
+          history,
+          getActiveSessionHandle: (sessionId) => sessions.get(sessionId)?.handle,
+          getOrCreateSessionHandle: async (sessionId, opts) => {
+            const entry = await getOrCreateSession(sessionId, {
+              workspaceDir: opts?.workspaceDir,
+            });
+            return entry.handle;
+          },
+          resolveSessionDirs,
+          getSwarmSnapshot: (sessionId) => {
+            const active = swarms.get(sessionId);
+            if (active) return active.getSnapshot();
+            if (!hasPersistedSwarm(baseConfig.pilabHomeDir, sessionId)) return null;
+            const loaded = new SwarmStore(baseConfig.pilabHomeDir, sessionId).loadOrNull();
+            return loaded ? buildSnapshotFromLoaded(loaded) : null;
+          },
+          hasSessionSwarm,
+          sendJson,
+          readJsonBody,
+        })
+      ) {
         return;
       }
 

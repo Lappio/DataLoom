@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadSkillsFromDir, type Skill } from "@earendil-works/pi-coding-agent";
 import type { PiLabConfig } from "../config.js";
+import { PluginRegistry } from "../plugins/registry.js";
 
 // Only explicitly registered factories and PiLab-selected skills may enter a session.
 export const isolatedResources = {
@@ -39,15 +40,24 @@ export function discoverSkills(
   // 2. Optional user-installed skills in ~/.pilab/skills/
   if (!builtinsOnly) scanDir(path.join(config.pilabHomeDir, "skills"), "pilab-user");
 
+  let filtered = collected;
   if (config.enabledSkills.length > 0) {
     const whitelist = new Set(config.enabledSkills.map((s) => s.trim().toLowerCase()));
-    return collected.filter((skill) => whitelist.has(skill.name.toLowerCase()));
+    filtered = filtered.filter((skill) => whitelist.has(skill.name.toLowerCase()));
+  } else if (!builtinsOnly) {
+    // Respect user disabled skills in normal sessions; keep ablation/experiment mode strictly isolated.
+    const disabled = new Set(
+      new PluginRegistry(config.pilabHomeDir).getDisabledSkills().map((s) => s.toLowerCase()),
+    );
+    if (disabled.size > 0) {
+      filtered = filtered.filter((skill) => !disabled.has(skill.name.toLowerCase()));
+    }
   }
 
   // Keep the Swarm orchestration skill hidden from normal single-agent and ablation sessions.
   if (!options.includeSwarmSkill) {
-    return collected.filter((skill) => skill.name.toLowerCase() !== "swarm");
+    return filtered.filter((skill) => skill.name.toLowerCase() !== "swarm");
   }
 
-  return collected;
+  return filtered;
 }

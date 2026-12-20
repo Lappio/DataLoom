@@ -12,6 +12,7 @@ import {
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  Gauge,
   Image as ImageIcon,
   Loader2,
   Network,
@@ -55,6 +56,7 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { UploadConflictPolicy } from "@/lib/api";
+import { parseContextSlashCommand } from "@/lib/extensions-api";
 import {
   getDisplayAttachmentName,
   hasBlockingPendingAttachments,
@@ -70,6 +72,7 @@ import type {
   SwarmSummary,
   ToolCallItem,
 } from "@/lib/types";
+import { ContextOccupancyPill } from "./context";
 import { ModelSelectorPopover } from "./model-selector-popover";
 
 interface ChatPaneProps {
@@ -106,6 +109,11 @@ interface ChatPaneProps {
   swarmSummary?: SwarmSummary | null;
   swarmPaneActive?: boolean;
   onFocusSwarm?: () => void;
+  contextEnabled?: boolean;
+  contextPaneActive?: boolean;
+  contextRefreshNonce?: number;
+  onFocusContext?: () => void;
+  onOpenContextModal?: () => void;
 }
 
 const SLASH_COMMANDS = [
@@ -113,6 +121,11 @@ const SLASH_COMMANDS = [
     command: "/swarm",
     badge: "Multi-Agent",
     description: "启动多智能体 Swarm 协作并打开右侧编排视图",
+  },
+  {
+    command: "/context",
+    badge: "Context",
+    description: "查看当前会话上下文占比、六大类构成与压缩控制",
   },
 ] as const;
 
@@ -294,6 +307,11 @@ export function ChatPane({
   swarmSummary = null,
   swarmPaneActive = false,
   onFocusSwarm,
+  contextEnabled = false,
+  contextPaneActive = false,
+  contextRefreshNonce = 0,
+  onFocusContext,
+  onOpenContextModal,
 }: ChatPaneProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -304,6 +322,7 @@ export function ChatPane({
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(
     null
   );
+  const [slashSelectedIndex, setSlashSelectedIndex] = useState(0);
 
   const isEmptyConversation = !session || session.messages.length === 0;
   const emptyGreetingKey = isEmptyConversation
@@ -364,34 +383,61 @@ export function ChatPane({
       return [];
     }
     const lower = draft.toLowerCase();
-    return SLASH_COMMANDS.filter((item) => item.command.startsWith(lower));
-  }, [draft, slashDismissedDraft]);
+    return SLASH_COMMANDS.filter((item) => {
+      if (item.command === "/context" && !contextEnabled) return false;
+      return item.command.startsWith(lower);
+    });
+  }, [contextEnabled, draft, slashDismissedDraft]);
   const showSlashMenu = matchingSlashCommands.length > 0;
+  const activeSlashIndex =
+    matchingSlashCommands.length > 0
+      ? Math.min(slashSelectedIndex, matchingSlashCommands.length - 1)
+      : 0;
+
+  const triggerSendOrSlash = useCallback(() => {
+    if (contextEnabled && parseContextSlashCommand(draft).isContextCommand) {
+      onDraftChange("");
+      setSlashDismissedDraft(null);
+      onOpenContextModal?.();
+      return;
+    }
+    onSend();
+  }, [contextEnabled, draft, onDraftChange, onOpenContextModal, onSend]);
 
   const completeSlashCommand = useCallback(
-    (command: string) => {
-      onDraftChange(`${command} `);
+    (command: string, executeContextIfDirect = false) => {
+      if (command === "/context" && executeContextIfDirect && contextEnabled) {
+        onDraftChange("");
+        setSlashDismissedDraft(null);
+        onOpenContextModal?.();
+        return;
+      }
+      const nextText = command === "/context" ? command : `${command} `;
+      onDraftChange(nextText);
       setSlashDismissedDraft(null);
       window.requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (el) {
           el.focus();
-          const len = command.length + 1;
+          const len = nextText.length;
           el.setSelectionRange(len, len);
         }
       });
     },
-    [onDraftChange]
+    [contextEnabled, onDraftChange, onOpenContextModal]
   );
 
+  const isContextDraft =
+    contextEnabled && parseContextSlashCommand(draft).isContextCommand;
   const hasBlockingAttachments = hasBlockingPendingAttachments(pendingFiles);
   const canSend =
-    !creating &&
-    !isStreaming &&
-    !isUploading &&
-    session?.deletion !== "pending" &&
-    !hasBlockingAttachments &&
-    (Boolean(draft.trim()) || pendingFiles.length > 0);
+    isContextDraft ||
+    (!creating &&
+      !isStreaming &&
+      !isUploading &&
+      session?.deletion !== "pending" &&
+      !hasBlockingAttachments &&
+      (Boolean(draft.trim()) || pendingFiles.length > 0));
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -402,26 +448,52 @@ export function ChatPane({
           setSlashDismissedDraft(draft);
           return;
         }
-        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        if (e.key === "ArrowDown") {
           e.preventDefault();
-          completeSlashCommand(matchingSlashCommands[0].command);
+          setSlashSelectedIndex((idx) => (idx + 1) % matchingSlashCommands.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setSlashSelectedIndex(
+            (idx) =>
+              (idx - 1 + matchingSlashCommands.length) %
+              matchingSlashCommands.length
+          );
+          return;
+        }
+        if (e.key === "Tab") {
+          e.preventDefault();
+          completeSlashCommand(
+            matchingSlashCommands[activeSlashIndex].command,
+            false
+          );
+          return;
+        }
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          completeSlashCommand(
+            matchingSlashCommands[activeSlashIndex].command,
+            true
+          );
           return;
         }
       }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         if (canSend) {
-          onSend();
+          triggerSendOrSlash();
         }
       }
     },
     [
+      activeSlashIndex,
       canSend,
       completeSlashCommand,
       draft,
       matchingSlashCommands,
-      onSend,
       showSlashMenu,
+      triggerSendOrSlash,
     ]
   );
 
@@ -528,6 +600,23 @@ export function ChatPane({
               {session.mode.replace("-", " ").toUpperCase()}
             </Badge>
           )}
+
+          {contextEnabled &&
+            session &&
+            !session.localDraft &&
+            onFocusContext && (
+              <ContextOccupancyPill
+                sessionId={session.id}
+                workspaceDir={
+                  session.workspaceDir.startsWith("workspace/")
+                    ? undefined
+                    : session.workspaceDir
+                }
+                refreshNonce={contextRefreshNonce}
+                active={contextPaneActive}
+                onClick={onFocusContext}
+              />
+            )}
 
           <Tooltip>
             <TooltipTrigger
@@ -742,44 +831,57 @@ export function ChatPane({
               <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
                 Commands
               </div>
-              {matchingSlashCommands.map((cmd) => (
-                <button
-                  key={cmd.command}
-                  type="button"
-                  role="option"
-                  aria-selected="true"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    completeSlashCommand(cmd.command);
-                  }}
-                  className="flex w-full items-center justify-between gap-3 rounded-lg bg-accent/70 px-2.5 py-2 text-left transition-colors hover:bg-accent cursor-pointer"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand/15 text-brand">
-                      <Network className="size-3.5" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-xs font-semibold text-foreground">
-                          {cmd.command}
-                        </span>
-                        <Badge
-                          variant="outline"
-                          className="h-4 border-brand/35 bg-brand/10 px-1.5 font-mono text-[9px] text-brand"
-                        >
-                          {cmd.badge}
-                        </Badge>
+              {matchingSlashCommands.map((cmd, idx) => {
+                const isSelected = idx === activeSlashIndex;
+                return (
+                  <button
+                    key={cmd.command}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    onMouseEnter={() => setSlashSelectedIndex(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      completeSlashCommand(cmd.command, true);
+                    }}
+                    className={cn(
+                      "flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer",
+                      isSelected
+                        ? "bg-accent/80"
+                        : "hover:bg-accent/50"
+                    )}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand/15 text-brand">
+                        {cmd.command === "/context" ? (
+                          <Gauge className="size-3.5" />
+                        ) : (
+                          <Network className="size-3.5" />
+                        )}
                       </div>
-                      <p className="truncate text-[11px] text-muted-foreground">
-                        {cmd.description}
-                      </p>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-xs font-semibold text-foreground">
+                            {cmd.command}
+                          </span>
+                          <Badge
+                            variant="outline"
+                            className="h-4 border-brand/35 bg-brand/10 px-1.5 font-mono text-[9px] text-brand"
+                          >
+                            {cmd.badge}
+                          </Badge>
+                        </div>
+                        <p className="truncate text-[11px] text-muted-foreground">
+                          {cmd.description}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                  <span className="shrink-0 rounded border border-border bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                    Tab / Enter
-                  </span>
-                </button>
-              ))}
+                    <span className="shrink-0 rounded border border-border bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      {cmd.command === "/context" ? "Enter" : "Tab / Enter"}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -1063,7 +1165,7 @@ export function ChatPane({
                   <Button
                     type="button"
                     size="icon"
-                    onClick={onSend}
+                    onClick={triggerSendOrSlash}
                     disabled={!canSend}
                     title={
                       hasBlockingAttachments

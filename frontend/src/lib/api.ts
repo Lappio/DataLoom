@@ -365,6 +365,20 @@ export type PiLabSseEvent =
       artifacts: ArtifactRecord[];
     }
   | { type: "metrics"; metrics: RunMetricsSnapshot }
+  | {
+      type: "context_usage";
+      tokens: number | null;
+      contextWindow: number;
+      percent: number | null;
+    }
+  | {
+      type: "compaction_end";
+      reason: string;
+      tokensBefore: number;
+      tokensAfter?: number;
+      summary?: string;
+      aborted?: boolean;
+    }
   | { type: "swarm_activated"; snapshot: SwarmSnapshot }
   | { type: "done"; finalText: string; metrics: RunMetricsSnapshot }
   | { type: "error"; message: string };

@@ -2,7 +2,7 @@
 
 ![PiLab banner](./assets/banner.jpg)
 
-# PiLab 0.3.1
+# PiLab 0.4.0
 
 **自主数据科学智能体工作台 — 多智能体 Swarm 协作 · 有状态 Jupyter Kernel · 即插即用技能规范 · 夜间/白天三栏工作台**
 
@@ -83,7 +83,8 @@ flowchart TB
 
 - **左栏（会话与工作区）**：按项目分组管理历史会话、打开任意本地目录（`workspaceDir`）、四种新会话模式（Full、Tools Only、Skills Only、Bare）、夜间/白天一键切换，以及左下角齿轮 **Settings → Providers**（原生管理 **OpenCode Go** 与 **DeepSeek (API)**）。
 - **中栏（AI Elements 对话区）**：集成 **Vercel 官方 AI Elements**（`<Conversation />`、`<Reasoning />`、`<Tool />`、`<CodeBlock />`、`<MessageResponse />`），支持拖拽与点击上传 CSV/Excel，以及 `/swarm` 一键启动多智能体协作。
-- **右栏（可拖拽双模式工作区）**：支持在 **Swarm 协作**（Overview 任务分组与产物时间线、Roster 成员矩阵与单成员模型切换、Board 共享消息板 `@mention` 人工插话、Worker 独立 Jupyter Kernel 实时推理与代码透视）与 **产物检视**（5 大实时标签页 —— **分析报告**、**进度**、**图表产物**、**实验指标**、**文件**）之间一键切换。
+- **右栏（可拖拽多模式工作区）**：支持在 **Swarm 协作**（Overview 任务分组与产物时间线、Roster 成员矩阵与单成员模型切换、Board 共享消息板 `@mention` 人工插话、Worker 独立 Jupyter Kernel 实时推理与代码透视）、**产物检视**（5 大实时标签页 —— **分析报告**、**进度**、**图表产物**、**实验指标**、**文件**）与 **上下文洞察**（内置 `dsh-context` 移植）之间一键切换。
+- **扩展插件管理中心与内置上下文洞察（`0.4.0`）**：左侧栏新增 Antigravity 风格「**扩展插件**」区块（支持折叠与 `⋮` 侧边栏固定显隐开关），统一管理**扩展插件**、**技能与规则（`SKILL.md`）**、**自定义子 Agent** 与 Pi SDK 原生 **MCP 服务器**（`~/.pilab/agent/mcp.json`，消融实验模式自动隔离）；内置一等插件 **`pilab-context`（`dsh-context`）**，提供 90 天跨会话活跃热力图、Provider 锚定六大类上下文构成条、Token/耗时双条带联动高亮、系统提示词 Diff、手动压缩/剪枝与 `/context` 快捷弹窗。
 
 ---
 
