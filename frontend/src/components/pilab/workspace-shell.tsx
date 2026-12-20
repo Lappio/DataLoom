@@ -39,6 +39,7 @@ import {
   hasBlockingPendingAttachments,
   isEmptyFileAttachment,
   reconcilePendingAttachmentsAfterUpload,
+  resolvePostSendDraft,
   uploadPendingAttachmentsForSend,
   uploadSinglePendingAttachment,
   type PendingAttachment,
@@ -1003,7 +1004,8 @@ export function PiLabWorkspace() {
     ) {
       return;
     }
-    const trimmed = draft.trim();
+    const sentDraft = draft;
+    const trimmed = sentDraft.trim();
     if (!trimmed && filesSnapshot.length === 0) return;
 
     // Never send while unresolved duplicate conflicts or 0-byte empty files exist.
@@ -1086,8 +1088,9 @@ export function PiLabWorkspace() {
       return;
     }
 
-    // Only clear draft and uploaded attachments after all uploads have succeeded.
-    setDraft("");
+    // Only clear draft if it is still identical to what was sent; preserve any
+    // edits the user typed while session creation or file uploads were in flight.
+    setDraft((current) => resolvePostSendDraft(current, sentDraft));
     if (uploadedIds.length > 0) {
       const uploadedIdSet = new Set(uploadedIds);
       applyPendingFilesUpdate((prev) =>

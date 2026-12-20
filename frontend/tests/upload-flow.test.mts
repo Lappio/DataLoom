@@ -58,6 +58,7 @@ const {
   isAttachmentUploadedForSession,
   isRetryableAttachmentError,
   reconcilePendingAttachmentsAfterUpload,
+  resolvePostSendDraft,
   uploadPendingAttachmentsForSend,
   uploadSinglePendingAttachment,
 } = uploadsMod;
@@ -688,5 +689,84 @@ describe("pending upload orchestration (Bug 1 & Bug 2)", () => {
       sessionId: "sess_first_click",
     });
     assert.equal(addedResult.ok, false);
+  });
+
+  it("8) resolves post-send draft safely when user edits input during async upload", async () => {
+    // 1) Draft unchanged during upload -> cleared to ""
+    assert.equal(resolvePostSendDraft("请分析销售趋势", "请分析销售趋势"), "");
+    assert.equal(resolvePostSendDraft("  请分析销售趋势  ", "  请分析销售趋势  "), "");
+    assert.equal(resolvePostSendDraft("   ", "   "), "");
+    assert.equal(resolvePostSendDraft("", ""), "");
+
+    // 2) Draft edited during upload -> new draft preserved while original prompt is sent
+    let liveDraft = "请分析销售趋势";
+    const sentDraft = liveDraft;
+    let pending = createPendingAttachments([makeFile("sales.csv", "a,b\n1,2\n")]);
+
+    const uploadRes = await uploadPendingAttachmentsForSend({
+      items: pending,
+      sessionId: "sess_draft_edit",
+      uploader: async (_sid, file) => {
+        // User modifies the composer input while the file is uploading
+        liveDraft = "下一轮请对比华东和华南地区";
+        return {
+          filename: file.name,
+          resolution: "created",
+          size_bytes: file.size,
+          workspaceDir: "/tmp/ws",
+        };
+      },
+      onUpdate: (id, updater) => {
+        pending = pending.map((item) => (item.id === id ? updater(item) : item));
+      },
+    });
+
+    assert.equal(uploadRes.ok, true);
+    liveDraft = resolvePostSendDraft(liveDraft, sentDraft);
+    const payload = buildSendMessagePayload(
+      sentDraft.trim(),
+      uploadRes.uploadedNames
+    );
+    assert.match(payload.finalPrompt, /请分析销售趋势/);
+    assert.doesNotMatch(payload.finalPrompt, /下一轮请对比华东和华南地区/);
+    assert.equal(liveDraft, "下一轮请对比华东和华南地区");
+
+    // 3) Empty initial draft (file-only send) + user types new text during upload -> preserved
+    let fileOnlyDraft = "";
+    const fileOnlySentDraft = fileOnlyDraft;
+    let fileOnlyPending = createPendingAttachments([
+      makeFile("metrics.csv", "k,v\n1,2\n"),
+    ]);
+
+    const fileOnlyRes = await uploadPendingAttachmentsForSend({
+      items: fileOnlyPending,
+      sessionId: "sess_file_only_draft",
+      uploader: async (_sid, file) => {
+        fileOnlyDraft = "顺便帮我检查异常值";
+        return {
+          filename: file.name,
+          resolution: "created",
+          size_bytes: file.size,
+          workspaceDir: "/tmp/ws",
+        };
+      },
+      onUpdate: (id, updater) => {
+        fileOnlyPending = fileOnlyPending.map((item) =>
+          item.id === id ? updater(item) : item
+        );
+      },
+    });
+
+    assert.equal(fileOnlyRes.ok, true);
+    fileOnlyDraft = resolvePostSendDraft(fileOnlyDraft, fileOnlySentDraft);
+    const fileOnlyPayload = buildSendMessagePayload(
+      fileOnlySentDraft.trim(),
+      fileOnlyRes.uploadedNames
+    );
+    assert.equal(fileOnlyPayload.userContent, "已上传数据集：metrics.csv");
+    assert.equal(fileOnlyDraft, "顺便帮我检查异常值");
+
+    // Also preserve new edits when initial draft was whitespace-only
+    assert.equal(resolvePostSendDraft("   新问题", "   "), "   新问题");
   });
 });

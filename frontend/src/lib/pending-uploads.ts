@@ -442,6 +442,18 @@ export function reconcilePendingAttachmentsAfterUpload(params: {
   };
 }
 
+/**
+ * Clears the composer draft after a send completes only if the user has not
+ * edited the input since clicking Send (e.g. while session creation or file
+ * uploads were in flight). Any newly typed text is preserved verbatim.
+ */
+export function resolvePostSendDraft(
+  currentDraft: string,
+  sentDraft: string
+): string {
+  return currentDraft === sentDraft ? "" : currentDraft;
+}
+
 export function buildSendMessagePayload(
   trimmedDraft: string,
   uploadedNames: string[]
