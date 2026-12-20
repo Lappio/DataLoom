@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  Network,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
@@ -65,6 +66,7 @@ import type {
   GeneratedFileRecord,
   ProvidersStateResponse,
   SessionRecord,
+  SwarmSummary,
   ToolCallItem,
 } from "@/lib/types";
 import { ModelSelectorPopover } from "./model-selector-popover";
@@ -98,20 +100,35 @@ interface ChatPaneProps {
   onOpenSettings: () => void;
   onSelectModel?: (providerId: string, modelId: string) => Promise<void> | void;
   onRefreshModels?: () => Promise<void> | void;
+  hasSwarm?: boolean;
+  swarmSummary?: SwarmSummary | null;
+  swarmPaneActive?: boolean;
+  onFocusSwarm?: () => void;
 }
 
-const TOOL_LABELS: Record<string, string> = {
+const SLASH_COMMANDS = [
+  {
+    command: "/swarm",
+    badge: "Multi-Agent",
+    description: "启动多智能体 Swarm 协作并打开右侧编排视图",
+  },
+] as const;
+
+export const TOOL_LABELS: Record<string, string> = {
   execute_python: "execute_python · 有状态 Python 内核",
   inspect_dataset: "inspect_dataset · 数据集安全概览",
   update_plan: "update_plan · 更新任务计划",
   register_artifact: "register_artifact · 登记分析产物",
+  swarm: "swarm · 多智能体编排",
+  swarm_post: "swarm_post · 发送消息板",
+  swarm_read_board: "swarm_read_board · 读取消息板",
   read: "read · 读取文件",
   write: "write · 写入文件",
   edit: "edit · 编辑文件",
   bash: "bash · 终端命令",
 };
 
-function ToolCard({ tc }: { tc: ToolCallItem }) {
+export function ToolCard({ tc }: { tc: ToolCallItem }) {
   const isPython = tc.name === "execute_python" && typeof tc.args?.code === "string";
   const [initialOpen] = useState(
     () => tc.state === "input-available" || tc.state === "output-error"
@@ -254,6 +271,10 @@ export function ChatPane({
   onOpenSettings,
   onSelectModel,
   onRefreshModels,
+  hasSwarm = false,
+  swarmSummary = null,
+  swarmPaneActive = false,
+  onFocusSwarm,
 }: ChatPaneProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -261,6 +282,9 @@ export function ChatPane({
   const lastGreetingIdxRef = useRef<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [greeting, setGreeting] = useState<string | null>(null);
+  const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(
+    null
+  );
 
   const isEmptyConversation = !session || session.messages.length === 0;
   const emptyGreetingKey = isEmptyConversation
@@ -291,6 +315,35 @@ export function ChatPane({
     }
   }, [greetingSeed]);
 
+  const matchingSlashCommands = useMemo(() => {
+    if (
+      !draft.startsWith("/") ||
+      /\s/.test(draft) ||
+      slashDismissedDraft === draft
+    ) {
+      return [];
+    }
+    const lower = draft.toLowerCase();
+    return SLASH_COMMANDS.filter((item) => item.command.startsWith(lower));
+  }, [draft, slashDismissedDraft]);
+  const showSlashMenu = matchingSlashCommands.length > 0;
+
+  const completeSlashCommand = useCallback(
+    (command: string) => {
+      onDraftChange(`${command} `);
+      setSlashDismissedDraft(null);
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = command.length + 1;
+          el.setSelectionRange(len, len);
+        }
+      });
+    },
+    [onDraftChange]
+  );
+
   const hasBlockingAttachments = hasBlockingPendingAttachments(pendingFiles);
   const canSend =
     !isStreaming &&
@@ -301,6 +354,18 @@ export function ChatPane({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (showSlashMenu) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setSlashDismissedDraft(draft);
+          return;
+        }
+        if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+          e.preventDefault();
+          completeSlashCommand(matchingSlashCommands[0].command);
+          return;
+        }
+      }
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         if (canSend) {
@@ -308,7 +373,14 @@ export function ChatPane({
         }
       }
     },
-    [canSend, onSend]
+    [
+      canSend,
+      completeSlashCommand,
+      draft,
+      matchingSlashCommands,
+      onSend,
+      showSlashMenu,
+    ]
   );
 
   const handleDrop = useCallback(
@@ -368,6 +440,46 @@ export function ChatPane({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {hasSwarm && (
+            <button
+              type="button"
+              onClick={onFocusSwarm}
+              data-testid="swarm-status-capsule"
+              title="切换 / 聚焦右侧 Swarm 协作面板"
+              className={cn(
+                "inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors cursor-pointer",
+                swarmPaneActive
+                  ? "border-brand/55 bg-brand/15 text-brand"
+                  : swarmSummary && swarmSummary.workingCount > 0
+                    ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                    : "border-border bg-secondary/75 text-foreground/85 hover:border-brand/40 hover:bg-secondary"
+              )}
+            >
+              <span className="relative flex size-2 shrink-0">
+                {swarmSummary && swarmSummary.workingCount > 0 && (
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                )}
+                <span
+                  className={cn(
+                    "relative inline-flex size-2 rounded-full",
+                    swarmSummary && swarmSummary.workingCount > 0
+                      ? "bg-emerald-500"
+                      : swarmSummary && swarmSummary.waitingCount > 0
+                        ? "bg-amber-500"
+                        : "bg-muted-foreground/60"
+                  )}
+                />
+              </span>
+              <span>
+                {swarmSummary && swarmSummary.workingCount > 0
+                  ? `Swarm · ${swarmSummary.workingCount} working`
+                  : swarmSummary && swarmSummary.waitingCount > 0
+                    ? `Swarm · ${swarmSummary.waitingCount} waiting`
+                    : "Swarm"}
+              </span>
+            </button>
+          )}
+
           {session && (
             <Badge
               variant="outline"
@@ -534,7 +646,58 @@ export function ChatPane({
 
       {/* Floating rounded composer box inspired by Antigravity client */}
       <div className="shrink-0 px-4 pb-4 pt-1">
-        <div className="mx-auto w-full max-w-3xl">
+        <div className="relative mx-auto w-full max-w-3xl">
+          {showSlashMenu && (
+            <div
+              role="listbox"
+              aria-label="斜杠命令菜单"
+              data-testid="slash-command-menu"
+              className="absolute bottom-full left-0 z-40 mb-2 w-full max-w-md overflow-hidden rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg animate-in fade-in-0 slide-in-from-bottom-1 duration-150"
+            >
+              <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                Commands
+              </div>
+              {matchingSlashCommands.map((cmd) => (
+                <button
+                  key={cmd.command}
+                  type="button"
+                  role="option"
+                  aria-selected="true"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    completeSlashCommand(cmd.command);
+                  }}
+                  className="flex w-full items-center justify-between gap-3 rounded-lg bg-accent/70 px-2.5 py-2 text-left transition-colors hover:bg-accent cursor-pointer"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand/15 text-brand">
+                      <Network className="size-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-xs font-semibold text-foreground">
+                          {cmd.command}
+                        </span>
+                        <Badge
+                          variant="outline"
+                          className="h-4 border-brand/35 bg-brand/10 px-1.5 font-mono text-[9px] text-brand"
+                        >
+                          {cmd.badge}
+                        </Badge>
+                      </div>
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        {cmd.description}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="shrink-0 rounded border border-border bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                    Tab / Enter
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="rounded-2xl border border-input bg-card shadow-sm transition-colors focus-within:border-brand/60">
             {/* Pending file attachments */}
             {pendingFiles.length > 0 && (
