@@ -23,6 +23,7 @@ import type { Experiment } from "./experiment.js";
 import { PiLabApplication } from "./application.js";
 import { createNativeModelRuntime, resolveModelAndRuntime, type ModelResolutionSource } from "./model-service.js";
 import { importLegacyState, resolveSessionPaths } from "./paths.js";
+import { ProjectsStore } from "./projects.js";
 import { discoverSkills, isolatedResources } from "./resources.js";
 import { SessionContext, stateDirectory } from "./session-context.js";
 
@@ -170,6 +171,19 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
             thinkingLevel: config.thinkingLevel,
           }),
         );
+      const appendSystemPrompt: string[] = [];
+      if (options.datasetFilename && manager === sessionManager) {
+        appendSystemPrompt.push("Target dataset: " + options.datasetFilename);
+      }
+      if (!options.experiment && paths.isCustomWorkspace) {
+        const projectMeta = new ProjectsStore(config.pilabHomeDir).get(cwd);
+        const projectInstructions = projectMeta?.instructions?.trim();
+        if (projectInstructions) {
+          appendSystemPrompt.push(
+            `Project-specific instructions (from DataLoom Project Settings):\n${projectInstructions}`,
+          );
+        }
+      }
       const services = await createAgentSessionServices({
         cwd,
         agentDir,
@@ -179,10 +193,7 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
           ...isolatedResources,
           extensionFactories: factories,
           skillsOverride: () => ({ skills, diagnostics: [] }),
-          appendSystemPrompt:
-            options.datasetFilename && manager === sessionManager
-              ? ["Target dataset: " + options.datasetFilename]
-              : [],
+          appendSystemPrompt,
         },
       });
       const created = await createAgentSessionFromServices({

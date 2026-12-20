@@ -153,6 +153,21 @@ export interface ChatMessage {
   retryPayload?: RetryMessagePayload;
 }
 
+export interface ProjectMetadata {
+  key: string;
+  workspaceDir: string;
+  name: string;
+  displayName: string;
+  instructions: string;
+  notes: string;
+  defaultMode: Profile;
+  archived: boolean;
+  archivedAt?: string;
+  sessionCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface SessionRecord {
   id: string;
   nativeId?: string;

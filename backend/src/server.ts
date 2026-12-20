@@ -15,6 +15,8 @@ import { loadConfig, type PiLabConfig, resolveSafeWorkspacePath, validateSession
 import { PiLabApplication } from "./core/application.js";
 import { pickLocalDirectory, type PickDirectoryResult } from "./core/directory-picker.js";
 import { annotateSessionExperiments } from "./core/experiment.js";
+import { normalizeProjectKey, projectCapabilities, ProjectsStore } from "./core/projects.js";
+import { handleProjectsRoutes } from "./core/projects-routes.js";
 import { stateDirectory } from "./core/session-context.js";
 import { saveUploadedFile, UploadError } from "./core/upload.js";
 import { WebSessions } from "./core/web-sessions.js";
@@ -343,6 +345,7 @@ export function createBackendServer(
   const application = new PiLabApplication(baseConfig);
   const runtimeClient = application.client;
   const history = new WebSessions(baseConfig.pilabHomeDir);
+  const projectsStore = new ProjectsStore(baseConfig.pilabHomeDir);
   const opening = new Map<string, Promise<ActiveSessionEntry>>();
   const closing = new Map<string, Promise<boolean>>();
   const exclusiveLocks = new Set<string>();
@@ -623,6 +626,20 @@ export function createBackendServer(
   async function invalidateIdleSessions() {
     for (const [id, entry] of sessions.entries()) {
       if (!entry.busy && !exclusiveLocks.has(id) && !closing.has(id)) {
+        await entry.handle.dispose();
+        sessions.delete(id);
+      }
+    }
+  }
+
+  async function invalidateIdleSessionsForWorkspace(projectKey: string) {
+    for (const [id, entry] of sessions.entries()) {
+      if (
+        !entry.busy &&
+        !exclusiveLocks.has(id) &&
+        !closing.has(id) &&
+        normalizeProjectKey(entry.handle.sessionWorkspace) === projectKey
+      ) {
         await entry.handle.dispose();
         sessions.delete(id);
       }
@@ -1070,6 +1087,33 @@ export function createBackendServer(
         return;
       }
 
+      // 4d. Projects: list, update project settings / archive state, remove project metadata & sessions
+      if (
+        await handleProjectsRoutes(req, res, url, {
+          projectsStore,
+          history,
+          listActiveSessionWorkspaces: () => {
+            const items: Array<{ sessionId: string; workspaceDir: string }> = [];
+            for (const [sessionId, entry] of sessions.entries()) {
+              items.push({ sessionId, workspaceDir: entry.handle.sessionWorkspace });
+            }
+            for (const [sessionId, workspaceDir] of sessionWorkspaces.entries()) {
+              if (!sessions.has(sessionId)) {
+                items.push({ sessionId, workspaceDir });
+              }
+            }
+            return items;
+          },
+          assertWorkspaceDirAllowed: (dir) => assertWorkspaceDirAllowed(dir, baseConfig.pilabHomeDir),
+          deleteSession,
+          invalidateIdleSessionsForWorkspace,
+          sendJson,
+          readJsonBody,
+        })
+      ) {
+        return;
+      }
+
       // 5. List active sessions
       if (req.method === "GET" && pathname === "/api/sessions") {
         if (url.searchParams.has("history")) {
@@ -1111,12 +1155,25 @@ export function createBackendServer(
           provider: body.provider,
           model: body.model,
         });
+        const resolvedProjectDir = body.workspaceDir?.trim()
+          ? assertWorkspaceDirAllowed(body.workspaceDir, baseConfig.pilabHomeDir)
+          : undefined;
+        const projectRecord =
+          resolvedProjectDir && !history.get(sessionId)
+            ? projectsStore.get(resolvedProjectDir)
+            : undefined;
+        const inheritedCaps =
+          projectRecord?.defaultMode &&
+          body.enableCustomTools === undefined &&
+          body.enableSkills === undefined
+            ? projectCapabilities(projectRecord.defaultMode)
+            : undefined;
         const entry = await getOrCreateSession(sessionId, {
-          workspaceDir: body.workspaceDir,
+          workspaceDir: resolvedProjectDir,
           provider: desired?.provider ?? body.provider,
           model: desired?.model ?? body.model,
-          enableCustomTools: body.enableCustomTools,
-          enableSkills: body.enableSkills,
+          enableCustomTools: body.enableCustomTools ?? inheritedCaps?.enableCustomTools,
+          enableSkills: body.enableSkills ?? inheritedCaps?.enableSkills,
         });
         assertNotClosing(sessionId);
         if (desired && !entry.busy && !exclusiveLocks.has(sessionId)) {
@@ -1256,12 +1313,25 @@ export function createBackendServer(
           sendJson(res, 409, { error: `Session "${sessionId}" is busy with an exclusive context operation.` });
           return;
         }
+        const resolvedProjectDir = body.workspaceDir?.trim()
+          ? assertWorkspaceDirAllowed(body.workspaceDir, baseConfig.pilabHomeDir)
+          : undefined;
+        const projectRecord =
+          resolvedProjectDir && !history.get(sessionId)
+            ? projectsStore.get(resolvedProjectDir)
+            : undefined;
+        const inheritedCaps =
+          projectRecord?.defaultMode &&
+          body.enableCustomTools === undefined &&
+          body.enableSkills === undefined
+            ? projectCapabilities(projectRecord.defaultMode)
+            : undefined;
         const entry = await getOrCreateSession(sessionId, {
-          workspaceDir: body.workspaceDir,
+          workspaceDir: resolvedProjectDir,
           provider: desired?.provider ?? body.provider,
           model: desired?.model ?? body.model,
-          enableCustomTools: body.enableCustomTools,
-          enableSkills: body.enableSkills,
+          enableCustomTools: body.enableCustomTools ?? inheritedCaps?.enableCustomTools,
+          enableSkills: body.enableSkills ?? inheritedCaps?.enableSkills,
         });
 
         assertNotClosing(sessionId);
