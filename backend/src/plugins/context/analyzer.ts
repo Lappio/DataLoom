@@ -402,6 +402,72 @@ function usagePromptTokens(usage?: Usage): number {
   return (usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
 }
 
+function estimateCompactionTokensAfter(
+  branchEntries: SessionEntry[],
+  compactionIdx: number,
+  entry: CompactionEntry,
+  fallbackSystemTokens: number,
+  fallbackToolsTokens: number,
+): number {
+  let total = estimateTextTokens(entry.summary || "");
+  if (entry.systemMessage) {
+    total += estimateTextTokens(extractTextFromSystemMessage(entry.systemMessage));
+    if (Array.isArray(entry.systemMessage.toolsAdded)) {
+      for (const tool of entry.systemMessage.toolsAdded) {
+        const parametersJson = safeJsonStringify(tool.parameters ?? {});
+        const combined = `${tool.name}\n${tool.description ?? ""}\n${parametersJson}`;
+        total += estimateTextTokens(combined) + 12;
+      }
+    } else {
+      total += fallbackToolsTokens;
+    }
+  } else {
+    total += fallbackSystemTokens + fallbackToolsTokens;
+  }
+
+  if (!entry.firstKeptEntryId || entry.firstKeptEntryId === entry.id) {
+    return total;
+  }
+
+  const keptStartIdx = branchEntries.findIndex(
+    (e, idx) => idx < compactionIdx && e.id === entry.firstKeptEntryId,
+  );
+  if (keptStartIdx < 0) return total;
+
+  const editsBeforeCompaction = new Map<string, ContextEditEntry>();
+  for (let i = keptStartIdx; i < compactionIdx; i++) {
+    const e = branchEntries[i];
+    if (e.type === "context_edit") {
+      editsBeforeCompaction.set(e.targetId, e);
+    }
+  }
+
+  for (let i = keptStartIdx; i < compactionIdx; i++) {
+    const kept = branchEntries[i];
+    const edit = editsBeforeCompaction.get(kept.id);
+    if (edit) {
+      if (edit.replacement === null) continue;
+      total += estimateContentTokens(edit.replacement.content).tokens;
+      continue;
+    }
+    if (kept.type === "message") {
+      const role = kept.message.role;
+      if (role === "system") continue;
+      if (role === "bashExecution") {
+        if ((kept.message as { excludeFromContext?: boolean }).excludeFromContext) continue;
+        total += estimateContentTokens(kept.message).tokens;
+      } else {
+        total += estimateContentTokens((kept.message as { content?: unknown }).content).tokens;
+      }
+    } else if (kept.type === "custom_message") {
+      total += estimateContentTokens(kept.content).tokens;
+    } else if (kept.type === "branch_summary") {
+      total += estimateTextTokens(kept.summary || "");
+    }
+  }
+  return total;
+}
+
 function readPersistedSwarmReadOnly(pilabHomeDir: string, sessionId: string): SwarmSnapshot | null {
   try {
     const dir = swarmDirectory(pilabHomeDir, sessionId);
@@ -1288,15 +1354,101 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
   let prunedPending = false;
   let assistantTurnOrdinal = 0;
   let lastAssistantTimestampMs: number | null = null;
+  const fallbackToolsTokens = toolSchemas.reduce((sum, t) => sum + t.estimatedTokens, 0);
 
-  for (const entry of branchEntries) {
+  type LedgerTurnMetricRecord = Extract<ContextLedgerRecord, { type: "turn_metrics" }>;
+  const LEDGER_TURN_TS_TOLERANCE_MS = 5_000;
+  const ledgerTurnByEntryId = new Map<string, number>();
+  ledgerTurnMetrics.forEach((rec, idx) => {
+    if (rec.entryId && !ledgerTurnByEntryId.has(rec.entryId)) {
+      ledgerTurnByEntryId.set(rec.entryId, idx);
+    }
+  });
+  const usedLedgerTurnIndices = new Set<number>();
+  let ledgerTurnCursor = 0;
+
+  const matchLedgerTurn = (
+    entryId: string,
+    entryTimestampIso: string,
+    am: AssistantMessage,
+  ): LedgerTurnMetricRecord | undefined => {
+    if (ledgerTurnMetrics.length === 0) return undefined;
+
+    const byIdIdx = ledgerTurnByEntryId.get(entryId);
+    if (byIdIdx !== undefined && !usedLedgerTurnIndices.has(byIdIdx)) {
+      usedLedgerTurnIndices.add(byIdIdx);
+      ledgerTurnCursor = Math.max(ledgerTurnCursor, byIdIdx + 1);
+      return ledgerTurnMetrics[byIdIdx];
+    }
+
+    const msgTs =
+      typeof am.timestamp === "number" && Number.isFinite(am.timestamp) ? am.timestamp : null;
+    if (msgTs !== null) {
+      for (let i = ledgerTurnCursor; i < ledgerTurnMetrics.length; i++) {
+        if (usedLedgerTurnIndices.has(i)) continue;
+        const candidate = ledgerTurnMetrics[i];
+        if (candidate.entryId && candidate.entryId !== entryId) continue;
+        if (candidate.messageTimestamp === msgTs) {
+          usedLedgerTurnIndices.add(i);
+          ledgerTurnCursor = Math.max(ledgerTurnCursor, i + 1);
+          return candidate;
+        }
+      }
+    }
+
+    const entryTsMs = Date.parse(entryTimestampIso);
+    if (!Number.isFinite(entryTsMs)) return undefined;
+
+    let bestIdx = -1;
+    let bestDelta = Infinity;
+    for (let i = ledgerTurnCursor; i < ledgerTurnMetrics.length; i++) {
+      if (usedLedgerTurnIndices.has(i)) continue;
+      const candidate = ledgerTurnMetrics[i];
+      if (candidate.entryId && candidate.entryId !== entryId) continue;
+      if (
+        msgTs !== null &&
+        typeof candidate.messageTimestamp === "number" &&
+        Number.isFinite(candidate.messageTimestamp) &&
+        candidate.messageTimestamp !== msgTs
+      ) {
+        continue;
+      }
+      const candTsMs = Date.parse(candidate.ts);
+      if (!Number.isFinite(candTsMs)) continue;
+      const delta = Math.abs(candTsMs - entryTsMs);
+      if (delta <= LEDGER_TURN_TS_TOLERANCE_MS && delta < bestDelta) {
+        bestDelta = delta;
+        bestIdx = i;
+      } else if (candTsMs > entryTsMs + LEDGER_TURN_TS_TOLERANCE_MS) {
+        break;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      usedLedgerTurnIndices.add(bestIdx);
+      ledgerTurnCursor = Math.max(ledgerTurnCursor, bestIdx + 1);
+      return ledgerTurnMetrics[bestIdx];
+    }
+    return undefined;
+  };
+
+  for (let branchIdx = 0; branchIdx < branchEntries.length; branchIdx++) {
+    const entry = branchEntries[branchIdx];
     if (entry.type === "compaction") {
       compactionCount++;
       compactedPending = true;
       const ledgerMatch = ledgerCompactions.find(
         (c) => c.tokensBefore === entry.tokensBefore && Math.abs(Date.parse(c.ts) - Date.parse(entry.timestamp)) < 30_000,
       );
-      const tokensAfter = ledgerMatch?.tokensAfter ?? estimateTextTokens(entry.summary || "");
+      const tokensAfter =
+        ledgerMatch?.tokensAfter ??
+        estimateCompactionTokensAfter(
+          branchEntries,
+          branchIdx,
+          entry,
+          systemPromptSnapshot.estimatedTokens,
+          fallbackToolsTokens,
+        );
       events.push({
         id: entry.id,
         type: "compaction",
@@ -1453,7 +1605,7 @@ export function analyzeSessionContext(options: AnalyzeSessionOptions): SessionCo
 
     if (entry.message.role === "assistant") {
       const am = entry.message as AssistantMessage;
-      const ledgerTurn = ledgerTurnMetrics[assistantTurnOrdinal];
+      const ledgerTurn = matchLedgerTurn(entry.id, entry.timestamp, am);
       assistantTurnOrdinal++;
 
       const u = am.usage;

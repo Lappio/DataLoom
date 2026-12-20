@@ -595,21 +595,19 @@ export function PiLabWorkspace() {
   );
 
   const handleToggleExtensionsCollapsed = useCallback(() => {
-    let nextCollapsed = false;
-    setExtensionsState((prev) => {
-      nextCollapsed = !prev.preferences.sidebarExtensionsCollapsed;
-      writeCachedSidebarExtensionsCollapsed(nextCollapsed);
-      return {
-        ...prev,
-        preferences: {
-          ...prev.preferences,
-          sidebarExtensionsCollapsed: nextCollapsed,
-        },
-      };
-    });
-    void updateExtensionsPreferences({
-      sidebarExtensionsCollapsed: nextCollapsed,
-    })
+    const nextCollapsed = !extensionsState.preferences.sidebarExtensionsCollapsed;
+    writeCachedSidebarExtensionsCollapsed(nextCollapsed);
+    setExtensionsState((prev) => ({
+      ...prev,
+      preferences: {
+        ...prev.preferences,
+        sidebarExtensionsCollapsed: nextCollapsed,
+      },
+    }));
+    void updateExtensionsPreferences(
+      { sidebarExtensionsCollapsed: nextCollapsed },
+      activeWorkspaceDirForExtensions
+    )
       .then((updated) => {
         setExtensionsState(updated);
         writeCachedSidebarExtensionsCollapsed(
@@ -619,7 +617,10 @@ export function PiLabWorkspace() {
       .catch(() => {
         // Optimistic state + localStorage mirror remain active if offline
       });
-  }, []);
+  }, [
+    activeWorkspaceDirForExtensions,
+    extensionsState.preferences.sidebarExtensionsCollapsed,
+  ]);
 
   const handleTogglePluginSidebarPin = useCallback(
     (pluginId: string, showInSidebar: boolean) => {
@@ -629,7 +630,11 @@ export function PiLabWorkspace() {
           p.id === pluginId ? { ...p, showInSidebar } : p
         ),
       }));
-      void updateExtensionPlugin(pluginId, { showInSidebar })
+      void updateExtensionPlugin(
+        pluginId,
+        { showInSidebar },
+        activeWorkspaceDirForExtensions
+      )
         .then((updated) => {
           setExtensionsState(updated);
         })
@@ -637,7 +642,7 @@ export function PiLabWorkspace() {
           void handleRefreshExtensions();
         });
     },
-    [handleRefreshExtensions]
+    [activeWorkspaceDirForExtensions, handleRefreshExtensions]
   );
 
   const handleOpenExtensions = useCallback(() => {

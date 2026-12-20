@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   ExternalLink,
@@ -127,86 +127,149 @@ export function ContextQuickModal({
   onOpenFullPanel,
 }: ContextQuickModalProps) {
   const [quick, setQuick] = useState<QuickContextSnapshot | null>(null);
-  const [loadedSessionId, setLoadedSessionId] = useState<string | null>(null);
+  const [settledSessionId, setSettledSessionId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showInstructions, setShowInstructions] = useState(false);
   const [customInstructions, setCustomInstructions] = useState("");
-  const [compacting, setCompacting] = useState(false);
+  const [compactingSessionId, setCompactingSessionId] = useState<string | null>(
+    null
+  );
   const [compactFeedback, setCompactFeedback] = useState<string | null>(null);
+
+  const compacting = Boolean(sessionId && compactingSessionId === sessionId);
+
+  const scopeKey = open ? (sessionId ?? "__no_session__") : "__closed__";
+  const [prevScopeKey, setPrevScopeKey] = useState(scopeKey);
+  if (prevScopeKey !== scopeKey) {
+    setPrevScopeKey(scopeKey);
+    setSettledSessionId(null);
+    setRefreshing(false);
+    setError(null);
+    setShowInstructions(false);
+    setCustomInstructions("");
+    setCompactFeedback(null);
+  }
+
+  const manualAbortRef = useRef<AbortController | null>(null);
+  const activeScopeRef = useRef<string>(scopeKey);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+  }, [scopeKey]);
+
+  const effectiveQuick =
+    sessionId && quick?.sessionId === sessionId ? quick : null;
 
   const loading =
     Boolean(open && sessionId) &&
-    (refreshing || (loadedSessionId !== sessionId && error === null));
+    (refreshing || settledSessionId !== sessionId);
 
   const loadQuick = useCallback(
     async (signal?: AbortSignal) => {
       if (!sessionId) return;
+      manualAbortRef.current?.abort();
+      const controller = signal ? null : new AbortController();
+      if (controller) {
+        manualAbortRef.current = controller;
+      }
+      const activeSignal = signal ?? controller?.signal;
       setRefreshing(true);
       setError(null);
       try {
-        const res = await fetchQuickContext(sessionId, { workspaceDir, signal });
-        if (!signal?.aborted) {
+        const res = await fetchQuickContext(sessionId, {
+          workspaceDir,
+          signal: activeSignal,
+        });
+        if (!activeSignal?.aborted) {
           setQuick(res);
-          setLoadedSessionId(sessionId);
+          setSettledSessionId(sessionId);
         }
       } catch (err) {
-        if (!signal?.aborted) {
+        if (!activeSignal?.aborted) {
           setError(err instanceof Error ? err.message : "加载上下文快照失败");
+          setSettledSessionId(sessionId);
         }
       } finally {
-        if (!signal?.aborted) setRefreshing(false);
+        if (!activeSignal?.aborted) setRefreshing(false);
       }
     },
     [sessionId, workspaceDir]
   );
 
   useEffect(() => {
-    if (!open || !sessionId) return;
+    if (!open || !sessionId) {
+      manualAbortRef.current?.abort();
+      return;
+    }
     const controller = new AbortController();
     fetchQuickContext(sessionId, { workspaceDir, signal: controller.signal })
       .then((res) => {
         if (controller.signal.aborted) return;
         setQuick(res);
-        setLoadedSessionId(sessionId);
+        setSettledSessionId(sessionId);
         setError(null);
         setCompactFeedback(null);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : "加载上下文快照失败");
+        setSettledSessionId(sessionId);
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      manualAbortRef.current?.abort();
+    };
   }, [open, sessionId, workspaceDir]);
 
   const handleCompact = async () => {
     if (!sessionId || compacting || isStreaming) return;
-    setCompacting(true);
+    const targetSessionId = sessionId;
+    setCompactingSessionId(targetSessionId);
     setError(null);
     setCompactFeedback(null);
     try {
-      const res = await compactSessionContext(sessionId, {
+      const res = await compactSessionContext(targetSessionId, {
         customInstructions: customInstructions.trim() || undefined,
         workspaceDir,
       });
+      if (activeScopeRef.current !== targetSessionId) {
+        return;
+      }
       setCustomInstructions("");
       setShowInstructions(false);
       const before = formatTokens(res.tokensBefore);
       const after = formatTokens(res.tokensAfter);
       setCompactFeedback(`压缩完成：${before} → ${after} tokens`);
-      await loadQuick();
+      if (res.snapshot) {
+        setQuick({
+          sessionId: res.snapshot.sessionId,
+          model: res.snapshot.model,
+          occupancy: res.snapshot.occupancy,
+          composition: res.snapshot.composition,
+          recentTurns: res.snapshot.turns.slice(-5),
+          totals: res.snapshot.totals,
+          updatedAt: res.snapshot.updatedAt,
+        });
+        setSettledSessionId(targetSessionId);
+      } else {
+        await loadQuick();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "上下文压缩失败");
+      if (activeScopeRef.current === targetSessionId) {
+        setError(err instanceof Error ? err.message : "上下文压缩失败");
+      }
     } finally {
-      setCompacting(false);
+      setCompactingSessionId((prev) =>
+        prev === targetSessionId ? null : prev
+      );
     }
   };
 
-  const occupancy = quick?.occupancy;
+  const occupancy = effectiveQuick?.occupancy;
   const tone = occupancyTone(occupancy?.percent);
   const toneCls = occupancyToneClasses(tone);
   const pct = Math.max(0, Math.min(100, occupancy?.percent ?? 0));
-  const recentTurns = (quick?.recentTurns ?? []).slice(-5);
+  const recentTurns = (effectiveQuick?.recentTurns ?? []).slice(-5);
   const maxTurnTokens = Math.max(
     1,
     ...recentTurns.map((t) => Math.max(t.contextTokens, t.inputTokens))
@@ -242,8 +305,8 @@ export function ContextQuickModal({
             )}
           </div>
           <DialogDescription>
-            {quick?.model?.modelId
-              ? `${quick.model.provider ? `${quick.model.provider} / ` : ""}${quick.model.modelId} · 窗口 ${formatTokens(quick.model.contextWindow)}`
+            {effectiveQuick?.model?.modelId
+              ? `${effectiveQuick.model.provider ? `${effectiveQuick.model.provider} / ` : ""}${effectiveQuick.model.modelId} · 窗口 ${formatTokens(effectiveQuick.model.contextWindow)}`
               : "零 LLM 调用实时检查当前会话上下文构成与占用压力"}
           </DialogDescription>
         </DialogHeader>
@@ -252,16 +315,16 @@ export function ContextQuickModal({
           <div className="rounded-xl border border-dashed p-6 text-center text-xs text-muted-foreground">
             当前暂无活跃会话。发送第一条消息后即可查看实时上下文构成。
           </div>
-        ) : loading && !quick ? (
+        ) : loading && !effectiveQuick ? (
           <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
             <Loader2 className="size-4 animate-spin text-brand" />
             正在分析当前会话上下文...
           </div>
-        ) : error && !quick ? (
+        ) : error && !effectiveQuick ? (
           <div className="rounded-xl border border-destructive/30 bg-destructive/8 p-4 text-xs text-destructive">
             {error}
           </div>
-        ) : quick ? (
+        ) : effectiveQuick ? (
           <div className="space-y-4">
             {/* Occupancy Gauge */}
             <div className="rounded-xl border border-border/80 bg-card/70 p-3.5 space-y-2.5">
@@ -301,18 +364,18 @@ export function ContextQuickModal({
                 <span>
                   缓存命中{" "}
                   <strong className="font-mono text-foreground">
-                    {formatRatePercent(quick.totals?.cacheHitRate ?? 0, 0)}
+                    {formatRatePercent(effectiveQuick.totals?.cacheHitRate ?? 0, 0)}
                   </strong>
                 </span>
                 <span>
                   累计费用{" "}
                   <strong className="font-mono text-foreground">
-                    {formatCostUsd(quick.totals?.estimatedCostUsd ?? 0)}
+                    {formatCostUsd(effectiveQuick.totals?.estimatedCostUsd ?? 0)}
                   </strong>
                 </span>
                 <span>
-                  {quick.totals?.turns ?? 0} 轮 · {quick.totals?.toolCalls ?? 0}{" "}
-                  次工具
+                  {effectiveQuick.totals?.turns ?? 0} 轮 ·{" "}
+                  {effectiveQuick.totals?.toolCalls ?? 0} 次工具
                 </span>
               </div>
             </div>
@@ -323,7 +386,7 @@ export function ContextQuickModal({
                 六大类上下文构成
               </div>
               <CompositionStackedBar
-                slices={quick.composition}
+                slices={effectiveQuick.composition}
                 contextWindow={occupancy?.contextWindow}
                 totalTokens={occupancy?.tokens}
                 compact
@@ -438,7 +501,7 @@ export function ContextQuickModal({
 
         <DialogFooter className="gap-2 sm:justify-between">
           <div className="flex items-center gap-2">
-            {sessionId && quick && !showInstructions && (
+            {sessionId && effectiveQuick && !showInstructions && (
               <Button
                 type="button"
                 variant="outline"

@@ -284,6 +284,57 @@ function toItemRecord(entry: McpServerEntry, projectTrusted: boolean): McpServer
   };
 }
 
+function inspectUntrustedProjectEntries(
+  filePath: string,
+  globalMap: Map<string, McpServerEntry>,
+): McpServerItemRecord[] {
+  if (!fs.existsSync(filePath)) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripBom(fs.readFileSync(filePath, "utf-8")));
+  } catch {
+    return [];
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.mcpServers)) return [];
+
+  const items: McpServerItemRecord[] = [];
+  for (const [name, value] of Object.entries(parsed.mcpServers)) {
+    if (isRecord(value) && isMcpServerOverride(value)) {
+      const base = globalMap.get(name);
+      const extra = Object.keys(value).filter((k) => !OVERRIDE_KEYS.has(k));
+      if (!base || extra.length > 0) continue;
+      const merged = validateMcpServerConfig(name, { ...base.config, ...value });
+      if (typeof merged === "string") continue;
+      items.push(
+        toItemRecord(
+          { name, config: merged, source: filePath, scope: "project", override: filePath },
+          false,
+        ),
+      );
+      continue;
+    }
+
+    const validated = validateMcpServerConfig(name, value);
+    if (typeof validated === "string") continue;
+    if ("url" in validated && (validated as { auth?: unknown }).auth) continue;
+    items.push(
+      toItemRecord({ name, config: validated, source: filePath, scope: "project" }, false),
+    );
+  }
+  return items;
+}
+
+function hasProjectServerEntry(filePath: string | undefined, name: string): boolean {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  try {
+    const parsed = JSON.parse(stripBom(fs.readFileSync(filePath, "utf-8")));
+    if (!isRecord(parsed) || !isRecord(parsed.mcpServers)) return false;
+    return Object.prototype.hasOwnProperty.call(parsed.mcpServers, name);
+  } catch {
+    return false;
+  }
+}
+
 export class McpManager {
   readonly agentDir: string;
   readonly globalConfigPath: string;
@@ -342,23 +393,14 @@ export class McpManager {
       };
     }
 
-    const inspectState: {
-      servers: Map<string, McpServerEntry>;
-      autoEnableCodemode?: boolean;
-      errors: string[];
-    } = { servers: new Map(), errors: [] };
-    readConfigFile(configPath, "project", inspectState);
-    // Also count override entries if any exist in mcpServers
-    let rawCount = inspectState.servers.size;
-    if (rawCount === 0) {
-      try {
-        const parsed = JSON.parse(stripBom(fs.readFileSync(configPath, "utf-8")));
-        if (isRecord(parsed) && isRecord(parsed.mcpServers)) {
-          rawCount = Object.keys(parsed.mcpServers).length;
-        }
-      } catch {
-        // Ignore parse error; already captured
+    let rawCount = 0;
+    try {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(configPath, "utf-8")));
+      if (isRecord(parsed) && isRecord(parsed.mcpServers)) {
+        rawCount = Object.keys(parsed.mcpServers).length;
       }
+    } catch {
+      // Ignore parse error; count stays 0
     }
 
     return {
@@ -375,11 +417,31 @@ export class McpManager {
     options: { projectTrusted?: boolean; includeUntrustedProject?: boolean } = {},
   ): McpServerItemRecord[] {
     const projectTrusted = options.projectTrusted === true;
-    const includeProject = projectTrusted || options.includeUntrustedProject === true;
-    const loaded = this.loadConfig(workspaceDir, { trustProject: includeProject });
-    return loaded.servers
-      .map((entry) => toItemRecord(entry, projectTrusted))
-      .sort((a, b) => a.name.localeCompare(b.name, "en"));
+    if (projectTrusted) {
+      const loaded = this.loadConfig(workspaceDir, { trustProject: true });
+      return loaded.servers
+        .map((entry) => toItemRecord(entry, true))
+        .sort((a, b) => a.name.localeCompare(b.name, "en"));
+    }
+
+    // Untrusted workspace: keep global servers completely intact (never overwritten or masked
+    // by untrusted .pi/mcp.json entries or overrides) and surface untrusted project entries
+    // separately with scope: "project", trusted: false.
+    const globalLoaded = this.loadConfig(workspaceDir, { trustProject: false });
+    const items = globalLoaded.servers.map((entry) => toItemRecord(entry, false));
+    if (options.includeUntrustedProject === true) {
+      const projectConfig = this.projectConfigPath(workspaceDir);
+      if (projectConfig && fs.existsSync(projectConfig)) {
+        const globalMap = new Map(globalLoaded.servers.map((entry) => [entry.name, entry]));
+        items.push(...inspectUntrustedProjectEntries(projectConfig, globalMap));
+      }
+    }
+    return items.sort((a, b) => {
+      const byName = a.name.localeCompare(b.name, "en");
+      if (byName !== 0) return byName;
+      if (a.scope === b.scope) return 0;
+      return a.scope === "global" ? -1 : 1;
+    });
   }
 
   getEnabledExposures(
@@ -545,22 +607,83 @@ export class McpManager {
         `Invalid exposure "${patch.exposure}": expected one of ${MCP_EXPOSURES.join(", ")}.`,
       );
     }
+    if (patch.scope !== undefined && patch.scope !== "global" && patch.scope !== "project") {
+      throw new ExtensionsError(
+        400,
+        `Invalid scope "${String(patch.scope)}": expected "global" or "project".`,
+      );
+    }
 
     const projectTrusted = options.projectTrusted === true;
-    const loaded = this.loadConfig(workspaceDir, { trustProject: true });
-    const found = loaded.servers.find((s) => s.name === name);
-    if (!found) {
-      throw new ExtensionsError(404, `MCP server "${name}" not found.`);
+    const projectConfig = this.projectConfigPath(workspaceDir);
+    const requestedScope = patch.scope;
+
+    if (requestedScope === "global") {
+      const globalLoaded = this.loadConfig(undefined, { trustProject: false });
+      const globalFound = globalLoaded.servers.find((s) => s.name === name);
+      if (!globalFound) {
+        throw new ExtensionsError(404, `Global MCP server "${name}" not found.`);
+      }
+      if (projectTrusted && projectConfig) {
+        const mergedLoaded = this.loadConfig(workspaceDir, { trustProject: true });
+        const mergedFound = mergedLoaded.servers.find((s) => s.name === name);
+        if (mergedFound?.override) {
+          this.updateConfigEntry(mergedFound.override, name, patch, { override: true });
+          return;
+        }
+      }
+      this.updateConfigEntry(this.globalConfigPath, name, patch, { override: false });
+      return;
     }
-    if ((found.scope === "project" || found.override) && !projectTrusted) {
+
+    if (requestedScope === "project") {
+      if (!projectConfig || !hasProjectServerEntry(projectConfig, name)) {
+        throw new ExtensionsError(404, `Project MCP server "${name}" not found.`);
+      }
+      if (!projectTrusted) {
+        throw new ExtensionsError(
+          403,
+          `Project MCP server "${name}" belongs to an untrusted workspace. Authorize this project's MCP configuration first.`,
+        );
+      }
+      const loaded = this.loadConfig(workspaceDir, { trustProject: true });
+      const found = loaded.servers.find(
+        (s) => s.name === name && (s.scope === "project" || s.override !== undefined),
+      );
+      if (!found) {
+        throw new ExtensionsError(404, `Project MCP server "${name}" not found.`);
+      }
+      const targetPath = found.override ?? found.source;
+      this.updateConfigEntry(targetPath, name, patch, { override: found.override !== undefined });
+      return;
+    }
+
+    if (projectTrusted) {
+      const loaded = this.loadConfig(workspaceDir, { trustProject: true });
+      const found = loaded.servers.find((s) => s.name === name);
+      if (!found) {
+        throw new ExtensionsError(404, `MCP server "${name}" not found.`);
+      }
+      const targetPath = found.override ?? found.source;
+      this.updateConfigEntry(targetPath, name, patch, { override: found.override !== undefined });
+      return;
+    }
+
+    // Untrusted workspace with unspecified scope: manage global server if present;
+    // never let an untrusted project entry shadow or block global server updates.
+    const globalLoaded = this.loadConfig(undefined, { trustProject: false });
+    const globalFound = globalLoaded.servers.find((s) => s.name === name);
+    if (globalFound) {
+      this.updateConfigEntry(this.globalConfigPath, name, patch, { override: false });
+      return;
+    }
+    if (projectConfig && hasProjectServerEntry(projectConfig, name)) {
       throw new ExtensionsError(
         403,
         `Project MCP server "${name}" belongs to an untrusted workspace. Authorize this project's MCP configuration first.`,
       );
     }
-
-    const targetPath = found.override ?? found.source;
-    this.updateConfigEntry(targetPath, name, patch, { override: found.override !== undefined });
+    throw new ExtensionsError(404, `MCP server "${name}" not found.`);
   }
 
   updateConfigEntry(
@@ -604,34 +727,76 @@ export class McpManager {
   deleteServer(
     name: string,
     workspaceDir?: string,
-    options: { projectTrusted?: boolean } = {},
+    options: { projectTrusted?: boolean; scope?: "global" | "project" } = {},
   ): void {
     const projectTrusted = options.projectTrusted === true;
-    const loaded = this.loadConfig(workspaceDir, { trustProject: true });
-    const found = loaded.servers.find((s) => s.name === name);
-    if (!found) {
-      throw new ExtensionsError(404, `MCP server "${name}" not found.`);
+    const requestedScope = options.scope;
+    const projectConfig = this.projectConfigPath(workspaceDir);
+
+    const removeFromFile = (targetFile: string) => {
+      let removed = false;
+      editMcpServersFile(targetFile, (servers, parsed) => {
+        if (!servers || !Object.prototype.hasOwnProperty.call(servers, name)) return false;
+        const next = { ...servers };
+        delete next[name];
+        parsed.mcpServers = next;
+        removed = true;
+        return true;
+      });
+      if (!removed) {
+        throw new ExtensionsError(404, `MCP server "${name}" not found in ${targetFile}.`);
+      }
+    };
+
+    if (requestedScope === "global") {
+      const globalLoaded = this.loadConfig(undefined, { trustProject: false });
+      const globalFound = globalLoaded.servers.find((s) => s.name === name);
+      if (!globalFound) {
+        throw new ExtensionsError(404, `Global MCP server "${name}" not found.`);
+      }
+      removeFromFile(this.globalConfigPath);
+      return;
     }
-    if (found.scope === "project" && !projectTrusted) {
+
+    if (requestedScope === "project") {
+      if (!projectConfig || !hasProjectServerEntry(projectConfig, name)) {
+        throw new ExtensionsError(404, `Project MCP server "${name}" not found.`);
+      }
+      if (!projectTrusted) {
+        throw new ExtensionsError(
+          403,
+          `Project MCP server "${name}" belongs to an untrusted workspace. Authorize this project's MCP configuration first.`,
+        );
+      }
+      removeFromFile(projectConfig);
+      return;
+    }
+
+    if (projectTrusted) {
+      const loaded = this.loadConfig(workspaceDir, { trustProject: true });
+      const found = loaded.servers.find((s) => s.name === name);
+      if (!found) {
+        throw new ExtensionsError(404, `MCP server "${name}" not found.`);
+      }
+      removeFromFile(found.source);
+      return;
+    }
+
+    // Untrusted workspace with unspecified scope: delete global server if present;
+    // never let an untrusted project entry block global deletion or be deleted untrusted.
+    const globalLoaded = this.loadConfig(undefined, { trustProject: false });
+    const globalFound = globalLoaded.servers.find((s) => s.name === name);
+    if (globalFound) {
+      removeFromFile(this.globalConfigPath);
+      return;
+    }
+    if (projectConfig && hasProjectServerEntry(projectConfig, name)) {
       throw new ExtensionsError(
         403,
         `Project MCP server "${name}" belongs to an untrusted workspace. Authorize this project's MCP configuration first.`,
       );
     }
-
-    let removed = false;
-    editMcpServersFile(found.source, (servers, parsed) => {
-      if (!servers || servers[name] === undefined) return false;
-      const next = { ...servers };
-      delete next[name];
-      parsed.mcpServers = next;
-      removed = true;
-      return true;
-    });
-
-    if (!removed) {
-      throw new ExtensionsError(404, `MCP server "${name}" not found in ${found.source}.`);
-    }
+    throw new ExtensionsError(404, `MCP server "${name}" not found.`);
   }
 }
 

@@ -374,6 +374,8 @@ export type ContextLedgerRecord =
   | {
       type: "turn_metrics";
       ts: string;
+      entryId?: string;
+      messageTimestamp?: number;
       provider?: string;
       model?: string;
       contextWindow?: number;

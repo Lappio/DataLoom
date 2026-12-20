@@ -439,3 +439,70 @@ describe("context-api HTTP requests", () => {
     }
   });
 });
+
+describe("context UI regression checks (H-7 & H-8)", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const contextDir = path.resolve(testDir, "../src/components/pilab/context");
+
+  it("H-7: ContextInsightsPage does not pass cumulative kpis.totalTokens to CompositionDonutRing", () => {
+    const insightsSrc = fs.readFileSync(
+      path.join(contextDir, "context-insights-page.tsx"),
+      "utf-8"
+    );
+    const donutMatch = insightsSrc.match(/<CompositionDonutRing[\s\S]*?\/>/);
+    assert.ok(donutMatch, "Expected CompositionDonutRing usage in context-insights-page.tsx");
+    assert.doesNotMatch(
+      donutMatch[0],
+      /totalTokens\s*=\s*\{[^}]*kpis\??\.totalTokens/,
+      "CompositionDonutRing must fall back to aggregateComposition sumTokens rather than cumulative kpis.totalTokens"
+    );
+  });
+
+  it("H-8: ContextQuickModal gates rendered data by sessionId, resets modal state on scope change, and derives loading independently of stale error", () => {
+    const modalSrc = fs.readFileSync(
+      path.join(contextDir, "context-quick-modal.tsx"),
+      "utf-8"
+    );
+    const modalStart = modalSrc.indexOf("export function ContextQuickModal");
+    assert.ok(modalStart >= 0, "Expected ContextQuickModal export");
+    const modalBody = modalSrc.slice(modalStart);
+
+    // Must gate snapshot data by matching sessionId
+    assert.match(
+      modalBody,
+      /const\s+effectiveQuick\s*=\s*sessionId\s*&&\s*quick\?\.sessionId\s*===\s*sessionId\s*\?\s*quick\s*:\s*null/,
+      "ContextQuickModal must gate quick snapshot with quick?.sessionId === sessionId"
+    );
+
+    // Must not reference raw `quick.` or `quick?.` outside the effectiveQuick gate
+    const withoutGate = modalBody.replace(
+      /const\s+effectiveQuick\s*=\s*sessionId\s*&&\s*quick\?\.sessionId\s*===\s*sessionId\s*\?\s*quick\s*:\s*null;/,
+      ""
+    );
+    assert.doesNotMatch(
+      withoutGate,
+      /\bquick\??\./,
+      "ContextQuickModal should use effectiveQuick rather than raw quick"
+    );
+    assert.doesNotMatch(
+      withoutGate,
+      /!quick\b|\?\s*quick\b|&&\s*quick\b/,
+      "ContextQuickModal conditionals should check effectiveQuick rather than raw quick"
+    );
+
+    // Must reset transient UI state when !open or sessionId changes
+    assert.match(modalBody, /setShowInstructions\(false\)/);
+    assert.match(modalBody, /setCustomInstructions\(""\)/);
+    assert.match(modalBody, /setCompactFeedback\(null\)/);
+    assert.match(modalBody, /setError\(null\)/);
+
+    // Loading derivation must not depend on error === null
+    const loadingBlock = modalBody.match(/const\s+loading\s*=[\s\S]*?;/);
+    assert.ok(loadingBlock, "Expected loading derivation in ContextQuickModal");
+    assert.doesNotMatch(
+      loadingBlock[0],
+      /error\s*===\s*null/,
+      "loading state must be derived independently of stale error"
+    );
+  });
+});

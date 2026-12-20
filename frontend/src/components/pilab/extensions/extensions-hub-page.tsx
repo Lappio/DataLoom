@@ -286,6 +286,7 @@ export function ExtensionsHubPage({
   const [filterMode, setFilterMode] = useState<ExtensionsFilterMode>("all");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [dialogError, setDialogError] = useState<string | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<
     Record<"plugins" | "skills" | "subAgents" | "mcpServers", boolean>
   >({
@@ -340,6 +341,7 @@ export function ExtensionsHubPage({
     kind: "plugin" | "skill" | "subagent" | "mcp";
     id: string;
     label: string;
+    scope?: "global" | "project";
   } | null>(null);
 
   const filtered = useMemo(
@@ -357,16 +359,27 @@ export function ExtensionsHubPage({
     async (
       key: string,
       action: () => Promise<ExtensionsStateResponse>,
-      onSuccess?: () => void
+      onSuccess?: () => void,
+      options?: { errorTarget?: "page" | "dialog" }
     ) => {
+      const target = options?.errorTarget ?? "page";
       setBusyKey(key);
-      setErrorMsg(null);
+      if (target === "dialog") {
+        setDialogError(null);
+      } else {
+        setErrorMsg(null);
+      }
       try {
         const next = await action();
         onStateChange(next);
         onSuccess?.();
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        if (target === "dialog") {
+          setDialogError(message);
+        } else {
+          setErrorMsg(message);
+        }
       } finally {
         setBusyKey(null);
       }
@@ -375,26 +388,27 @@ export function ExtensionsHubPage({
   );
 
   const handleOpenSkill = async (skill: SkillItemRecord) => {
+    setDialogError(null);
     setSkillDialogOpen(true);
     setSkillDialogMode(skill.builtin ? "view" : "edit");
     setSkillName(skill.name);
     setSkillDesc(skill.description);
     setSkillContent(skill.content ?? "");
     setSkillLoading(true);
-    setErrorMsg(null);
     try {
       const detail = await fetchSkillDetail(skill.name);
       setSkillName(detail.name);
       setSkillDesc(detail.description);
       setSkillContent(detail.content ?? "");
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setDialogError(err instanceof Error ? err.message : String(err));
     } finally {
       setSkillLoading(false);
     }
   };
 
   const handleOpenCreateSkill = () => {
+    setDialogError(null);
     setSkillDialogMode("create");
     setSkillName("");
     setSkillDesc("");
@@ -404,6 +418,7 @@ export function ExtensionsHubPage({
   };
 
   const handleOpenCreateAgent = () => {
+    setDialogError(null);
     setEditingAgentId(null);
     setAgentName("");
     setAgentRole("analyst");
@@ -416,6 +431,7 @@ export function ExtensionsHubPage({
   };
 
   const handleOpenEditAgent = (agent: SubAgentTemplateRecord) => {
+    setDialogError(null);
     setEditingAgentId(agent.id);
     setAgentName(agent.name);
     setAgentRole(agent.role);
@@ -428,6 +444,7 @@ export function ExtensionsHubPage({
   };
 
   const handleOpenCreateMcp = () => {
+    setDialogError(null);
     setMcpInputMode("form");
     setMcpName("");
     setMcpTransport("stdio");
@@ -445,51 +462,61 @@ export function ExtensionsHubPage({
   const handleSubmitCreatePlugin = async () => {
     const cleanId = newPluginId.trim().toLowerCase().replace(/[^a-z0-9-_]/g, "-");
     if (!cleanId || !newPluginName.trim()) {
-      setErrorMsg("请填写有效的插件 ID 与名称");
+      setDialogError("请填写有效的插件 ID 与名称");
       return;
     }
     await runMutation(
       "create-plugin",
       () =>
-        createLocalPlugin({
-          id: cleanId,
-          name: newPluginName.trim(),
-          description: newPluginDesc.trim() || "本地自定义扩展插件",
-          supportsSidebarPin: newPluginPin,
-        }),
+        createLocalPlugin(
+          {
+            id: cleanId,
+            name: newPluginName.trim(),
+            description: newPluginDesc.trim() || "本地自定义扩展插件",
+            supportsSidebarPin: newPluginPin,
+          },
+          activeWorkspaceDir
+        ),
       () => {
         setCreatePluginOpen(false);
+        setDialogError(null);
         setNewPluginId("");
         setNewPluginName("");
         setNewPluginDesc("");
         setNewPluginPin(true);
-      }
+      },
+      { errorTarget: "dialog" }
     );
   };
 
   const handleSubmitSkill = async () => {
     const cleanName = skillName.trim();
     if (!cleanName || !skillContent.trim()) {
-      setErrorMsg("请填写技能名称和 SKILL.md 内容");
+      setDialogError("请填写技能名称和 SKILL.md 内容");
       return;
     }
     await runMutation(
       "save-skill",
       () =>
-        saveUserSkill({
-          name: cleanName,
-          description: skillDesc.trim(),
-          content: skillContent,
-        }),
+        saveUserSkill(
+          {
+            name: cleanName,
+            description: skillDesc.trim(),
+            content: skillContent,
+          },
+          activeWorkspaceDir
+        ),
       () => {
         setSkillDialogOpen(false);
-      }
+        setDialogError(null);
+      },
+      { errorTarget: "dialog" }
     );
   };
 
   const handleSubmitAgent = async () => {
     if (!agentName.trim() || !agentRole.trim()) {
-      setErrorMsg("请填写子 Agent 名称与角色标识");
+      setDialogError("请填写子 Agent 名称与角色标识");
       return;
     }
     const defaultModel =
@@ -500,29 +527,44 @@ export function ExtensionsHubPage({
       await runMutation(
         `update-agent-${editingAgentId}`,
         () =>
-          updateSubAgentTemplate(editingAgentId, {
-            name: agentName.trim(),
-            role: agentRole.trim(),
-            description: agentDesc.trim(),
-            systemPrompt: agentPrompt.trim(),
-            defaultModel,
-            enabled: agentEnabled,
-          }),
-        () => setAgentDialogOpen(false)
+          updateSubAgentTemplate(
+            editingAgentId,
+            {
+              name: agentName.trim(),
+              role: agentRole.trim(),
+              description: agentDesc.trim(),
+              systemPrompt: agentPrompt.trim(),
+              defaultModel,
+              enabled: agentEnabled,
+            },
+            activeWorkspaceDir
+          ),
+        () => {
+          setAgentDialogOpen(false);
+          setDialogError(null);
+        },
+        { errorTarget: "dialog" }
       );
     } else {
       await runMutation(
         "create-agent",
         () =>
-          createSubAgentTemplate({
-            name: agentName.trim(),
-            role: agentRole.trim(),
-            description: agentDesc.trim(),
-            systemPrompt: agentPrompt.trim(),
-            defaultModel,
-            enabled: agentEnabled,
-          }),
-        () => setAgentDialogOpen(false)
+          createSubAgentTemplate(
+            {
+              name: agentName.trim(),
+              role: agentRole.trim(),
+              description: agentDesc.trim(),
+              systemPrompt: agentPrompt.trim(),
+              defaultModel,
+              enabled: agentEnabled,
+            },
+            activeWorkspaceDir
+          ),
+        () => {
+          setAgentDialogOpen(false);
+          setDialogError(null);
+        },
+        { errorTarget: "dialog" }
       );
     }
   };
@@ -530,27 +572,31 @@ export function ExtensionsHubPage({
   const handleSubmitMcp = async () => {
     if (mcpInputMode === "json") {
       if (!mcpRawJson.trim()) {
-        setErrorMsg("请输入合法的 mcpServers JSON 配置");
+        setDialogError("请输入合法的 mcpServers JSON 配置");
         return;
       }
       await runMutation(
         "save-mcp-json",
         () => saveMcpServer({ rawJson: mcpRawJson }, activeWorkspaceDir),
-        () => setMcpDialogOpen(false)
+        () => {
+          setMcpDialogOpen(false);
+          setDialogError(null);
+        },
+        { errorTarget: "dialog" }
       );
       return;
     }
 
     if (!mcpName.trim()) {
-      setErrorMsg("请填写 MCP 服务器名称");
+      setDialogError("请填写 MCP 服务器名称");
       return;
     }
     if (mcpTransport === "stdio" && !mcpCommand.trim()) {
-      setErrorMsg("Stdio 模式必须填写启动命令 (Command)");
+      setDialogError("Stdio 模式必须填写启动命令 (Command)");
       return;
     }
     if (mcpTransport === "http" && !mcpUrl.trim()) {
-      setErrorMsg("HTTP 模式必须填写服务地址 (URL)");
+      setDialogError("HTTP 模式必须填写服务地址 (URL)");
       return;
     }
 
@@ -584,7 +630,11 @@ export function ExtensionsHubPage({
           },
           activeWorkspaceDir
         ),
-      () => setMcpDialogOpen(false)
+      () => {
+        setMcpDialogOpen(false);
+        setDialogError(null);
+      },
+      { errorTarget: "dialog" }
     );
   };
 
@@ -594,19 +644,19 @@ export function ExtensionsHubPage({
     setDeleteConfirm(null);
     if (target.kind === "plugin") {
       await runMutation(`delete-plugin-${target.id}`, () =>
-        deleteLocalPlugin(target.id)
+        deleteLocalPlugin(target.id, activeWorkspaceDir)
       );
     } else if (target.kind === "skill") {
       await runMutation(`delete-skill-${target.id}`, () =>
-        deleteUserSkill(target.id)
+        deleteUserSkill(target.id, activeWorkspaceDir)
       );
     } else if (target.kind === "subagent") {
       await runMutation(`delete-agent-${target.id}`, () =>
-        deleteSubAgentTemplate(target.id)
+        deleteSubAgentTemplate(target.id, activeWorkspaceDir)
       );
     } else {
       await runMutation(`delete-mcp-${target.id}`, () =>
-        deleteMcpServer(target.id, activeWorkspaceDir)
+        deleteMcpServer(target.id, activeWorkspaceDir, target.scope)
       );
     }
   };
@@ -770,7 +820,10 @@ export function ExtensionsHubPage({
                 variant="outline"
                 size="sm"
                 className="h-7 gap-1 px-2.5 text-xs"
-                onClick={() => setCreatePluginOpen(true)}
+                onClick={() => {
+                  setDialogError(null);
+                  setCreatePluginOpen(true);
+                }}
               >
                 <Plus className="size-3.5" />
                 <span>Create</span>
@@ -791,14 +844,22 @@ export function ExtensionsHubPage({
                       busy={busyKey === `plugin-${plugin.id}`}
                       onToggleEnabled={(checked) =>
                         void runMutation(`plugin-${plugin.id}`, () =>
-                          updateExtensionPlugin(plugin.id, { enabled: checked })
+                          updateExtensionPlugin(
+                            plugin.id,
+                            { enabled: checked },
+                            activeWorkspaceDir
+                          )
                         )
                       }
                       onTogglePin={(pinned) =>
                         void runMutation(`plugin-${plugin.id}`, () =>
-                          updateExtensionPlugin(plugin.id, {
-                            showInSidebar: pinned,
-                          })
+                          updateExtensionPlugin(
+                            plugin.id,
+                            {
+                              showInSidebar: pinned,
+                            },
+                            activeWorkspaceDir
+                          )
                         )
                       }
                       onOpen={() => onOpenPlugin(plugin.id)}
@@ -899,7 +960,11 @@ export function ExtensionsHubPage({
                               aria-label={`切换技能 ${skill.name}`}
                               onCheckedChange={(checked) =>
                                 void runMutation(`skill-${skill.name}`, () =>
-                                  toggleExtensionSkill(skill.name, checked)
+                                  toggleExtensionSkill(
+                                    skill.name,
+                                    checked,
+                                    activeWorkspaceDir
+                                  )
                                 )
                               }
                             />
@@ -1057,9 +1122,13 @@ export function ExtensionsHubPage({
                             aria-label={`切换子 Agent ${agent.name}`}
                             onCheckedChange={(checked) =>
                               void runMutation(`agent-${agent.id}`, () =>
-                                updateSubAgentTemplate(agent.id, {
-                                  enabled: checked,
-                                })
+                                updateSubAgentTemplate(
+                                  agent.id,
+                                  {
+                                    enabled: checked,
+                                  },
+                                  activeWorkspaceDir
+                                )
                               )
                             }
                           />
@@ -1327,6 +1396,7 @@ export function ExtensionsHubPage({
                                 kind: "mcp",
                                 id: server.name,
                                 label: server.name,
+                                scope: server.scope,
                               })
                             }
                           >
@@ -1343,7 +1413,13 @@ export function ExtensionsHubPage({
       </ScrollArea>
 
       {/* Dialog: Create Local Plugin */}
-      <Dialog open={createPluginOpen} onOpenChange={setCreatePluginOpen}>
+      <Dialog
+        open={createPluginOpen}
+        onOpenChange={(open) => {
+          setCreatePluginOpen(open);
+          setDialogError(null);
+        }}
+      >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>创建本地扩展插件</DialogTitle>
@@ -1392,10 +1468,30 @@ export function ExtensionsHubPage({
               />
             </label>
           </div>
+          {dialogError && (
+            <div
+              role="alert"
+              data-testid="dialog-error-alert"
+              className="flex items-start justify-between gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              <span className="min-w-0 break-words">{dialogError}</span>
+              <button
+                type="button"
+                onClick={() => setDialogError(null)}
+                className="shrink-0 opacity-75 hover:opacity-100"
+                aria-label="关闭错误提示"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          )}
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => setCreatePluginOpen(false)}
+              onClick={() => {
+                setCreatePluginOpen(false);
+                setDialogError(null);
+              }}
             >
               取消
             </Button>
@@ -1413,7 +1509,13 @@ export function ExtensionsHubPage({
       </Dialog>
 
       {/* Dialog: View / Create / Edit Skill */}
-      <Dialog open={skillDialogOpen} onOpenChange={setSkillDialogOpen}>
+      <Dialog
+        open={skillDialogOpen}
+        onOpenChange={(open) => {
+          setSkillDialogOpen(open);
+          setDialogError(null);
+        }}
+      >
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -1474,8 +1576,32 @@ export function ExtensionsHubPage({
             </div>
           )}
 
+          {dialogError && (
+            <div
+              role="alert"
+              data-testid="dialog-error-alert"
+              className="flex items-start justify-between gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              <span className="min-w-0 break-words">{dialogError}</span>
+              <button
+                type="button"
+                onClick={() => setDialogError(null)}
+                className="shrink-0 opacity-75 hover:opacity-100"
+                aria-label="关闭错误提示"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          )}
+
           <DialogFooter>
-            <Button variant="outline" onClick={() => setSkillDialogOpen(false)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setSkillDialogOpen(false);
+                setDialogError(null);
+              }}
+            >
               {skillDialogMode === "view" ? "关闭" : "取消"}
             </Button>
             {skillDialogMode !== "view" && (
@@ -1494,7 +1620,13 @@ export function ExtensionsHubPage({
       </Dialog>
 
       {/* Dialog: Create / Edit Sub-Agent */}
-      <Dialog open={agentDialogOpen} onOpenChange={setAgentDialogOpen}>
+      <Dialog
+        open={agentDialogOpen}
+        onOpenChange={(open) => {
+          setAgentDialogOpen(open);
+          setDialogError(null);
+        }}
+      >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>
@@ -1573,8 +1705,31 @@ export function ExtensionsHubPage({
               />
             </label>
           </div>
+          {dialogError && (
+            <div
+              role="alert"
+              data-testid="dialog-error-alert"
+              className="flex items-start justify-between gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              <span className="min-w-0 break-words">{dialogError}</span>
+              <button
+                type="button"
+                onClick={() => setDialogError(null)}
+                className="shrink-0 opacity-75 hover:opacity-100"
+                aria-label="关闭错误提示"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setAgentDialogOpen(false)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setAgentDialogOpen(false);
+                setDialogError(null);
+              }}
+            >
               取消
             </Button>
             <Button
@@ -1588,7 +1743,13 @@ export function ExtensionsHubPage({
       </Dialog>
 
       {/* Dialog: Add MCP Server */}
-      <Dialog open={mcpDialogOpen} onOpenChange={setMcpDialogOpen}>
+      <Dialog
+        open={mcpDialogOpen}
+        onOpenChange={(open) => {
+          setMcpDialogOpen(open);
+          setDialogError(null);
+        }}
+      >
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -1604,7 +1765,10 @@ export function ExtensionsHubPage({
           <div className="inline-flex w-fit items-center rounded-lg border border-border bg-secondary/70 p-0.5">
             <button
               type="button"
-              onClick={() => setMcpInputMode("form")}
+              onClick={() => {
+                setMcpInputMode("form");
+                setDialogError(null);
+              }}
               className={cn(
                 "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
                 mcpInputMode === "form"
@@ -1617,7 +1781,10 @@ export function ExtensionsHubPage({
             </button>
             <button
               type="button"
-              onClick={() => setMcpInputMode("json")}
+              onClick={() => {
+                setMcpInputMode("json");
+                setDialogError(null);
+              }}
               className={cn(
                 "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
                 mcpInputMode === "json"
@@ -1659,7 +1826,10 @@ export function ExtensionsHubPage({
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setMcpTransport("stdio")}
+                      onClick={() => {
+                        setMcpTransport("stdio");
+                        setDialogError(null);
+                      }}
                       className={cn(
                         "inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer",
                         mcpTransport === "stdio"
@@ -1672,7 +1842,10 @@ export function ExtensionsHubPage({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setMcpTransport("http")}
+                      onClick={() => {
+                        setMcpTransport("http");
+                        setDialogError(null);
+                      }}
                       className={cn(
                         "inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer",
                         mcpTransport === "http"
@@ -1779,8 +1952,32 @@ export function ExtensionsHubPage({
             </div>
           )}
 
+          {dialogError && (
+            <div
+              role="alert"
+              data-testid="dialog-error-alert"
+              className="flex items-start justify-between gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              <span className="min-w-0 break-words">{dialogError}</span>
+              <button
+                type="button"
+                onClick={() => setDialogError(null)}
+                className="shrink-0 opacity-75 hover:opacity-100"
+                aria-label="关闭错误提示"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          )}
+
           <DialogFooter>
-            <Button variant="outline" onClick={() => setMcpDialogOpen(false)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setMcpDialogOpen(false);
+                setDialogError(null);
+              }}
+            >
               取消
             </Button>
             <Button

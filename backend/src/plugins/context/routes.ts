@@ -7,9 +7,34 @@ import {
   analyzeQuickContext,
   analyzeSessionContext,
   compactSessionContext,
+  findPiSessionFile,
   pruneSessionContextEntry,
 } from "./analyzer.js";
 import { buildGlobalContextInsights } from "./insights-aggregator.js";
+
+function classifyContextActionError(error: unknown): {
+  status: number;
+  message: string;
+  code?: string;
+} {
+  const message = error instanceof Error ? error.message : String(error);
+  const code =
+    error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+  const name = error instanceof Error ? error.name : undefined;
+
+  if (code === "SESSION_BUSY") {
+    return { status: 409, message, code: "SESSION_BUSY" };
+  }
+  if (code === "SESSION_CLOSING" || name === "SessionClosingError" || /is closing/i.test(message)) {
+    return { status: 409, message, code: "SESSION_CLOSING" };
+  }
+  if (code === "SESSION_NOT_FOUND") {
+    return { status: 404, message, code: "SESSION_NOT_FOUND" };
+  }
+  return { status: 400, message };
+}
 
 export interface ContextRoutesDeps {
   pilabHomeDir: string;
@@ -141,9 +166,30 @@ export async function handleContextRoutes(
     }
 
     const executeCompact = async () => {
-      const liveHandle =
-        deps.getActiveSessionHandle(sessionId) ??
-        (await deps.getOrCreateSessionHandle(sessionId, { workspaceDir: body.workspaceDir }));
+      let liveHandle = deps.getActiveSessionHandle(sessionId) ?? null;
+      if (!liveHandle) {
+        const saved = deps.history.get(sessionId);
+        const explicitWorkspace =
+          typeof body.workspaceDir === "string" && body.workspaceDir.trim()
+            ? body.workspaceDir.trim()
+            : undefined;
+        const located = findPiSessionFile(
+          deps.pilabHomeDir,
+          sessionId,
+          saved?.nativeId ?? sessionId,
+          saved?.workspaceDir ?? explicitWorkspace,
+        );
+        if (!saved && !located) {
+          const notFoundErr = new Error(
+            `Session "${sessionId}" not found; cannot compact a non-existent session.`,
+          ) as Error & { code?: string };
+          notFoundErr.code = "SESSION_NOT_FOUND";
+          throw notFoundErr;
+        }
+        liveHandle = await deps.getOrCreateSessionHandle(sessionId, {
+          workspaceDir: explicitWorkspace,
+        });
+      }
       const dirs = deps.resolveSessionDirs(sessionId, body.workspaceDir);
       const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
 
@@ -165,15 +211,10 @@ export async function handleContextRoutes(
         : await executeCompact();
       deps.sendJson(res, 200, result);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      const isBusyErr =
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        (error as { code?: string }).code === "SESSION_BUSY";
-      deps.sendJson(res, isBusyErr ? 409 : 400, {
-        error: msg,
-        ...(isBusyErr ? { code: "SESSION_BUSY" } : {}),
+      const classified = classifyContextActionError(error);
+      deps.sendJson(res, classified.status, {
+        error: classified.message,
+        ...(classified.code ? { code: classified.code } : {}),
       });
     }
     return true;
@@ -206,13 +247,14 @@ export async function handleContextRoutes(
       deps.sendJson(res, 400, { error: "Missing required 'entryId'." });
       return true;
     }
+    const trimmedEntryId = body.entryId.trim();
 
-    const liveHandle = deps.getActiveSessionHandle(sessionId) ?? null;
-    const dirs = deps.resolveSessionDirs(sessionId, body.workspaceDir);
-    const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
+    const executePrune = async () => {
+      const liveHandle = deps.getActiveSessionHandle(sessionId) ?? null;
+      const dirs = deps.resolveSessionDirs(sessionId, body.workspaceDir);
+      const swarmSnapshot = deps.getSwarmSnapshot?.(sessionId) ?? null;
 
-    try {
-      const result = pruneSessionContextEntry({
+      return pruneSessionContextEntry({
         pilabHomeDir: deps.pilabHomeDir,
         sessionId,
         workspaceDir: dirs.sessionWorkspace,
@@ -220,13 +262,21 @@ export async function handleContextRoutes(
         history: deps.history,
         liveHandle,
         swarmSnapshot,
-        entryId: body.entryId.trim(),
+        entryId: trimmedEntryId,
         replacementText: body.replacementText,
       });
+    };
+
+    try {
+      const result = deps.withSessionExclusiveLock
+        ? await deps.withSessionExclusiveLock(sessionId, executePrune)
+        : await executePrune();
       deps.sendJson(res, 200, result);
     } catch (error) {
-      deps.sendJson(res, 400, {
-        error: error instanceof Error ? error.message : String(error),
+      const classified = classifyContextActionError(error);
+      deps.sendJson(res, classified.status, {
+        error: classified.message,
+        ...(classified.code ? { code: classified.code } : {}),
       });
     }
     return true;

@@ -141,12 +141,20 @@ async function startMockedServer(t: test.TestContext) {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  return { base, root, created };
+  const authHeaders = { "X-PiLab-Token": backend.authToken };
+  const jsonAuthHeaders = { "content-type": "application/json", "X-PiLab-Token": backend.authToken };
+  const authedFetch = (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (!headers.has("X-PiLab-Token")) headers.set("X-PiLab-Token", backend.authToken);
+    return fetch(url, { ...init, headers });
+  };
+
+  return { base, root, created, authHeaders, jsonAuthHeaders, authedFetch };
 }
 
 test("POST /api/sessions/:id/chat rejects concurrent chat with 409 during async setModel", async (t) => {
-  const { base, created } = await startMockedServer(t);
-  const createRes = await fetch(`${base}/api/sessions`, {
+  const { base, created, authedFetch } = await startMockedServer(t);
+  const createRes = await authedFetch(`${base}/api/sessions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ sessionId: "s-toctou" }),
@@ -164,7 +172,7 @@ test("POST /api/sessions/:id/chat rejects concurrent chat with 409 during async 
     },
   });
 
-  const chat1Promise = fetch(`${base}/api/sessions/s-toctou/chat`, {
+  const chat1Promise = authedFetch(`${base}/api/sessions/s-toctou/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ prompt: "first", provider: "openai", model: "gpt-4o" }),
@@ -173,7 +181,7 @@ test("POST /api/sessions/:id/chat rejects concurrent chat with 409 during async 
   await enteredSetModel.promise;
 
   // Concurrent request while chat1 is still awaiting setModel MUST get 409
-  const chat2Res = await fetch(`${base}/api/sessions/s-toctou/chat`, {
+  const chat2Res = await authedFetch(`${base}/api/sessions/s-toctou/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ prompt: "second" }),
@@ -189,8 +197,8 @@ test("POST /api/sessions/:id/chat rejects concurrent chat with 409 during async 
 });
 
 test("POST /api/sessions/:id/chat returns 500 JSON and releases busy when setModel fails", async (t) => {
-  const { base, created } = await startMockedServer(t);
-  await fetch(`${base}/api/sessions`, {
+  const { base, created, authedFetch } = await startMockedServer(t);
+  await authedFetch(`${base}/api/sessions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ sessionId: "s-err" }),
@@ -203,7 +211,7 @@ test("POST /api/sessions/:id/chat returns 500 JSON and releases busy when setMod
     },
   });
 
-  const failRes = await fetch(`${base}/api/sessions/s-err/chat`, {
+  const failRes = await authedFetch(`${base}/api/sessions/s-err/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ prompt: "boom", provider: "openai", model: "missing-model" }),
@@ -214,7 +222,7 @@ test("POST /api/sessions/:id/chat returns 500 JSON and releases busy when setMod
 
   // Verify entry.busy was cleanly released
   ctrl.setHandlers({});
-  const nextRes = await fetch(`${base}/api/sessions/s-err/chat`, {
+  const nextRes = await authedFetch(`${base}/api/sessions/s-err/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ prompt: "recovered" }),
@@ -224,8 +232,8 @@ test("POST /api/sessions/:id/chat returns 500 JSON and releases busy when setMod
 });
 
 test("chat ends SSE before flushPendingModel while holding busy until flush completes", async (t) => {
-  const { base, created } = await startMockedServer(t);
-  await fetch(`${base}/api/sessions`, {
+  const { base, created, authedFetch } = await startMockedServer(t);
+  await authedFetch(`${base}/api/sessions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ sessionId: "s-flush" }),
@@ -249,7 +257,7 @@ test("chat ends SSE before flushPendingModel while holding busy until flush comp
     },
   });
 
-  const chat1Promise = fetch(`${base}/api/sessions/s-flush/chat`, {
+  const chat1Promise = authedFetch(`${base}/api/sessions/s-flush/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ prompt: "turn1" }),
@@ -257,7 +265,7 @@ test("chat ends SSE before flushPendingModel while holding busy until flush comp
   await enteredRunPrompt.promise;
 
   // Trigger syncSessionsToModel while session is busy -> queues pendingModel
-  const settingsRes = await fetch(`${base}/api/settings/providers`, {
+  const settingsRes = await authedFetch(`${base}/api/settings/providers`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -278,7 +286,7 @@ test("chat ends SSE before flushPendingModel while holding busy until flush comp
 
   // Confirm flushPendingModel is currently running and STILL holds entry.busy
   await enteredFlushSetModel.promise;
-  const concurrentDuringFlush = await fetch(`${base}/api/sessions/s-flush/chat`, {
+  const concurrentDuringFlush = await authedFetch(`${base}/api/sessions/s-flush/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ prompt: "during-flush" }),
@@ -290,7 +298,7 @@ test("chat ends SSE before flushPendingModel while holding busy until flush comp
   releaseFlushSetModel.resolve();
   await new Promise((r) => setTimeout(r, 25));
 
-  const afterFlush = await fetch(`${base}/api/sessions/s-flush/chat`, {
+  const afterFlush = await authedFetch(`${base}/api/sessions/s-flush/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ prompt: "after-flush" }),
@@ -300,13 +308,13 @@ test("chat ends SSE before flushPendingModel while holding busy until flush comp
 });
 
 test("syncSessionsToModel failure does not dispose a session that became busy or was replaced", async (t) => {
-  const { base, created } = await startMockedServer(t);
-  await fetch(`${base}/api/sessions`, {
+  const { base, created, authedFetch } = await startMockedServer(t);
+  await authedFetch(`${base}/api/sessions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ sessionId: "s-busy-race" }),
   });
-  await fetch(`${base}/api/sessions`, {
+  await authedFetch(`${base}/api/sessions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ sessionId: "s-replaced-race" }),
@@ -343,7 +351,7 @@ test("syncSessionsToModel failure does not dispose a session that became busy or
   });
 
   // Start POST /api/settings/providers which iterates sessions in order (s-busy-race then s-replaced-race)
-  const settingsPromise = fetch(`${base}/api/settings/providers`, {
+  const settingsPromise = authedFetch(`${base}/api/settings/providers`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -356,7 +364,7 @@ test("syncSessionsToModel failure does not dispose a session that became busy or
 
   // 1) s-busy-race enters syncSessionsToModel's setModel; before it fails, a chat makes it busy
   await syncEnteredBusy.promise;
-  const activeChatPromise = fetch(`${base}/api/sessions/s-busy-race/chat`, {
+  const activeChatPromise = authedFetch(`${base}/api/sessions/s-busy-race/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ prompt: "active-chat", provider: "openai", model: "gpt-4o-mini" }),
@@ -367,12 +375,12 @@ test("syncSessionsToModel failure does not dispose a session that became busy or
 
   // 2) s-replaced-race enters syncSessionsToModel's setModel; delete & recreate s-replaced-race before it fails
   await syncEnteredReplaced.promise;
-  const delRes = await fetch(`${base}/api/sessions/s-replaced-race`, { method: "DELETE" });
+  const delRes = await authedFetch(`${base}/api/sessions/s-replaced-race`, { method: "DELETE" });
   assert.equal(delRes.status, 200);
   const disposedByDelete = replacedCtrl.disposeCount();
   assert.equal(disposedByDelete, 1);
 
-  const recreateRes = await fetch(`${base}/api/sessions`, {
+  const recreateRes = await authedFetch(`${base}/api/sessions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ sessionId: "s-replaced-race" }),
@@ -396,7 +404,7 @@ test("syncSessionsToModel failure does not dispose a session that became busy or
   assert.equal(replacedCtrl.disposeCount(), 1);
   assert.equal(replacementCtrl.disposeCount(), 0);
 
-  const listRes = await fetch(`${base}/api/sessions`);
+  const listRes = await authedFetch(`${base}/api/sessions`);
   const listed = (await listRes.json()) as { sessions: Array<{ sessionId: string }> };
   const activeIds = listed.sessions.map((s) => s.sessionId).sort();
   assert.deepEqual(activeIds, ["s-busy-race", "s-replaced-race"]);

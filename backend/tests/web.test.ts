@@ -142,11 +142,15 @@ test("SSE, private plans and native Web history survive backend restart", { time
   const post = (url: string, data: object) =>
     fetch(base + "/api/sessions" + url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "X-PiLab-Token": backend.authToken },
       body: JSON.stringify(data),
     });
   const state = async (id: string) =>
-    (await fetch(base + "/api/sessions/" + id + "/state?history=1")).json() as any;
+    (
+      await fetch(base + "/api/sessions/" + id + "/state?history=1", {
+        headers: { "X-PiLab-Token": backend.authToken },
+      })
+    ).json() as any;
   const result = await (await post("/A/chat", { prompt: "start", workspaceDir })).text();
   assert.match(result, /event: session_title/);
   assert.match(result, /event: plan_update/);
@@ -288,21 +292,24 @@ for (const abortFirst of [true, false]) {
       model.close();
       fs.rmSync(root, { recursive: true, force: true });
     });
+    const authHeaders = { "X-PiLab-Token": backend.authToken };
     const url = base + "/api/sessions/test";
-    const chat = fetch(url + "/chat", { method: "POST", body: JSON.stringify({ prompt: "wait" }) }).then((resp) =>
-      resp.text(),
-    );
+    const chat = fetch(url + "/chat", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ prompt: "wait" }),
+    }).then((resp) => resp.text());
     const marker = path.join(root, "test", "running");
     for (let i = 0; i < 300 && !fs.existsSync(marker); i++)
       await new Promise((resolve) => setTimeout(resolve, 100));
     assert.ok(fs.existsSync(marker));
     const start = Date.now();
     if (abortFirst) {
-      const response = await fetch(url + "/abort", { method: "POST" });
+      const response = await fetch(url + "/abort", { method: "POST", headers: authHeaders });
       assert.deepEqual(await response.json(), { aborted: true });
       await chat;
     }
-    const deletion = await fetch(url, { method: "DELETE" });
+    const deletion = await fetch(url, { method: "DELETE", headers: authHeaders });
     assert.equal(deletion.status, 200);
     assert.deepEqual(await deletion.json(), { sessionId: "test", disposed: true });
     await chat;
@@ -310,8 +317,8 @@ for (const abortFirst of [true, false]) {
     assert.ok(!fs.existsSync(path.join(root, "test", "late")));
     const health = (await (await fetch(base + "/api/health")).json()) as { runtime: { active_sessions: number } };
     assert.equal(health.runtime.active_sessions, 0);
-    assert.deepEqual(await (await fetch(base + "/api/sessions")).json(), { sessions: [] });
-    assert.deepEqual(await (await fetch(base + "/api/sessions?history=1")).json(), { sessions: [] });
+    assert.deepEqual(await (await fetch(base + "/api/sessions", { headers: authHeaders })).json(), { sessions: [] });
+    assert.deepEqual(await (await fetch(base + "/api/sessions?history=1", { headers: authHeaders })).json(), { sessions: [] });
   });
 }
 
@@ -331,18 +338,23 @@ async function startWebServer(t: TestContext) {
     await backend.shutdownAll();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { root, home, server: backend.server, sessions };
+  const authedFetch = (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (!headers.has("X-PiLab-Token")) headers.set("X-PiLab-Token", backend.authToken);
+    return fetch(url, { ...init, headers });
+  };
+  return { root, home, server: backend.server, sessions, authedFetch };
 }
 
 for (const failOpen of [true, false]) {
   test(`DELETE during a ${failOpen ? "failed" : "successful"} open owns cleanup and blocks new prompts`, {
     timeout: 15000,
   }, async (t) => {
-    const { root, home, server, sessions } = await startWebServer(t);
+    const { root, home, server, sessions, authedFetch } = await startWebServer(t);
     const url = sessions + "/example";
     const workspaceDir = path.join(root, "custom");
     // Bind a workspace independently of the saved Web record so both must be cleared.
-    await fetch(url + "/state?workspaceDir=" + encodeURIComponent(workspaceDir));
+    await authedFetch(url + "/state?workspaceDir=" + encodeURIComponent(workspaceDir));
     fs.writeFileSync(path.join(home, "state", "web", "example.json"), JSON.stringify({
       sessionId: "example", nativeId: "example", workspaceDir, mode: "full",
       enableCustomTools: true, enableSkills: true, updatedAt: new Date().toISOString(),
@@ -361,7 +373,7 @@ for (const failOpen of [true, false]) {
       if (failOpen) throw new Error("session lookup failed");
       return [];
     });
-    const chat = () => fetch(url + "/chat", {
+    const chat = () => authedFetch(url + "/chat", {
       method: "POST", body: JSON.stringify({ prompt: "wait" }), signal: AbortSignal.timeout(10000),
     });
     const original = chat();
@@ -370,11 +382,11 @@ for (const failOpen of [true, false]) {
       await opening;
       for (let i = 0; i < 2; i++) {
         const received = once(server, "request");
-        deletions.push(fetch(url, { method: "DELETE" }));
+        deletions.push(authedFetch(url, { method: "DELETE" }));
         await received;
       }
       assert.equal((await chat()).status, 409);
-      const create = await fetch(sessions, {
+      const create = await authedFetch(sessions, {
         method: "POST", body: JSON.stringify({ sessionId: "example" }), signal: AbortSignal.timeout(5000),
       });
       assert.equal(create.status, 409);
@@ -390,26 +402,26 @@ for (const failOpen of [true, false]) {
       assert.deepEqual(await deletion.json(), { sessionId: "example", disposed: !failOpen });
     }
     assert.equal(forget.mock.callCount(), 1);
-    assert.deepEqual(await (await fetch(sessions)).json(), { sessions: [] });
-    assert.deepEqual(await (await fetch(sessions + "?history=1")).json(), { sessions: [] });
-    const state = await (await fetch(url + "/state")).json() as { workspaceDir: string };
+    assert.deepEqual(await (await authedFetch(sessions)).json(), { sessions: [] });
+    assert.deepEqual(await (await authedFetch(sessions + "?history=1")).json(), { sessions: [] });
+    const state = await (await authedFetch(url + "/state")).json() as { workspaceDir: string };
     assert.equal(state.workspaceDir, path.join(root, "example"));
-    const repeat = await fetch(url, { method: "DELETE" });
+    const repeat = await authedFetch(url, { method: "DELETE" });
     assert.deepEqual(await repeat.json(), { sessionId: "example", disposed: false });
   });
 }
 
 test("DELETE reports a history removal failure and allows retry", async (t) => {
-  const { sessions } = await startWebServer(t);
-  const create = await fetch(sessions, { method: "POST", body: JSON.stringify({ sessionId: "retry" }) });
+  const { sessions, authedFetch } = await startWebServer(t);
+  const create = await authedFetch(sessions, { method: "POST", body: JSON.stringify({ sessionId: "retry" }) });
   assert.equal(create.status, 200);
   t.mock.method(WebSessions.prototype, "forget", () => { throw new Error("cannot remove history"); }, { times: 1 });
-  const remove = () => fetch(sessions + "/retry", { method: "DELETE" });
+  const remove = () => authedFetch(sessions + "/retry", { method: "DELETE" });
   const failed = await remove();
   assert.equal(failed.status, 500);
   assert.match(await failed.text(), /cannot remove history/);
-  const saved = await (await fetch(sessions + "?history=1")).json() as { sessions: { sessionId: string }[] };
+  const saved = await (await authedFetch(sessions + "?history=1")).json() as { sessions: { sessionId: string }[] };
   assert.deepEqual(saved.sessions.map((item) => item.sessionId), ["retry"]);
   assert.equal((await remove()).status, 200);
-  assert.deepEqual(await (await fetch(sessions + "?history=1")).json(), { sessions: [] });
+  assert.deepEqual(await (await authedFetch(sessions + "?history=1")).json(), { sessions: [] });
 });

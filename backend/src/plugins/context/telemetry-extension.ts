@@ -98,6 +98,65 @@ function buildToolSchemaSnapshot(tool: ToolInfo): LedgerToolSchemaSnapshot {
   };
 }
 
+function estimateProjectedMessageTokens(msg: unknown): number {
+  if (!msg || typeof msg !== "object") return 0;
+  const record = msg as Record<string, unknown>;
+  const role = record.role;
+  if (role === "system") return 0;
+  if (role === "compactionSummary" || role === "branchSummary") {
+    return typeof record.summary === "string" ? estimateTextTokens(record.summary) : 0;
+  }
+  if (role === "bashExecution") {
+    if (record.excludeFromContext === true) return 0;
+    return estimateContentTokens(record).tokens;
+  }
+  return estimateContentTokens(record.content).tokens;
+}
+
+function estimatePostCompactionTokens(
+  extCtx: {
+    sessionManager?: { buildSessionProjection?: () => { messages: unknown[] } };
+    getSystemPrompt?: () => string;
+  },
+  pi: { getActiveTools: () => string[]; getAllTools: () => ToolInfo[] },
+  summary: string,
+): number {
+  let total = 0;
+  const systemPrompt = extCtx.getSystemPrompt?.() || "";
+  if (systemPrompt) {
+    total += estimateTextTokens(systemPrompt);
+  }
+
+  const activeSet = new Set(pi.getActiveTools());
+  for (const tool of pi.getAllTools()) {
+    if (activeSet.has(tool.name)) {
+      total += buildToolSchemaSnapshot(tool).estimatedTokens;
+    }
+  }
+
+  const projection = extCtx.sessionManager?.buildSessionProjection?.();
+  if (projection && Array.isArray(projection.messages) && projection.messages.length > 0) {
+    let sawSummary = false;
+    for (const msg of projection.messages) {
+      if (msg && typeof msg === "object") {
+        const role = (msg as { role?: unknown }).role;
+        if (role === "compactionSummary") sawSummary = true;
+        if (role === "system" && !systemPrompt) {
+          total += estimateContentTokens((msg as { content?: unknown }).content).tokens;
+          continue;
+        }
+      }
+      total += estimateProjectedMessageTokens(msg);
+    }
+    if (!sawSummary && summary) {
+      total += estimateTextTokens(summary);
+    }
+    return total;
+  }
+
+  return total + estimateTextTokens(summary);
+}
+
 interface AssistantTimingState {
   startMs: number;
   reasoningStartMs: number | null;
@@ -242,9 +301,21 @@ export function createContextTelemetryExtension(
         const contextWindow =
           extCtx.model?.contextWindow ?? inferContextWindow(provider, model);
 
+        const leafEntry = extCtx.sessionManager?.getLeafEntry?.();
+        const entryId =
+          leafEntry && leafEntry.type === "message" && leafEntry.message === event.message
+            ? leafEntry.id
+            : undefined;
+        const messageTimestamp =
+          typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)
+            ? msg.timestamp
+            : undefined;
+
         appendLedgerRecord(ledgerPath, {
           type: "turn_metrics",
           ts: new Date().toISOString(),
+          ...(entryId ? { entryId } : {}),
+          ...(messageTimestamp !== undefined ? { messageTimestamp } : {}),
           ...(provider ? { provider } : {}),
           ...(model ? { model } : {}),
           contextWindow,
@@ -330,7 +401,7 @@ export function createContextTelemetryExtension(
         const tokensAfter =
           usageAfter?.tokens !== undefined && usageAfter.tokens !== null
             ? usageAfter.tokens
-            : estimateTextTokens(summary);
+            : estimatePostCompactionTokens(extCtx, pi, summary);
 
         appendLedgerRecord(ledgerPath, {
           type: "compaction",
@@ -352,13 +423,8 @@ export function createContextTelemetryExtension(
               ? round2((tokensAfter / contextWindow) * 100)
               : null;
 
-        emit({
-          type: "compaction_end",
-          reason: event.reason,
-          tokensBefore,
-          tokensAfter,
-          summary,
-        });
+        // Note: `compaction_end` is emitted once by `forwardEvent()` in events.ts from
+        // the session-level `compaction_end` event; emit only `context_usage` here to avoid duplicates.
         emit({
           type: "context_usage",
           tokens: tokensAfter,

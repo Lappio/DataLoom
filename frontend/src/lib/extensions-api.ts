@@ -291,12 +291,16 @@ async function parseApiError(resp: Response, fallback: string): Promise<string> 
   return text;
 }
 
+function workspaceQuery(workspaceDir?: string): string {
+  return workspaceDir
+    ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
+    : "";
+}
+
 export async function fetchExtensionsState(
   workspaceDir?: string
 ): Promise<ExtensionsStateResponse> {
-  const qs = workspaceDir
-    ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
-    : "";
+  const qs = workspaceQuery(workspaceDir);
   const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions${qs}`, {
     cache: "no-store",
   });
@@ -307,13 +311,18 @@ export async function fetchExtensionsState(
 }
 
 export async function updateExtensionsPreferences(
-  patch: Partial<ExtensionsUiPreferences>
+  patch: Partial<ExtensionsUiPreferences>,
+  workspaceDir?: string
 ): Promise<ExtensionsStateResponse> {
-  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/preferences`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(patch),
-  });
+  const qs = workspaceQuery(workspaceDir);
+  const resp = await authorizedBackendFetch(
+    `${BACKEND_URL}/api/extensions/preferences${qs}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }
+  );
   if (!resp.ok) {
     throw new Error(await parseApiError(resp, "更新扩展偏好设置失败"));
   }
@@ -322,10 +331,12 @@ export async function updateExtensionsPreferences(
 
 export async function updateExtensionPlugin(
   id: string,
-  patch: { enabled?: boolean; showInSidebar?: boolean }
+  patch: { enabled?: boolean; showInSidebar?: boolean },
+  workspaceDir?: string
 ): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
   const resp = await authorizedBackendFetch(
-    `${BACKEND_URL}/api/extensions/plugins/${encodeURIComponent(id)}`,
+    `${BACKEND_URL}/api/extensions/plugins/${encodeURIComponent(id)}${qs}`,
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -338,18 +349,25 @@ export async function updateExtensionPlugin(
   return (await resp.json()) as ExtensionsStateResponse;
 }
 
-export async function createLocalPlugin(payload: {
-  id: string;
-  name: string;
-  description: string;
-  icon?: string;
-  supportsSidebarPin?: boolean;
-}): Promise<ExtensionsStateResponse> {
-  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/plugins`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+export async function createLocalPlugin(
+  payload: {
+    id: string;
+    name: string;
+    description: string;
+    icon?: string;
+    supportsSidebarPin?: boolean;
+  },
+  workspaceDir?: string
+): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
+  const resp = await authorizedBackendFetch(
+    `${BACKEND_URL}/api/extensions/plugins${qs}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
   if (!resp.ok) {
     throw new Error(await parseApiError(resp, "创建本地插件失败"));
   }
@@ -357,10 +375,12 @@ export async function createLocalPlugin(payload: {
 }
 
 export async function deleteLocalPlugin(
-  id: string
+  id: string,
+  workspaceDir?: string
 ): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
   const resp = await authorizedBackendFetch(
-    `${BACKEND_URL}/api/extensions/plugins/${encodeURIComponent(id)}`,
+    `${BACKEND_URL}/api/extensions/plugins/${encodeURIComponent(id)}${qs}`,
     { method: "DELETE" }
   );
   if (!resp.ok) {
@@ -386,16 +406,23 @@ export async function fetchSkillDetail(name: string): Promise<SkillItemRecord> {
   return data as SkillItemRecord;
 }
 
-export async function saveUserSkill(payload: {
-  name: string;
-  description: string;
-  content: string;
-}): Promise<ExtensionsStateResponse> {
-  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/skills`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+export async function saveUserSkill(
+  payload: {
+    name: string;
+    description: string;
+    content: string;
+  },
+  workspaceDir?: string
+): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
+  const resp = await authorizedBackendFetch(
+    `${BACKEND_URL}/api/extensions/skills${qs}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
   if (!resp.ok) {
     throw new Error(await parseApiError(resp, "保存技能失败"));
   }
@@ -404,10 +431,12 @@ export async function saveUserSkill(payload: {
 
 export async function toggleExtensionSkill(
   name: string,
-  enabled: boolean
+  enabled: boolean,
+  workspaceDir?: string
 ): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
   const resp = await authorizedBackendFetch(
-    `${BACKEND_URL}/api/extensions/skills/${encodeURIComponent(name)}`,
+    `${BACKEND_URL}/api/extensions/skills/${encodeURIComponent(name)}${qs}`,
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -421,10 +450,12 @@ export async function toggleExtensionSkill(
 }
 
 export async function deleteUserSkill(
-  name: string
+  name: string,
+  workspaceDir?: string
 ): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
   const resp = await authorizedBackendFetch(
-    `${BACKEND_URL}/api/extensions/skills/${encodeURIComponent(name)}`,
+    `${BACKEND_URL}/api/extensions/skills/${encodeURIComponent(name)}${qs}`,
     { method: "DELETE" }
   );
   if (!resp.ok) {
@@ -433,20 +464,27 @@ export async function deleteUserSkill(
   return (await resp.json()) as ExtensionsStateResponse;
 }
 
-export async function createSubAgentTemplate(payload: {
-  id?: string;
-  name: string;
-  role: string;
-  description: string;
-  systemPrompt: string;
-  defaultModel?: { provider: string; model: string } | null;
-  enabled?: boolean;
-}): Promise<ExtensionsStateResponse> {
-  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/extensions/subagents`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+export async function createSubAgentTemplate(
+  payload: {
+    id?: string;
+    name: string;
+    role: string;
+    description: string;
+    systemPrompt: string;
+    defaultModel?: { provider: string; model: string } | null;
+    enabled?: boolean;
+  },
+  workspaceDir?: string
+): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
+  const resp = await authorizedBackendFetch(
+    `${BACKEND_URL}/api/extensions/subagents${qs}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
   if (!resp.ok) {
     throw new Error(await parseApiError(resp, "创建自定义子 Agent 失败"));
   }
@@ -462,10 +500,12 @@ export async function updateSubAgentTemplate(
     systemPrompt: string;
     defaultModel: { provider: string; model: string } | null;
     enabled: boolean;
-  }>
+  }>,
+  workspaceDir?: string
 ): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
   const resp = await authorizedBackendFetch(
-    `${BACKEND_URL}/api/extensions/subagents/${encodeURIComponent(id)}`,
+    `${BACKEND_URL}/api/extensions/subagents/${encodeURIComponent(id)}${qs}`,
     {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -479,10 +519,12 @@ export async function updateSubAgentTemplate(
 }
 
 export async function deleteSubAgentTemplate(
-  id: string
+  id: string,
+  workspaceDir?: string
 ): Promise<ExtensionsStateResponse> {
+  const qs = workspaceQuery(workspaceDir);
   const resp = await authorizedBackendFetch(
-    `${BACKEND_URL}/api/extensions/subagents/${encodeURIComponent(id)}`,
+    `${BACKEND_URL}/api/extensions/subagents/${encodeURIComponent(id)}${qs}`,
     { method: "DELETE" }
   );
   if (!resp.ok) {
@@ -569,11 +611,13 @@ export async function updateMcpServer(
 
 export async function deleteMcpServer(
   name: string,
-  workspaceDir?: string
+  workspaceDir?: string,
+  scope?: "global" | "project"
 ): Promise<ExtensionsStateResponse> {
-  const qs = workspaceDir
-    ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
-    : "";
+  const params = new URLSearchParams();
+  if (workspaceDir) params.set("workspaceDir", workspaceDir);
+  if (scope) params.set("scope", scope);
+  const qs = params.toString() ? `?${params.toString()}` : "";
   const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/extensions/mcp/${encodeURIComponent(name)}${qs}`,
     { method: "DELETE" }

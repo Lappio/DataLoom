@@ -45,6 +45,36 @@ function buildSkillMarkdown(name: string, description: string, rawContent?: stri
   return `---\nname: ${yamlScalar(name)}\ndescription: ${yamlScalar(effectiveDesc.slice(0, MAX_SKILL_DESCRIPTION_LENGTH))}\n---\n\n${bodyText}\n`;
 }
 
+function isPathStrictlyInside(rootDir: string, candidatePath: string): boolean {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normCandidate = process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const rel = path.relative(normRoot, normCandidate);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function hasSymlinkComponentUnderRoot(rootDir: string, targetPath: string): boolean {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normTarget = process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
+  const relCheck = path.relative(normRoot, normTarget);
+  if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+    return true;
+  }
+  const rel = path.relative(rootDir, targetPath);
+  const parts = rel.split(path.sep).filter(Boolean);
+  let current = rootDir;
+  for (const part of parts) {
+    current = path.join(current, part);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 export class SkillsManager {
   readonly builtinSkillsDir: string;
   readonly userSkillsDir: string;
@@ -191,19 +221,37 @@ export class SkillsManager {
 
     const userRoot = path.resolve(this.userSkillsDir);
     const skillFile = path.resolve(existing.filePath);
-    const relFile = path.relative(userRoot, skillFile);
-    if (!relFile || relFile.startsWith("..") || path.isAbsolute(relFile)) {
+    if (!isPathStrictlyInside(userRoot, skillFile)) {
       throw new ExtensionsError(400, `Refusing to delete skill outside "${userRoot}".`);
     }
+    if (hasSymlinkComponentUnderRoot(userRoot, skillFile)) {
+      throw new ExtensionsError(
+        400,
+        `Refusing to delete symlinked skill or skill inside a symlinked directory outside "${userRoot}".`,
+      );
+    }
 
-    const skillDir = path.dirname(skillFile);
-    if (skillDir === userRoot) {
-      fs.rmSync(skillFile, { force: true });
+    let realRoot: string;
+    let realSkillFile: string;
+    try {
+      realRoot = fs.realpathSync(userRoot);
+      realSkillFile = fs.realpathSync(skillFile);
+    } catch {
+      throw new ExtensionsError(400, `Refusing to delete unresolved skill path "${existing.filePath}".`);
+    }
+    if (!isPathStrictlyInside(realRoot, realSkillFile)) {
+      throw new ExtensionsError(400, `Refusing to delete skill outside "${realRoot}".`);
+    }
+
+    const realSkillDir = path.dirname(realSkillFile);
+    const normRealRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+    const normRealSkillDir = process.platform === "win32" ? realSkillDir.toLowerCase() : realSkillDir;
+    if (normRealSkillDir === normRealRoot) {
+      fs.rmSync(realSkillFile, { force: true });
+    } else if (isPathStrictlyInside(realRoot, realSkillDir)) {
+      fs.rmSync(realSkillDir, { recursive: true, force: true });
     } else {
-      const relDir = path.relative(userRoot, skillDir);
-      if (relDir && !relDir.startsWith("..") && !path.isAbsolute(relDir)) {
-        fs.rmSync(skillDir, { recursive: true, force: true });
-      }
+      throw new ExtensionsError(400, `Refusing to delete skill directory outside "${realRoot}".`);
     }
 
     // Clear any stale disabled entry for the deleted skill.

@@ -47,12 +47,23 @@ const extensionsMod = await import("../src/lib/extensions-api");
 
 const {
   DEFAULT_EXTENSIONS_STATE,
+  createLocalPlugin,
+  createSubAgentTemplate,
+  deleteLocalPlugin,
+  deleteMcpServer,
+  deleteSubAgentTemplate,
+  deleteUserSkill,
   filterExtensionsByQuery,
   getSidebarPinCandidates,
   getSidebarPinnedPlugins,
   isPluginEnabled,
   parseContextSlashCommand,
   parseKeyValueLines,
+  saveUserSkill,
+  toggleExtensionSkill,
+  updateExtensionPlugin,
+  updateExtensionsPreferences,
+  updateSubAgentTemplate,
 } = extensionsMod;
 
 function createSampleState(): ExtensionsStateResponse {
@@ -254,5 +265,85 @@ describe("extensions sidebar filtering and helpers", () => {
       EMPTY_LINE_BELOW: "",
       Authorization: "Bearer token-xyz",
     });
+  });
+});
+
+describe("extensions-api workspaceDir & MCP delete scope contracts (H-2 & H-9)", () => {
+  it("forwards workspaceDir query param on all non-MCP mutations so project MCP state is preserved", async () => {
+    const originalFetch = globalThis.fetch;
+    const requestedUrls: string[] = [];
+    const sampleState = createSampleState();
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      requestedUrls.push(String(input));
+      return new Response(JSON.stringify(sampleState), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const ws = "/tmp/my project";
+    try {
+      await updateExtensionsPreferences({ sidebarExtensionsCollapsed: true }, ws);
+      await updateExtensionPlugin("pilab-context", { showInSidebar: false }, ws);
+      await createLocalPlugin({ id: "p1", name: "P1", description: "d" }, ws);
+      await deleteLocalPlugin("p1", ws);
+      await saveUserSkill({ name: "s1", description: "d", content: "body" }, ws);
+      await toggleExtensionSkill("s1", false, ws);
+      await deleteUserSkill("s1", ws);
+      await createSubAgentTemplate(
+        { name: "A", role: "r", description: "d", systemPrompt: "p" },
+        ws
+      );
+      await updateSubAgentTemplate("a1", { enabled: false }, ws);
+      await deleteSubAgentTemplate("a1", ws);
+
+      assert.equal(requestedUrls.length, 10);
+      for (const rawUrl of requestedUrls) {
+        const parsed = new URL(rawUrl);
+        assert.equal(
+          parsed.searchParams.get("workspaceDir"),
+          ws,
+          `Expected workspaceDir on ${rawUrl}`
+        );
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("forwards scope and workspaceDir query params on deleteMcpServer", async () => {
+    const originalFetch = globalThis.fetch;
+    const requestedUrls: string[] = [];
+    const sampleState = createSampleState();
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      requestedUrls.push(String(input));
+      return new Response(JSON.stringify(sampleState), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      await deleteMcpServer("shared-mcp", "/tmp/proj", "global");
+      await deleteMcpServer("shared-mcp", "/tmp/proj", "project");
+      await deleteMcpServer("global-only", undefined, "global");
+
+      const u0 = new URL(requestedUrls[0]);
+      assert.equal(u0.pathname, "/api/extensions/mcp/shared-mcp");
+      assert.equal(u0.searchParams.get("workspaceDir"), "/tmp/proj");
+      assert.equal(u0.searchParams.get("scope"), "global");
+
+      const u1 = new URL(requestedUrls[1]);
+      assert.equal(u1.searchParams.get("workspaceDir"), "/tmp/proj");
+      assert.equal(u1.searchParams.get("scope"), "project");
+
+      const u2 = new URL(requestedUrls[2]);
+      assert.equal(u2.searchParams.get("workspaceDir"), null);
+      assert.equal(u2.searchParams.get("scope"), "global");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

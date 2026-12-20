@@ -416,7 +416,6 @@ export function ContextInsightsPage({
                   </div>
                   <CompositionDonutRing
                     slices={data?.aggregateComposition ?? []}
-                    totalTokens={kpis?.totalTokens}
                     activeCategory={activeCategory}
                     onActiveCategoryChange={setActiveCategory}
                   />

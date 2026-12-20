@@ -46,9 +46,22 @@ moduleWithHooks.registerHooks?.({
 });
 
 const apiMod = await import("../src/lib/api");
+const serverLocalTokenMod = await import("../src/lib/server-local-token");
 const uploadsMod = await import("../src/lib/pending-uploads");
 
-const { UploadFileError, uploadSessionFile } = apiMod;
+const {
+  UploadFileError,
+  getSessionFileUrl,
+  listSavedSessions,
+  resetLocalAuthTokenCache,
+  uploadSessionFile,
+} = apiMod;
+const {
+  FILE_PROXY_CSP,
+  buildAttachmentContentDisposition,
+  isLoopbackHost,
+  validateLocalRequest,
+} = serverLocalTokenMod;
 const {
   EMPTY_FILE_ERROR_MESSAGE,
   buildSendMessagePayload,
@@ -782,5 +795,114 @@ describe("pending upload orchestration (Bug 1 & Bug 2)", () => {
 
     // Also preserve new edits when initial draft was whitespace-only
     assert.equal(resolvePostSendDraft("   新问题", "   "), "   新问题");
+  });
+});
+
+describe("frontend C-1 local auth & same-origin file proxy helpers", () => {
+  it("validates loopback Host headers and Sec-Fetch-Site strictly", () => {
+    assert.equal(isLoopbackHost("localhost:3000"), true);
+    assert.equal(isLoopbackHost("127.0.0.1:3000"), true);
+    assert.equal(isLoopbackHost("[::1]:3000"), true);
+    assert.equal(isLoopbackHost("localhost"), true);
+
+    assert.equal(isLoopbackHost(""), false);
+    assert.equal(isLoopbackHost(null), false);
+    assert.equal(isLoopbackHost("evil.com"), false);
+    assert.equal(isLoopbackHost("localhost.evil.com:3000"), false);
+    assert.equal(isLoopbackHost("127.0.0.1:99999"), false);
+
+    const okSameOrigin = validateLocalRequest(
+      new Request("http://localhost:3000/api/local-token", {
+        headers: { host: "localhost:3000", "sec-fetch-site": "same-origin" },
+      })
+    );
+    assert.equal(okSameOrigin.ok, true);
+
+    const okNoSecFetch = validateLocalRequest(
+      new Request("http://127.0.0.1:3000/api/local-token", {
+        headers: { host: "127.0.0.1:3000" },
+      })
+    );
+    assert.equal(okNoSecFetch.ok, true);
+
+    const badHost = validateLocalRequest(
+      new Request("http://evil.example/api/local-token", {
+        headers: { host: "evil.example", "sec-fetch-site": "same-origin" },
+      })
+    );
+    assert.equal(badHost.ok, false);
+
+    const badSecFetch = validateLocalRequest(
+      new Request("http://localhost:3000/api/local-token", {
+        headers: { host: "localhost:3000", "sec-fetch-site": "cross-site" },
+      })
+    );
+    assert.equal(badSecFetch.ok, false);
+  });
+
+  it("builds same-origin Next.js proxy URLs in getSessionFileUrl without exposing tokens", () => {
+    const url = getSessionFileUrl("sess_1", "./figures/chart 1.png", "/tmp/my ws");
+    assert.equal(
+      url,
+      "/api/sessions/sess_1/files/figures/chart%201.png?workspaceDir=%2Ftmp%2Fmy%20ws"
+    );
+    assert.ok(!url.startsWith("http"));
+    assert.ok(!url.includes("token"));
+  });
+
+  it("encodes CJK/non-ASCII download filenames via RFC 5987 and defines sandbox CSP", () => {
+    const headerValue = buildAttachmentContentDisposition("销售 样本 (1).csv");
+    const headers = new Headers();
+    headers.set("Content-Disposition", headerValue);
+    assert.equal(headers.get("Content-Disposition"), headerValue);
+    assert.match(headerValue, /^attachment; filename="[^"]+"; filename\*=UTF-8''/);
+    assert.ok(headerValue.includes(encodeURIComponent("销售 样本")));
+    assert.ok(FILE_PROXY_CSP.includes("sandbox"));
+    assert.ok(FILE_PROXY_CSP.includes("default-src 'none'"));
+  });
+
+  it("attaches X-PiLab-Token on backend REST calls and retries once on 401 rotation", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = {};
+    resetLocalAuthTokenCache();
+
+    let tokenCalls = 0;
+    const seenTokens: Array<string | null> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/local-token") {
+        tokenCalls += 1;
+        return new Response(
+          JSON.stringify({ token: tokenCalls === 1 ? "tok-old" : "tok-new" }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const headers = new Headers(init?.headers);
+      const tok = headers.get("X-PiLab-Token");
+      seenTokens.push(tok);
+      if (tok === "tok-old") {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ sessions: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      const sessions = await listSavedSessions();
+      assert.deepEqual(sessions, []);
+      assert.deepEqual(seenTokens, ["tok-old", "tok-new"]);
+      assert.equal(tokenCalls, 2);
+    } finally {
+      resetLocalAuthTokenCache();
+      globalThis.fetch = originalFetch;
+      if (originalWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = originalWindow;
+      }
+    }
   });
 });

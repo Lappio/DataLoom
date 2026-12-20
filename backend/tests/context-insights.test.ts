@@ -313,11 +313,19 @@ test("createContextTelemetryExtension writes deduped prompt snapshots, timings, 
 
     assert.equal(prompts.length, 2);
     assert.equal(turns.length, 1);
+    assert.equal(
+      turns[0].type === "turn_metrics" && turns[0].messageTimestamp,
+      assistantMsg.timestamp,
+    );
     assert.equal(tools.length, 1);
     assert.equal(compactions.length, 1);
     assert.equal(tools[0].type === "tool_timing" && tools[0].durationMs, 185);
     assert.ok(emitted.some((e) => e.type === "context_usage" && e.tokens === 3200));
-    assert.ok(emitted.some((e) => e.type === "compaction_end" && e.tokensBefore === 18_000));
+    assert.equal(
+      emitted.some((e) => e.type === "compaction_end"),
+      false,
+      "telemetry extension must not emit duplicate compaction_end (forwardEvent is authoritative)",
+    );
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -936,4 +944,440 @@ test("forwardEvent forwards compaction_end cleanly", () => {
     tokensAfter: 12_000,
     summary: "Condensed history",
   });
+});
+
+test("H-3 & H-4: compact rejects non-existent session (404), maps SessionClosingError (409), and prune uses exclusive lock", async () => {
+  const tmpHome = makeTempDir("pilab-h3-h4-");
+  const workspaceDir = makeTempDir("pilab-h3-h4-ws-");
+  const sessionId = "sess_lock_1";
+  const sessionsDir = path.join(tmpHome, "agent", "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+
+  const sm = SessionManager.create(workspaceDir, sessionsDir, { id: sessionId });
+  const userEntryId = sm.appendMessage({
+    role: "user",
+    content: "Prune target prompt.",
+    timestamp: Date.now(),
+  });
+  sm.appendMessage(
+    makeAssistantMessage({
+      text: "Reply text.",
+      input: 400,
+      output: 80,
+      cacheRead: 100,
+      cacheWrite: 0,
+    }),
+  );
+  writeWebRecord(tmpHome, {
+    sessionId,
+    workspaceDir,
+    title: "Lock test",
+    updatedAt: new Date().toISOString(),
+  });
+  const history = new WebSessions(tmpHome);
+
+  let getOrCreateCalls = 0;
+  let lockCalls: string[] = [];
+  let lockError: Error | null = null;
+
+  const deps: ContextRoutesDeps = {
+    pilabHomeDir: tmpHome,
+    history,
+    getActiveSessionHandle: () => null,
+    getOrCreateSessionHandle: async () => {
+      getOrCreateCalls++;
+      throw new Error("should not be called for non-existent session");
+    },
+    withSessionExclusiveLock: async (id, fn) => {
+      lockCalls.push(id);
+      if (lockError) throw lockError;
+      return await fn();
+    },
+    resolveSessionDirs: () => ({
+      sessionWorkspace: workspaceDir,
+      metricsDir: stateDirectory(tmpHome, sessionId),
+    }),
+    sendJson(res, statusCode, data) {
+      res.writeHead(statusCode, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    },
+    async readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const raw = Buffer.concat(chunks).toString("utf-8").trim();
+      return (raw ? JSON.parse(raw) : {}) as T;
+    },
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const handled = await handleContextRoutes(req, res, url, deps);
+    if (!handled) {
+      res.writeHead(404);
+      res.end("not found");
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+  try {
+    // H-3: compact on non-existent session returns 404 without calling getOrCreateSessionHandle
+    const missingRes = await fetch(`${baseUrl}/api/sessions/does_not_exist/context/compact`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingRes.status, 404);
+    assert.equal(getOrCreateCalls, 0);
+    assert.deepEqual(lockCalls, ["does_not_exist"]);
+
+    // H-3: SessionClosingError maps to 409
+    class SessionClosingError extends Error {
+      constructor(msg: string) {
+        super(msg);
+        this.name = "SessionClosingError";
+      }
+    }
+    lockError = new SessionClosingError(`Session "${sessionId}" is closing.`);
+    const closingCompact = await fetch(`${baseUrl}/api/sessions/${sessionId}/context/compact`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(closingCompact.status, 409);
+
+    // H-4: prune executes inside withSessionExclusiveLock and maps lock rejection to 409
+    const closingPrune = await fetch(`${baseUrl}/api/sessions/${sessionId}/context/prune`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entryId: userEntryId, replacementText: null }),
+    });
+    assert.equal(closingPrune.status, 409);
+
+    const busyErr = new Error("Session busy") as Error & { code?: string };
+    busyErr.code = "SESSION_BUSY";
+    lockError = busyErr;
+    const busyPrune = await fetch(`${baseUrl}/api/sessions/${sessionId}/context/prune`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entryId: userEntryId, replacementText: null }),
+    });
+    assert.equal(busyPrune.status, 409);
+
+    // H-4: when lock succeeds, prune acquires exclusive lock and persists edit
+    lockError = null;
+    lockCalls = [];
+    const okPrune = await fetch(`${baseUrl}/api/sessions/${sessionId}/context/prune`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entryId: userEntryId, replacementText: null }),
+    });
+    assert.equal(okPrune.status, 200);
+    assert.deepEqual(lockCalls, [sessionId]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+test("H-5: post-compaction tokensAfter includes kept projection messages, system prompt, and tools without duplicate compaction_end", () => {
+  const tmpHome = makeTempDir("pilab-h5-");
+  const workspaceDir = makeTempDir("pilab-h5-ws-");
+  try {
+    const sessionId = "sess_h5_compact";
+    const sessionsDir = path.join(tmpHome, "agent", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const stateDir = stateDirectory(tmpHome, sessionId);
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    const sm = SessionManager.create(workspaceDir, sessionsDir, { id: sessionId });
+    sm.appendMessage({
+      role: "user",
+      content: "Old turn to drop.",
+      timestamp: Date.parse("2026-12-20T09:00:00Z"),
+    });
+    sm.appendMessage(
+      makeAssistantMessage({
+        text: "Old answer to drop.",
+        input: 5000,
+        output: 300,
+        cacheRead: 0,
+        cacheWrite: 0,
+        timestamp: Date.parse("2026-12-20T09:00:05Z"),
+      }),
+    );
+    const largeKeptPayload = "Kept recent analysis output line.\n".repeat(250);
+    const firstKeptId = sm.appendMessage({
+      role: "user",
+      content: largeKeptPayload,
+      timestamp: Date.parse("2026-12-20T09:01:00Z"),
+    });
+    sm.appendMessage(
+      makeAssistantMessage({
+        text: "Kept recent model response.\n".repeat(120),
+        input: 18_000,
+        output: 600,
+        cacheRead: 0,
+        cacheWrite: 0,
+        timestamp: Date.parse("2026-12-20T09:01:10Z"),
+      }),
+    );
+
+    const shortSummary = "Short summary.";
+    const compactionId = sm.appendCompaction(shortSummary, firstKeptId, 18_000);
+    const compEntry = sm.getEntry(compactionId)!;
+
+    // 1. Analyzer fallback (no ledger record yet) must count kept entries + summary, NOT summary alone
+    const summaryOnlyTokens = estimateTextTokens(shortSummary);
+    const snapWithoutLedger = analyzeSessionContext({
+      pilabHomeDir: tmpHome,
+      sessionId,
+      workspaceDir,
+    });
+    const compEventNoLedger = snapWithoutLedger.events.find((e) => e.type === "compaction");
+    assert.ok(compEventNoLedger);
+    assert.ok(
+      (compEventNoLedger.tokensAfter ?? 0) > summaryOnlyTokens * 20,
+      `Expected fallback tokensAfter (${compEventNoLedger.tokensAfter}) to include kept messages (> ${summaryOnlyTokens * 20})`,
+    );
+
+    // 2. Telemetry extension with real Pi behavior (getContextUsage() returns { tokens: null })
+    const fakeCtx = {
+      stateDir,
+      tracker: { snapshot: () => ({ activeSkills: [] }) },
+    } as unknown as SessionContext;
+    const emitted: PiLabStreamEvent[] = [];
+    const handlers = new Map<string, Array<(event: unknown, extCtx: unknown) => unknown>>();
+    const mockPi = {
+      on(name: string, fn: (event: unknown, extCtx: unknown) => unknown) {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+        return () => {};
+      },
+      getActiveTools: () => ["execute_python"],
+      getAllTools: () => [
+        {
+          name: "execute_python",
+          description: "Execute python code in kernel",
+          parameters: { type: "object", properties: { code: { type: "string" } } },
+        },
+      ],
+    } as unknown as ExtensionAPI;
+
+    createContextTelemetryExtension(fakeCtx, (ev) => emitted.push(ev))(mockPi);
+
+    const mockExtCtx = {
+      sessionManager: sm,
+      model: { provider: "anthropic", id: "claude-sonnet-4-20250514", contextWindow: 200_000 },
+      getSystemPrompt: () => "System instructions. ".repeat(80),
+      // Real Pi post-compaction behavior: tokens is null until next assistant turn
+      getContextUsage: () => ({ tokens: null, contextWindow: 200_000, percent: null }),
+    } as unknown as ExtensionContext;
+
+    for (const fn of handlers.get("session_compact") ?? []) {
+      fn(
+        {
+          type: "session_compact",
+          reason: "manual",
+          fromExtension: false,
+          willRetry: false,
+          compactionEntry: compEntry,
+        },
+        mockExtCtx,
+      );
+    }
+
+    assert.equal(
+      emitted.filter((e) => e.type === "compaction_end").length,
+      0,
+      "session_compact must not emit duplicate compaction_end",
+    );
+    const usageEv = emitted.find((e) => e.type === "context_usage");
+    assert.ok(usageEv && usageEv.type === "context_usage");
+    assert.ok(
+      typeof usageEv.tokens === "number" && usageEv.tokens > summaryOnlyTokens * 20,
+      `Expected context_usage.tokens (${usageEv.tokens}) to include kept messages + prompt + tools`,
+    );
+
+    const ledger = readContextLedger(stateDir);
+    const ledgerComp = ledger.find((r) => r.type === "compaction");
+    assert.ok(ledgerComp && ledgerComp.type === "compaction");
+    assert.equal(ledgerComp.tokensAfter, usageEv.tokens);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+test("H-6: turn_metrics matches by entryId/messageTimestamp/timestamp without misaligning legacy-resumed or branched sessions", () => {
+  const tmpHome = makeTempDir("pilab-h6-");
+  const workspaceDir = makeTempDir("pilab-h6-ws-");
+  try {
+    const sessionsDir = path.join(tmpHome, "agent", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+
+    // Case A: Legacy session with 2 pre-0.4.0 turns resumed in 0.4.0 for Turn 3
+    const legacyId = "sess_h6_legacy";
+    const smLegacy = SessionManager.create(workspaceDir, sessionsDir, { id: legacyId });
+    const t1Ts = Date.parse("2026-11-01T10:00:00.000Z");
+    const t2Ts = Date.parse("2026-11-01T10:05:00.000Z");
+    const t3Ts = Date.parse("2026-12-20T12:00:00.000Z");
+    smLegacy.appendMessage({ role: "user", content: "Legacy Q1", timestamp: t1Ts - 1000 });
+    const a1Id = smLegacy.appendMessage(
+      makeAssistantMessage({ text: "Legacy A1", input: 100, output: 20, cacheRead: 0, cacheWrite: 0, timestamp: t1Ts }),
+    );
+    smLegacy.appendMessage({ role: "user", content: "Legacy Q2", timestamp: t2Ts - 1000 });
+    const a2Id = smLegacy.appendMessage(
+      makeAssistantMessage({ text: "Legacy A2", input: 200, output: 30, cacheRead: 0, cacheWrite: 0, timestamp: t2Ts }),
+    );
+    smLegacy.appendMessage({ role: "user", content: "New Q3", timestamp: t3Ts - 1000 });
+    const a3Id = smLegacy.appendMessage(
+      makeAssistantMessage({ text: "New A3", input: 300, output: 40, cacheRead: 0, cacheWrite: 0, timestamp: t3Ts }),
+    );
+
+    // Patch entry timestamps on disk to reflect true historical dates
+    const legacyFile = smLegacy.getSessionFile()!;
+    const patchedLines = fs
+      .readFileSync(legacyFile, "utf-8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const obj = JSON.parse(line) as Record<string, unknown>;
+        if (obj.id === a1Id) obj.timestamp = new Date(t1Ts).toISOString();
+        if (obj.id === a2Id) obj.timestamp = new Date(t2Ts).toISOString();
+        if (obj.id === a3Id) obj.timestamp = new Date(t3Ts).toISOString();
+        return JSON.stringify(obj);
+      });
+    fs.writeFileSync(legacyFile, patchedLines.join("\n") + "\n", "utf-8");
+
+    // Ledger only has 1 record (for Turn 3)
+    const legacyStateDir = stateDirectory(tmpHome, legacyId);
+    fs.mkdirSync(legacyStateDir, { recursive: true });
+    const turn3Record: ContextLedgerRecord = {
+      type: "turn_metrics",
+      ts: new Date(t3Ts + 100).toISOString(),
+      messageTimestamp: t3Ts,
+      reasoningMs: 777,
+      answerMs: 333,
+      totalMs: 1110,
+      inputTokens: 300,
+      outputTokens: 40,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 15,
+      totalTokens: 340,
+      costUsd: 0.01,
+    };
+    fs.writeFileSync(
+      path.join(legacyStateDir, "context_ledger.jsonl"),
+      JSON.stringify(turn3Record) + "\n",
+      "utf-8",
+    );
+
+    const legacySnap = analyzeSessionContext({
+      pilabHomeDir: tmpHome,
+      sessionId: legacyId,
+      workspaceDir,
+    });
+    assert.equal(legacySnap.turns.length, 3);
+    assert.equal(legacySnap.turns[0].reasoningMs, 0, "Turn 1 must NOT steal Turn 3 ledger timing");
+    assert.equal(legacySnap.turns[1].reasoningMs, 0, "Turn 2 must NOT steal Turn 3 ledger timing");
+    assert.equal(legacySnap.turns[2].reasoningMs, 777, "Turn 3 must match its own ledger timing");
+    assert.equal(legacySnap.turns[2].answerMs, 333);
+
+    // Case B: Branched session with abandoned branch records in ledger
+    const branchId = "sess_h6_branch";
+    const smBranch = SessionManager.create(workspaceDir, sessionsDir, { id: branchId });
+    const b1Ts = Date.parse("2026-12-20T13:00:00.000Z");
+    const abandonedTs = Date.parse("2026-12-20T13:00:02.000Z");
+    const b2Ts = Date.parse("2026-12-20T13:00:04.000Z");
+
+    smBranch.appendMessage({ role: "user", content: "Root Q", timestamp: b1Ts - 500 });
+    const rootAssistantId = smBranch.appendMessage(
+      makeAssistantMessage({ text: "Root A", input: 100, output: 20, cacheRead: 0, cacheWrite: 0, timestamp: b1Ts }),
+    );
+    // Abandoned branch turn
+    smBranch.appendMessage({ role: "user", content: "Abandoned Q", timestamp: abandonedTs - 500 });
+    smBranch.appendMessage(
+      makeAssistantMessage({ text: "Abandoned A", input: 150, output: 25, cacheRead: 0, cacheWrite: 0, timestamp: abandonedTs }),
+    );
+    // Branch back to rootAssistantId and append active Turn 2
+    smBranch.branch(rootAssistantId);
+    smBranch.appendMessage({ role: "user", content: "Active Branch Q2", timestamp: b2Ts - 500 });
+    smBranch.appendMessage(
+      makeAssistantMessage({ text: "Active Branch A2", input: 220, output: 45, cacheRead: 0, cacheWrite: 0, timestamp: b2Ts }),
+    );
+
+    const branchStateDir = stateDirectory(tmpHome, branchId);
+    fs.mkdirSync(branchStateDir, { recursive: true });
+    const branchLedger: ContextLedgerRecord[] = [
+      {
+        type: "turn_metrics",
+        ts: new Date(b1Ts + 10).toISOString(),
+        messageTimestamp: b1Ts,
+        reasoningMs: 111,
+        answerMs: 222,
+        totalMs: 333,
+        inputTokens: 100,
+        outputTokens: 20,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 120,
+        costUsd: 0.01,
+      },
+      {
+        type: "turn_metrics",
+        ts: new Date(abandonedTs + 10).toISOString(),
+        messageTimestamp: abandonedTs,
+        reasoningMs: 999,
+        answerMs: 888,
+        totalMs: 1887,
+        inputTokens: 150,
+        outputTokens: 25,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 175,
+        costUsd: 0.01,
+      },
+      {
+        type: "turn_metrics",
+        ts: new Date(b2Ts + 10).toISOString(),
+        messageTimestamp: b2Ts,
+        reasoningMs: 444,
+        answerMs: 555,
+        totalMs: 999,
+        inputTokens: 220,
+        outputTokens: 45,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 265,
+        costUsd: 0.01,
+      },
+    ];
+    fs.writeFileSync(
+      path.join(branchStateDir, "context_ledger.jsonl"),
+      branchLedger.map((r) => JSON.stringify(r)).join("\n") + "\n",
+      "utf-8",
+    );
+
+    const branchSnap = analyzeSessionContext({
+      pilabHomeDir: tmpHome,
+      sessionId: branchId,
+      workspaceDir,
+    });
+    assert.equal(branchSnap.turns.length, 2);
+    assert.equal(branchSnap.turns[0].reasoningMs, 111);
+    assert.equal(branchSnap.turns[0].answerMs, 222);
+    assert.equal(branchSnap.turns[1].reasoningMs, 444, "Active branch turn 2 must skip abandoned branch record");
+    assert.equal(branchSnap.turns[1].answerMs, 555);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(workspaceDir, { recursive: true, force: true });
+  }
 });

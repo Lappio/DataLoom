@@ -221,7 +221,15 @@ export async function handleExtensionsRoutes(
         return true;
       }
       if (req.method === "DELETE") {
-        mcpManager.deleteServer(name, workspaceDir, { projectTrusted });
+        const rawScope = url.searchParams.get("scope") ?? undefined;
+        let scope: "global" | "project" | undefined;
+        if (rawScope !== undefined && rawScope !== "") {
+          if (rawScope !== "global" && rawScope !== "project") {
+            throw new ExtensionsError(400, `Invalid scope "${rawScope}": expected "global" or "project".`);
+          }
+          scope = rawScope;
+        }
+        mcpManager.deleteServer(name, workspaceDir, { projectTrusted, scope });
         await deps.onExtensionsMutated?.();
         sendPayload(200);
         return true;
