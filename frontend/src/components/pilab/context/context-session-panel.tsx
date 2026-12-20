@@ -147,10 +147,13 @@ export function ContextSessionPanel({
   onOpenGlobalInsights,
 }: ContextSessionPanelProps) {
   const [activeTab, setActiveTab] = useState<SessionPanelTab>("overview");
-  const [snapshot, setSnapshot] = useState<SessionContextSnapshot | null>(null);
+  const [rawSnapshot, setRawSnapshot] = useState<SessionContextSnapshot | null>(null);
   const [loadedSessionId, setLoadedSessionId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const snapshot =
+    sessionId && rawSnapshot?.sessionId === sessionId ? rawSnapshot : null;
 
   const loading =
     Boolean(sessionId) && loadedSessionId !== sessionId && error === null;
@@ -192,7 +195,7 @@ export function ContextSessionPanel({
   >({});
 
   const applyLoadedSnapshot = useCallback((res: SessionContextSnapshot) => {
-    setSnapshot(res);
+    setRawSnapshot(res);
     setLoadedSessionId(res.sessionId);
     setError(null);
     if (res.systemPrompt?.versions?.length) {
@@ -227,6 +230,7 @@ export function ContextSessionPanel({
         }
       } catch (err) {
         if (!opts?.signal?.aborted) {
+          setRawSnapshot((prev) => (prev?.sessionId === sessionId ? null : prev));
           setError(
             err instanceof Error ? err.message : "加载会话上下文数据失败"
           );
@@ -255,6 +259,7 @@ export function ContextSessionPanel({
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
+        setRawSnapshot((prev) => (prev?.sessionId === sessionId ? null : prev));
         setError(
           err instanceof Error ? err.message : "加载会话上下文数据失败"
         );
@@ -272,7 +277,7 @@ export function ContextSessionPanel({
         customInstructions: compactInstructions.trim() || undefined,
         workspaceDir,
       });
-      setSnapshot(res.snapshot);
+      setRawSnapshot(res.snapshot);
       setCompactInstructions("");
       setShowCompactBox(false);
       setActionBanner(
@@ -296,7 +301,7 @@ export function ContextSessionPanel({
         replacementText: null,
         workspaceDir,
       });
-      setSnapshot(res.snapshot);
+      setRawSnapshot(res.snapshot);
       setConfirmPruneId(null);
       setActionBanner(`已剪枝条目 ${entryId.slice(0, 8)}，上下文投影已更新`);
     } catch (err) {

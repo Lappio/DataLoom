@@ -18,7 +18,7 @@ import { annotateSessionExperiments } from "./core/experiment.js";
 import { stateDirectory } from "./core/session-context.js";
 import { saveUploadedFile, UploadError } from "./core/upload.js";
 import { WebSessions } from "./core/web-sessions.js";
-import { handleContextRoutes } from "./plugins/context/index.js";
+import { handleContextRoutes, purgeSessionInsightsData } from "./plugins/context/index.js";
 import { handleExtensionsRoutes } from "./plugins/extensions-routes.js";
 import { SwarmOrchestrator } from "./swarm/orchestrator.js";
 import {
@@ -694,8 +694,16 @@ export function createBackendServer(
     // A failed open still reports its error to its caller. DELETE has no
     // handle to release in that case, but must still remove the saved record.
     const entry = sessions.get(id) ?? await opening.get(id)?.catch(() => undefined);
+    const saved = history.get(id);
     const swarm = swarms.get(id);
     const hadSwarm = Boolean(swarm) || hasPersistedSwarm(baseConfig.pilabHomeDir, id);
+    const swarmMemberIds = hadSwarm ? getSessionSwarmMemberSessionIds(id) : [];
+    const swarmWorkerRunIds = hadSwarm ? getSessionSwarmWorkerRunIds(id) : [];
+    const nativeId = entry?.handle.sessionId ?? saved?.nativeId ?? id;
+    const workspaceDir = entry?.handle.sessionWorkspace ?? saved?.workspaceDir ?? sessionWorkspaces.get(id);
+    const extraRunIds = new Set<string>(swarmWorkerRunIds);
+    const initialRunId = entry?.handle.metricsTracker?.runId;
+    if (initialRunId) extraRunIds.add(initialRunId);
     try {
       const sseClients = swarmSseClients.get(id);
       if (sseClients) {
@@ -717,9 +725,19 @@ export function createBackendServer(
           if (entry.busy) await entry.handle.abort();
         } finally {
           await entry.handle.dispose();
+          const finalRunId = entry.handle.metricsTracker?.runId;
+          if (finalRunId) extraRunIds.add(finalRunId);
         }
       }
       history.forget(id);
+      purgeSessionInsightsData({
+        pilabHomeDir: baseConfig.pilabHomeDir,
+        sessionId: id,
+        nativeId,
+        workspaceDir,
+        extraSessionIds: swarmMemberIds,
+        extraRunIds,
+      });
       return Boolean(entry);
     } finally {
       sessions.delete(id);

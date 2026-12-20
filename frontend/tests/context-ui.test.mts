@@ -72,6 +72,7 @@ const {
   occupancyTone,
   occupancyToneClasses,
   pruneSessionContextEntry,
+  resolveContextInsightSessionOpen,
 } = contextApi;
 
 describe("context-api formatters", () => {
@@ -509,6 +510,140 @@ describe("context UI regression checks (H-7 & H-8)", () => {
       loadingBlock[0],
       /error\s*===\s*null/,
       "loading state must be derived independently of stale error"
+    );
+  });
+});
+
+describe("Issue 1: deleted session resilience in Context Insights navigation & UI", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const pilabDir = path.resolve(testDir, "../src/components/pilab");
+  const contextDir = path.resolve(pilabDir, "context");
+
+  it("resolveContextInsightSessionOpen returns deleted when backend no longer has the session (even if stale locally)", async () => {
+    let calls = 0;
+    const res = await resolveContextInsightSessionOpen({
+      sessionId: "web_deleted_1",
+      cardSource: "web",
+      localSessions: [{ id: "web_deleted_1" }],
+      listSavedSessions: async () => {
+        calls++;
+        return [
+          {
+            sessionId: "web_alive_2",
+            workspaceDir: "/ws/demo",
+            mode: "full",
+            updatedAt: "2026-12-20T10:00:00Z",
+          },
+        ];
+      },
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(res, { kind: "deleted", sessionId: "web_deleted_1" });
+  });
+
+  it("resolveContextInsightSessionOpen short-circuits pending deletions and CLI records without opening chat", async () => {
+    let calls = 0;
+    const listSavedSessions = async () => {
+      calls++;
+      return [];
+    };
+
+    const pendingRes = await resolveContextInsightSessionOpen({
+      sessionId: "web_pending",
+      localSessions: [{ id: "web_pending", deletion: "pending" }],
+      listSavedSessions,
+    });
+    assert.deepEqual(pendingRes, { kind: "deleted", sessionId: "web_pending" });
+
+    const cliRes = await resolveContextInsightSessionOpen({
+      sessionId: "cli_run_1",
+      cardSource: "cli",
+      localSessions: [],
+      listSavedSessions,
+    });
+    assert.deepEqual(cliRes, { kind: "cli", sessionId: "cli_run_1" });
+    assert.equal(calls, 0);
+  });
+
+  it("resolveContextInsightSessionOpen opens verified sessions and handles network errors without bouncing", async () => {
+    const matched = {
+      sessionId: "web_valid_1",
+      workspaceDir: "/ws/demo",
+      mode: "full",
+      updatedAt: "2026-12-20T10:00:00Z",
+      title: "Valid Session",
+    };
+    const okRes = await resolveContextInsightSessionOpen({
+      sessionId: "web_valid_1",
+      localSessions: [],
+      listSavedSessions: async () => [matched],
+    });
+    assert.equal(okRes.kind, "open");
+    assert.deepEqual(okRes.matched, matched);
+
+    const errRes = await resolveContextInsightSessionOpen({
+      sessionId: "web_offline_1",
+      localSessions: [],
+      listSavedSessions: async () => {
+        throw new Error("network down");
+      },
+    });
+    assert.equal(errRes.kind, "error");
+    assert.ok(errRes.message.length > 0);
+  });
+
+  it("workspace-shell never bounces to chat on missing Context Insights session and refreshes Context Insights on delete", () => {
+    const shellSrc = fs.readFileSync(path.join(pilabDir, "workspace-shell.tsx"), "utf-8");
+
+    const openStart = shellSrc.indexOf("const handleOpenSessionContext = useCallback(");
+    assert.ok(openStart >= 0, "Expected handleOpenSessionContext in workspace-shell.tsx");
+    const openEnd = shellSrc.indexOf("const handleOpenGeneratedFile", openStart);
+    assert.ok(openEnd > openStart);
+    const openBody = shellSrc.slice(openStart, openEnd);
+
+    assert.match(openBody, /resolveContextInsightSessionOpen/);
+    assert.doesNotMatch(
+      openBody,
+      /setMainView\(\{\s*kind:\s*["']chat["']\s*\}\)/,
+      "handleOpenSessionContext must never silently jump to chat view when session is missing"
+    );
+    assert.match(openBody, /resolved\.kind === "deleted"/);
+    assert.match(openBody, /setContextRefreshNonce/);
+
+    const delStart = shellSrc.indexOf("const handleDeleteSession = useCallback(");
+    assert.ok(delStart >= 0, "Expected handleDeleteSession in workspace-shell.tsx");
+    const delEnd = shellSrc.indexOf("const retryPendingFile", delStart);
+    assert.ok(delEnd > delStart);
+    const delBody = shellSrc.slice(delStart, delEnd);
+
+    assert.match(
+      delBody,
+      /setContextRefreshNonce\(\(n\) => n \+ 1\)/,
+      "handleDeleteSession must refresh Context Insights state after deletion"
+    );
+    assert.match(
+      delBody,
+      /setContextQuickModalOpen\(false\)/,
+      "handleDeleteSession must close the quick context modal when deleting the active session"
+    );
+  });
+
+  it("ContextInsightsPage handles deleted session feedback and ContextSessionPanel gates stale snapshots by sessionId", () => {
+    const insightsSrc = fs.readFileSync(
+      path.join(contextDir, "context-insights-page.tsx"),
+      "utf-8"
+    );
+    assert.match(insightsSrc, /result\.reason === "deleted"/);
+    assert.match(insightsSrc, /void loadInsights\(\)/);
+
+    const panelSrc = fs.readFileSync(
+      path.join(contextDir, "context-session-panel.tsx"),
+      "utf-8"
+    );
+    assert.match(
+      panelSrc,
+      /sessionId && rawSnapshot\?\.sessionId === sessionId \? rawSnapshot : null/,
+      "ContextSessionPanel must gate rendered snapshot by active sessionId"
     );
   });
 });

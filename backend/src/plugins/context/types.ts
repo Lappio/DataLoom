@@ -323,6 +323,7 @@ export interface ContextInsightSessionCard {
   contextWindow: number;
   compactionCount: number;
   hasSwarm: boolean;
+  source?: "web" | "cli";
 }
 
 export interface ContextInsightsDashboard {

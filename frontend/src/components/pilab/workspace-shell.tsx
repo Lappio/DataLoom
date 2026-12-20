@@ -82,6 +82,11 @@ import {
   type ExtensionsStateResponse,
 } from "@/lib/extensions-api";
 import { workspaceKey } from "@/lib/workbench";
+import {
+  resolveContextInsightSessionOpen,
+  type ContextInsightOpenResult,
+  type ContextInsightSessionCard,
+} from "@/lib/context-api";
 import { cn } from "@/lib/utils";
 import { ChatPane } from "./chat-pane";
 import {
@@ -405,6 +410,10 @@ export function PiLabWorkspace() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mainView, setMainView] = useState<MainAreaView>({ kind: "chat" });
+  const mainViewRef = useRef<MainAreaView>(mainView);
+  useEffect(() => {
+    mainViewRef.current = mainView;
+  }, [mainView]);
   const [extensionsState, setExtensionsState] = useState<ExtensionsStateResponse>(
     DEFAULT_EXTENSIONS_STATE
   );
@@ -1200,64 +1209,85 @@ export function PiLabWorkspace() {
   }
 
   const handleOpenSessionContext = useCallback(
-    async (sessionId: string) => {
-      if (creatingSessionRef.current) return;
-      let target = sessionsRef.current.find((s) => s.id === sessionId);
-      if (!target) {
-        try {
-          const saved = await listSavedSessions();
-          const matched = saved.find((item) => item.sessionId === sessionId);
-          if (matched) {
-            const isTemp =
-              basenameFromPath(matched.workspaceDir) === matched.sessionId;
-            const wsName = isTemp
-              ? "临时会话"
-              : basenameFromPath(matched.workspaceDir);
-            target = {
-              id: matched.sessionId,
-              title:
-                matched.title ||
-                (isTemp ? "新数据科学对话" : `${wsName} 分析对话`),
-              temporary: isTemp,
-              workspaceDir: matched.workspaceDir,
-              workspaceName: wsName,
-              mode: matched.mode,
-              updatedAt: new Date(matched.updatedAt).toLocaleTimeString(
-                "zh-CN",
-                { hour: "2-digit", minute: "2-digit" }
-              ),
-              messages: [],
-              plan: null,
-              artifacts: [],
-              experiments: [],
-              metrics: null,
-              reportMarkdown: null,
-              agentFiles: [],
-              hasSwarm: Boolean(matched.hasSwarm),
-            };
-            setSessions((prev) =>
-              prev.some((s) => s.id === target!.id) ? prev : [target!, ...prev]
-            );
-          }
-        } catch {
-          // Ignore network errors while resolving historical session
-        }
+    async (
+      sessionId: string,
+      card?: ContextInsightSessionCard
+    ): Promise<ContextInsightOpenResult> => {
+      if (creatingSessionRef.current) {
+        return { opened: false, reason: "error", message: "正在创建会话，请稍后再试。" };
       }
-      if (target) {
-        switchConversation(target.id);
-        setRightPaneMode("context");
-        setInspectorOpen(true);
+
+      const resolved = await resolveContextInsightSessionOpen({
+        sessionId,
+        cardSource: card?.source,
+        localSessions: sessionsRef.current,
+        listSavedSessions,
+      });
+
+      if (resolved.kind === "cli") {
+        return { opened: false, reason: "cli" };
+      }
+      if (resolved.kind === "deleted") {
+        setSessions((prev) => prev.filter((s) => s.id !== sessionId));
         setContextRefreshNonce((n) => n + 1);
-        if (!target.localDraft) {
-          void refreshSessionWorkspaceState(
-            target.id,
-            target.workspaceDir,
-            !target.messages.length
-          );
-        }
-      } else {
-        setMainView({ kind: "chat" });
+        return { opened: false, reason: "deleted" };
       }
+      if (resolved.kind === "error") {
+        return { opened: false, reason: "error", message: resolved.message };
+      }
+
+      let target = resolved.existingLocal;
+      if (!target && resolved.matched) {
+        const matched = resolved.matched;
+        const isTemp =
+          basenameFromPath(matched.workspaceDir) === matched.sessionId;
+        const wsName = isTemp
+          ? "临时会话"
+          : basenameFromPath(matched.workspaceDir);
+        target = {
+          id: matched.sessionId,
+          title:
+            matched.title ||
+            (isTemp ? "新数据科学对话" : `${wsName} 分析对话`),
+          temporary: isTemp,
+          workspaceDir: matched.workspaceDir,
+          workspaceName: wsName,
+          mode: matched.mode,
+          updatedAt: new Date(matched.updatedAt).toLocaleTimeString(
+            "zh-CN",
+            { hour: "2-digit", minute: "2-digit" }
+          ),
+          messages: [],
+          plan: null,
+          artifacts: [],
+          experiments: [],
+          metrics: null,
+          reportMarkdown: null,
+          agentFiles: [],
+          hasSwarm: Boolean(matched.hasSwarm),
+        };
+        setSessions((prev) =>
+          prev.some((s) => s.id === target!.id) ? prev : [target!, ...prev]
+        );
+      }
+
+      if (!target) {
+        setContextRefreshNonce((n) => n + 1);
+        return { opened: false, reason: "deleted" };
+      }
+
+      switchConversation(target.id);
+      setRightPaneMode("context");
+      setInspectorOpen(true);
+      setContextRefreshNonce((n) => n + 1);
+      if (!target.localDraft) {
+        void refreshSessionWorkspaceState(
+          target.id,
+          target.workspaceDir,
+          !target.messages.length
+        );
+      }
+      return { opened: true };
     },
     [refreshSessionWorkspaceState, switchConversation]
   );
@@ -1297,8 +1327,16 @@ export function PiLabWorkspace() {
       const nextActive =
         remaining.find((s) => s.deletion !== "pending")?.id ?? null;
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setContextRefreshNonce((n) => n + 1);
       if (activeSessionIdRef.current === sessionId) {
+        setContextQuickModalOpen(false);
+        const stayOnContextInsights =
+          mainViewRef.current.kind === "plugin" &&
+          mainViewRef.current.pluginId === "pilab-context";
         switchConversation(nextActive, true);
+        if (stayOnContextInsights) {
+          setMainView({ kind: "plugin", pluginId: "pilab-context" });
+        }
         const next = remaining.find(s => s.id === nextActive);
         if (next && !next.localDraft) void refreshSessionWorkspaceState(next.id, next.workspaceDir, !next.messages.length);
       }
@@ -2288,9 +2326,9 @@ export function PiLabWorkspace() {
               <div className="flex-1 min-h-0">
                 <ContextInsightsPage
                   refreshNonce={contextRefreshNonce}
-                  onOpenSessionContext={(sid) => {
-                    void handleOpenSessionContext(sid);
-                  }}
+                  onOpenSessionContext={(sid, card) =>
+                    handleOpenSessionContext(sid, card)
+                  }
                   onBackToChat={() => setMainView({ kind: "chat" })}
                 />
               </div>

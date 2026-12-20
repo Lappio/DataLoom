@@ -19,10 +19,13 @@ import {
   createContextTelemetryExtension,
   createEmptyCategoryMap,
   estimateTextTokens,
+  getInsightsAggregator,
   handleContextRoutes,
   InsightsAggregator,
+  isOrphanedWebSession,
   normalizeCompositionToAnchor,
   pruneSessionContextEntry,
+  purgeSessionInsightsData,
   readContextLedger,
   sha256Hex,
   type ContextLedgerRecord,
@@ -1502,5 +1505,301 @@ test("H-6: turn_metrics matches by entryId/messageTimestamp/timestamp without mi
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(workspaceDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue 1: purgeSessionInsightsData removes telemetry, state, multi-run metrics, Swarm workers, and Pi JSONL safely", () => {
+  const tmpHome = makeTempDir("pilab-purge-");
+  const ws = makeTempDir("pilab-purge-ws-");
+  try {
+    const sessionsDir = path.join(tmpHome, "agent", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const nowIso = "2026-12-20T14:00:00.000Z";
+
+    // Target session to delete ("1") + Swarm worker ("1__eda") + unrelated session ("sess_1") to verify suffix safety!
+    const targetId = "1";
+    const workerId = "1__eda";
+    const unrelatedId = "sess_1";
+
+    // Create a user project file that MUST NEVER be deleted
+    const userDataset = path.join(ws, "important_dataset.csv");
+    fs.writeFileSync(userDataset, "a,b\n1,2\n", "utf-8");
+
+    const smTarget = SessionManager.create(ws, sessionsDir, { id: targetId });
+    smTarget.appendMessage({ role: "user", content: "Delete me", timestamp: Date.parse(nowIso) });
+    smTarget.appendMessage(makeAssistantMessage({ text: "Deleted reply", input: 500, output: 100, cacheRead: 0, cacheWrite: 0 }));
+    const targetJsonl = smTarget.getSessionFile()!;
+
+    const smWorker = SessionManager.create(ws, sessionsDir, { id: workerId });
+    smWorker.appendMessage({ role: "user", content: "Worker task", timestamp: Date.parse(nowIso) });
+    const workerJsonl = smWorker.getSessionFile()!;
+
+    const smUnrelated = SessionManager.create(ws, sessionsDir, { id: unrelatedId });
+    smUnrelated.appendMessage({ role: "user", content: "Keep me", timestamp: Date.parse(nowIso) });
+    smUnrelated.appendMessage(makeAssistantMessage({ text: "Kept reply", input: 900, output: 200, cacheRead: 0, cacheWrite: 0 }));
+    const unrelatedJsonl = smUnrelated.getSessionFile()!;
+
+    // State directories (context_ledger.jsonl, binding.json, run_metrics.json, swarm)
+    const targetStateDir = stateDirectory(tmpHome, targetId);
+    fs.mkdirSync(targetStateDir, { recursive: true });
+    fs.writeFileSync(path.join(targetStateDir, "context_ledger.jsonl"), JSON.stringify({ type: "turn_metrics", ts: nowIso }) + "\n");
+    fs.writeFileSync(path.join(targetStateDir, "binding.json"), JSON.stringify({ sessionId: targetId, webSessionId: targetId, runId: "run_target_2" }));
+    fs.writeFileSync(path.join(targetStateDir, "run_metrics.json"), JSON.stringify({ sessionId: targetId, webSessionId: targetId, runId: "run_target_2" }));
+
+    const workerStateDir = stateDirectory(tmpHome, workerId);
+    fs.mkdirSync(workerStateDir, { recursive: true });
+    fs.writeFileSync(path.join(workerStateDir, "context_ledger.jsonl"), JSON.stringify({ type: "turn_metrics", ts: nowIso }) + "\n");
+    fs.writeFileSync(path.join(workerStateDir, "binding.json"), JSON.stringify({ sessionId: workerId, webSessionId: targetId, runId: "run_worker_1" }));
+
+    const unrelatedStateDir = stateDirectory(tmpHome, unrelatedId);
+    fs.mkdirSync(unrelatedStateDir, { recursive: true });
+    fs.writeFileSync(path.join(unrelatedStateDir, "context_ledger.jsonl"), JSON.stringify({ type: "turn_metrics", ts: nowIso }) + "\n");
+
+    // Multiple archived metrics runs for target, aborted trajectory-only run, worker run, and unrelated run
+    const runTarget1 = path.join(tmpHome, "metrics", "run_target_1");
+    const runTarget2 = path.join(tmpHome, "metrics", "run_target_2");
+    const runTargetAborted = path.join(tmpHome, "metrics", "run_target_aborted");
+    const runWorker1 = path.join(tmpHome, "metrics", "run_worker_1");
+    const runUnrelated = path.join(tmpHome, "metrics", "run_unrelated_1");
+    for (const d of [runTarget1, runTarget2, runTargetAborted, runWorker1, runUnrelated]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(runTarget1, "run_metrics.json"), JSON.stringify({ sessionId: targetId, webSessionId: targetId, runId: "run_target_1", startedAt: nowIso }));
+    fs.writeFileSync(path.join(runTarget2, "run_metrics.json"), JSON.stringify({ sessionId: targetId, webSessionId: targetId, runId: "run_target_2", startedAt: nowIso }));
+    fs.writeFileSync(path.join(runTargetAborted, "trajectory.jsonl"), JSON.stringify({ ts: nowIso, event: "tool_start", sessionId: targetId, runId: "run_target_aborted" }) + "\n");
+    fs.writeFileSync(path.join(runWorker1, "run_metrics.json"), JSON.stringify({ sessionId: workerId, webSessionId: targetId, runId: "run_worker_1", startedAt: nowIso }));
+    fs.writeFileSync(path.join(runUnrelated, "run_metrics.json"), JSON.stringify({ sessionId: unrelatedId, webSessionId: unrelatedId, runId: "run_unrelated_1", startedAt: nowIso }));
+
+    writeWebRecord(tmpHome, { sessionId: targetId, workspaceDir: ws, title: "Target", updatedAt: nowIso });
+    writeWebRecord(tmpHome, { sessionId: unrelatedId, workspaceDir: ws, title: "Unrelated", updatedAt: nowIso });
+
+    const history = new WebSessions(tmpHome);
+    const agg = getInsightsAggregator(tmpHome);
+    const before = agg.buildDashboard({ pilabHomeDir: tmpHome, history, now: new Date(nowIso) });
+    assert.equal(before.sessions.length, 2);
+
+    // Forget target and purge all associated data
+    history.forget(targetId);
+    const purged = purgeSessionInsightsData({
+      pilabHomeDir: tmpHome,
+      sessionId: targetId,
+      nativeId: targetId,
+      workspaceDir: ws,
+      extraSessionIds: [workerId],
+      extraRunIds: ["run_worker_1"],
+    });
+
+    assert.ok(purged.removedStateDirs.length >= 2);
+    assert.ok(purged.removedMetricDirs.length >= 4);
+    assert.ok(purged.removedSessionFiles.length >= 2);
+
+    // Target + worker artifacts are completely gone
+    assert.equal(fs.existsSync(targetStateDir), false);
+    assert.equal(fs.existsSync(workerStateDir), false);
+    assert.equal(fs.existsSync(runTarget1), false);
+    assert.equal(fs.existsSync(runTarget2), false);
+    assert.equal(fs.existsSync(runTargetAborted), false);
+    assert.equal(fs.existsSync(runWorker1), false);
+    assert.equal(fs.existsSync(targetJsonl), false);
+    assert.equal(fs.existsSync(workerJsonl), false);
+
+    // Unrelated session ("sess_1") AND user workspace files are 100% preserved
+    assert.equal(fs.existsSync(userDataset), true);
+    assert.equal(fs.existsSync(unrelatedStateDir), true);
+    assert.equal(fs.existsSync(runUnrelated), true);
+    assert.equal(fs.existsSync(unrelatedJsonl), true);
+
+    // Insights dashboard immediately reflects deletion (cache invalidated, no ghost cards)
+    const after = agg.buildDashboard({ pilabHomeDir: tmpHome, history, now: new Date(nowIso) });
+    assert.equal(after.kpis.totalSessions, 1);
+    assert.equal(after.sessions.length, 1);
+    assert.equal(after.sessions[0].sessionId, unrelatedId);
+    assert.equal(after.sessions[0].source, "web");
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test("Issue 1: pre-existing orphaned Web sessions are excluded from InsightsAggregator and rejected with 404 on context routes", async () => {
+  const tmpHome = makeTempDir("pilab-orphans-");
+  const ws = makeTempDir("pilab-orphans-ws-");
+  const nowIso = "2026-12-20T15:00:00.000Z";
+  const sessionsDir = path.join(tmpHome, "agent", "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+
+  // 1. Active Web session (MUST appear)
+  const aliveId = "web_alive_1";
+  const smAlive = SessionManager.create(ws, sessionsDir, { id: aliveId });
+  smAlive.appendMessage({ role: "user", content: "Alive prompt", timestamp: Date.parse(nowIso) });
+  smAlive.appendMessage(makeAssistantMessage({ text: "Alive answer", input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, timestamp: Date.parse(nowIso) }));
+  writeWebRecord(tmpHome, { sessionId: aliveId, workspaceDir: ws, title: "Alive Web Session", updatedAt: nowIso });
+
+  // 2. Legitimate CLI archived session (MUST appear with source="cli")
+  const cliId = "cli_legit_1";
+  const cliRunDir = path.join(tmpHome, "metrics", "run_cli_1");
+  fs.mkdirSync(cliRunDir, { recursive: true });
+  fs.writeFileSync(path.join(cliRunDir, "run_metrics.json"), JSON.stringify({
+    sessionId: cliId,
+    workspaceId: ws,
+    model: "anthropic/claude-haiku-4-5",
+    startedAt: nowIso,
+    finishedAt: nowIso,
+    tokens: { input: 600, output: 100, cacheRead: 0, cacheWrite: 0, total: 700 },
+    estimatedCostUsd: 0.01,
+    totalToolCalls: 1,
+  }));
+
+  // 3. Orphan A: deleted Web session with webSessionId in run_metrics.json + leftover JSONL & ledger
+  const orphanA = "custom_deleted_web";
+  const smOrphanA = SessionManager.create(ws, sessionsDir, { id: orphanA });
+  smOrphanA.appendMessage({ role: "user", content: "Orphan A", timestamp: Date.parse(nowIso) });
+  smOrphanA.appendMessage(makeAssistantMessage({ text: "Orphan A answer", input: 3000, output: 300, cacheRead: 0, cacheWrite: 0, timestamp: Date.parse(nowIso) }));
+  const orphanAState = stateDirectory(tmpHome, orphanA);
+  fs.mkdirSync(orphanAState, { recursive: true });
+  fs.writeFileSync(path.join(orphanAState, "binding.json"), JSON.stringify({ sessionId: orphanA, webSessionId: orphanA }));
+  fs.writeFileSync(path.join(orphanAState, "context_ledger.jsonl"), JSON.stringify({ type: "turn_metrics", ts: nowIso }) + "\n");
+  const orphanARunDir = path.join(tmpHome, "metrics", "run_orphan_a");
+  fs.mkdirSync(orphanARunDir, { recursive: true });
+  fs.writeFileSync(path.join(orphanARunDir, "run_metrics.json"), JSON.stringify({
+    sessionId: orphanA,
+    webSessionId: orphanA,
+    workspaceId: ws,
+    startedAt: nowIso,
+    finishedAt: nowIso,
+    tokens: { input: 3000, output: 300, cacheRead: 0, cacheWrite: 0, total: 3300 },
+  }));
+
+  // 4. Orphan B: legacy pre-webSessionId deleted Web session (`web_*` prefix, no webSessionId field) + Swarm worker
+  const orphanB = "web_legacy_orphan_99";
+  const orphanBWorker = `${orphanB}__eda`;
+  const smOrphanB = SessionManager.create(ws, sessionsDir, { id: orphanB });
+  smOrphanB.appendMessage({ role: "user", content: "Legacy orphan", timestamp: Date.parse(nowIso) });
+  const orphanBRunDir = path.join(tmpHome, "metrics", "run_orphan_b");
+  const orphanBWorkerRunDir = path.join(tmpHome, "metrics", "run_orphan_b_worker");
+  fs.mkdirSync(orphanBRunDir, { recursive: true });
+  fs.mkdirSync(orphanBWorkerRunDir, { recursive: true });
+  fs.writeFileSync(path.join(orphanBRunDir, "run_metrics.json"), JSON.stringify({
+    sessionId: orphanB,
+    workspaceId: ws,
+    startedAt: nowIso,
+    finishedAt: nowIso,
+    tokens: { input: 4000, output: 400, cacheRead: 0, cacheWrite: 0, total: 4400 },
+  }));
+  fs.writeFileSync(path.join(orphanBWorkerRunDir, "run_metrics.json"), JSON.stringify({
+    sessionId: orphanBWorker,
+    workspaceId: ws,
+    startedAt: nowIso,
+    finishedAt: nowIso,
+    tokens: { input: 1200, output: 200, cacheRead: 0, cacheWrite: 0, total: 1400 },
+  }));
+
+  // 5. Orphan C: custom session ID without webSessionId in metrics, but binding.json has webSessionId
+  const orphanC = "custom_bound_orphan";
+  const orphanCState = stateDirectory(tmpHome, orphanC);
+  fs.mkdirSync(orphanCState, { recursive: true });
+  fs.writeFileSync(path.join(orphanCState, "binding.json"), JSON.stringify({ sessionId: orphanC, webSessionId: orphanC }));
+  const orphanCRunDir = path.join(tmpHome, "metrics", "run_orphan_c");
+  fs.mkdirSync(orphanCRunDir, { recursive: true });
+  fs.writeFileSync(path.join(orphanCRunDir, "run_metrics.json"), JSON.stringify({
+    sessionId: orphanC,
+    workspaceId: ws,
+    startedAt: nowIso,
+    finishedAt: nowIso,
+    tokens: { input: 2500, output: 250, cacheRead: 0, cacheWrite: 0, total: 2750 },
+  }));
+
+  const history = new WebSessions(tmpHome);
+  const agg = new InsightsAggregator();
+  const dashboard = agg.buildDashboard({ pilabHomeDir: tmpHome, history, now: new Date(nowIso) });
+
+  assert.equal(dashboard.kpis.totalSessions, 2, "Only active Web session + legitimate CLI run should be counted");
+  assert.deepEqual(
+    dashboard.sessions.map((s) => s.sessionId).sort(),
+    [cliId, aliveId].sort(),
+    "Orphaned deleted Web sessions and their workers must never appear in dashboard",
+  );
+  assert.equal(dashboard.sessions.find((s) => s.sessionId === aliveId)?.source, "web");
+  assert.equal(dashboard.sessions.find((s) => s.sessionId === cliId)?.source, "cli");
+  assert.equal(isOrphanedWebSession(tmpHome, orphanA, new Set([aliveId])), true);
+  assert.equal(isOrphanedWebSession(tmpHome, orphanB, new Set([aliveId])), true);
+  assert.equal(isOrphanedWebSession(tmpHome, orphanBWorker, new Set([aliveId])), true);
+  assert.equal(isOrphanedWebSession(tmpHome, orphanC, new Set([aliveId])), true);
+  assert.equal(isOrphanedWebSession(tmpHome, cliId, new Set([aliveId])), false);
+
+  // Verify HTTP routes reject orphaned & non-existent sessions with 404 SESSION_NOT_FOUND
+  const deps: ContextRoutesDeps = {
+    pilabHomeDir: tmpHome,
+    history,
+    getActiveSessionHandle: () => null,
+    getOrCreateSessionHandle: async () => {
+      throw new Error("should not create session for orphan");
+    },
+    resolveSessionDirs: (id) => ({
+      sessionWorkspace: ws,
+      metricsDir: stateDirectory(tmpHome, id),
+    }),
+    sendJson(res, statusCode, data) {
+      res.writeHead(statusCode, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    },
+    async readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const raw = Buffer.concat(chunks).toString("utf-8").trim();
+      return (raw ? JSON.parse(raw) : {}) as T;
+    },
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const handled = await handleContextRoutes(req, res, url, deps);
+    if (!handled) {
+      res.writeHead(404);
+      res.end("not found");
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+  try {
+    for (const id of [orphanA, orphanB, orphanC, "never_existed"]) {
+      const fullRes = await fetch(`${baseUrl}/api/sessions/${id}/context`);
+      assert.equal(fullRes.status, 404, `GET /context for ${id} must return 404`);
+      const quickRes = await fetch(`${baseUrl}/api/sessions/${id}/context/quick`);
+      assert.equal(quickRes.status, 404, `GET /context/quick for ${id} must return 404`);
+      const compactRes = await fetch(`${baseUrl}/api/sessions/${id}/context/compact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(compactRes.status, 404, `POST /context/compact for ${id} must return 404`);
+      const pruneRes = await fetch(`${baseUrl}/api/sessions/${id}/context/prune`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entryId: "e1", replacementText: null }),
+      });
+      assert.equal(pruneRes.status, 404, `POST /context/prune for ${id} must return 404`);
+    }
+
+    // Active Web session still returns 200
+    const aliveRes = await fetch(`${baseUrl}/api/sessions/${aliveId}/context`);
+    assert.equal(aliveRes.status, 200);
+    const aliveQuick = await fetch(`${baseUrl}/api/sessions/${aliveId}/context/quick`);
+    assert.equal(aliveQuick.status, 200);
+
+    // If state/web/web_alive_1.json is removed externally, aggregator cache drops it too
+    history.forget(aliveId);
+    const afterExternalDelete = agg.buildDashboard({ pilabHomeDir: tmpHome, history, now: new Date(nowIso) });
+    assert.deepEqual(
+      afterExternalDelete.sessions.map((s) => s.sessionId),
+      [cliId],
+      "Externally deleted Web session must be evicted from InsightsAggregator cache",
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(ws, { recursive: true, force: true });
   }
 });

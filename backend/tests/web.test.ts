@@ -425,3 +425,136 @@ test("DELETE reports a history removal failure and allows retry", async (t) => {
   assert.equal((await remove()).status, 200);
   assert.deepEqual(await (await authedFetch(sessions + "?history=1")).json(), { sessions: [] });
 });
+
+test("DELETE /api/sessions/:id thoroughly purges Context Insights telemetry, metrics archives, transcripts, and cache without touching project files", { timeout: 30000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-del-ctx-"));
+  const home = path.join(root, "home");
+  const projectDir = path.join(root, "project_alpha");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const datasetPath = path.join(projectDir, "sales.csv");
+  fs.writeFileSync(datasetPath, "month,sales\n1,100\n", "utf-8");
+
+  const model = http.createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      /* drain */
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(
+      "data: " +
+        JSON.stringify({
+          id: "chat_1",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "mock",
+          choices: [{ index: 0, delta: { role: "assistant", content: "Analysis done." }, finish_reason: null }],
+        }) +
+        "\n\n",
+    );
+    res.write(
+      "data: " +
+        JSON.stringify({
+          id: "chat_1",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: "mock",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 1200, completion_tokens: 150, total_tokens: 1350 },
+        }) +
+        "\n\n",
+    );
+    res.end("data: [DONE]\n\n");
+  });
+
+  const backend = createBackendServer({
+    pilabHomeDir: home,
+    workspaceRoot: root,
+    provider: "local",
+    model: "mock",
+    baseUrl: (await listen(model)) + "/v1",
+  });
+  const base = await listen(backend.server);
+  t.after(async () => {
+    backend.server.close();
+    await backend.shutdownAll();
+    model.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const headers = { "Content-Type": "application/json", "X-PiLab-Token": backend.authToken };
+
+  // Run two Web sessions in the same project workspace
+  const chat1 = await fetch(`${base}/api/sessions/web_del_1/chat`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "Analyze sales.csv", workspaceDir: projectDir }),
+  });
+  assert.equal(chat1.status, 200);
+  await chat1.text();
+
+  const chat2 = await fetch(`${base}/api/sessions/web_keep_2/chat`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ prompt: "Forecast Q2 sales", workspaceDir: projectDir }),
+  });
+  assert.equal(chat2.status, 200);
+  await chat2.text();
+
+  // Warm Context Insights dashboard & verify both sessions appear
+  const beforeInsights = (await (
+    await fetch(`${base}/api/context/insights?days=30`, { headers })
+  ).json()) as { kpis: { totalSessions: number }; sessions: Array<{ sessionId: string }> };
+  assert.equal(beforeInsights.kpis.totalSessions, 2);
+  assert.deepEqual(
+    beforeInsights.sessions.map((s) => s.sessionId).sort(),
+    ["web_del_1", "web_keep_2"],
+  );
+
+  // Confirm web_del_1 created state/sessions/web_del_1 (with context_ledger.jsonl) and metrics archive
+  const delStateDir = path.join(home, "state", "sessions", "web_del_1");
+  assert.equal(fs.existsSync(delStateDir), true);
+
+  // Delete web_del_1
+  const delRes = await fetch(`${base}/api/sessions/web_del_1`, {
+    method: "DELETE",
+    headers,
+  });
+  assert.equal(delRes.status, 200);
+
+  // Verify ALL disk artifacts of web_del_1 are gone
+  assert.equal(fs.existsSync(path.join(home, "state", "web", "web_del_1.json")), false);
+  assert.equal(fs.existsSync(delStateDir), false);
+  const metricsRoot = path.join(home, "metrics");
+  if (fs.existsSync(metricsRoot)) {
+    for (const ent of fs.readdirSync(metricsRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const runMetricsPath = path.join(metricsRoot, ent.name, "run_metrics.json");
+      if (fs.existsSync(runMetricsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(runMetricsPath, "utf-8")) as {
+          sessionId?: string;
+          webSessionId?: string;
+        };
+        assert.notEqual(parsed.sessionId, "web_del_1");
+        assert.notEqual(parsed.webSessionId, "web_del_1");
+      }
+    }
+  }
+
+  // Project workspace file & sibling session MUST remain intact
+  assert.equal(fs.existsSync(datasetPath), true);
+  assert.equal(fs.existsSync(path.join(home, "state", "web", "web_keep_2.json")), true);
+
+  // Context Insights must ONLY contain web_keep_2 (no ghost record from metrics/ or cache)
+  const afterInsights = (await (
+    await fetch(`${base}/api/context/insights?days=30`, { headers })
+  ).json()) as { kpis: { totalSessions: number }; sessions: Array<{ sessionId: string }> };
+  assert.equal(afterInsights.kpis.totalSessions, 1);
+  assert.deepEqual(
+    afterInsights.sessions.map((s) => s.sessionId),
+    ["web_keep_2"],
+  );
+
+  // Direct context endpoints for the deleted session must return 404
+  assert.equal((await fetch(`${base}/api/sessions/web_del_1/context`, { headers })).status, 404);
+  assert.equal((await fetch(`${base}/api/sessions/web_del_1/context/quick`, { headers })).status, 404);
+  assert.equal((await fetch(`${base}/api/sessions/web_keep_2/context`, { headers })).status, 200);
+});

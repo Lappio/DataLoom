@@ -35,6 +35,8 @@ import {
   occupancyTone,
   occupancyToneClasses,
   type ContextCategoryKey,
+  type ContextInsightOpenResult,
+  type ContextInsightSessionCard,
   type ContextInsightsDashboard,
   type SessionSortKey,
 } from "@/lib/context-api";
@@ -45,7 +47,10 @@ import {
 } from "./context-charts";
 
 export interface ContextInsightsPageProps {
-  onOpenSessionContext: (sessionId: string) => void;
+  onOpenSessionContext: (
+    sessionId: string,
+    card?: ContextInsightSessionCard
+  ) => void | Promise<ContextInsightOpenResult | void>;
   onBackToChat?: () => void;
   refreshNonce?: number;
 }
@@ -79,6 +84,8 @@ export function ContextInsightsPage({
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [openingSessionId, setOpeningSessionId] = useState<string | null>(null);
 
   const requestKey = `${rangeDays}|${selectedDate ?? ""}`;
   const loading = loadedKey === null && data === null && error === null;
@@ -109,6 +116,50 @@ export function ContextInsightsPage({
       }
     },
     [rangeDays, selectedDate, requestKey]
+  );
+
+  const handleOpenCard = useCallback(
+    async (session: ContextInsightSessionCard) => {
+      if (openingSessionId) return;
+      setOpeningSessionId(session.sessionId);
+      setNotice(null);
+      try {
+        const result = await onOpenSessionContext(session.sessionId, session);
+        if (result && result.opened === false) {
+          if (result.reason === "deleted") {
+            setData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    sessions: prev.sessions.filter(
+                      (s) => s.sessionId !== session.sessionId
+                    ),
+                  }
+                : prev
+            );
+            setNotice(
+              result.message ||
+                "该会话已被删除或不存在，已同步刷新上下文洞察列表。"
+            );
+            void loadInsights();
+          } else if (result.reason === "cli") {
+            setNotice(
+              result.message ||
+                "该记录来自 CLI 命令行运行，暂不支持在 Web 对话区打开。"
+            );
+          } else {
+            setNotice(
+              result.message || "无法打开该会话，请刷新上下文洞察后重试。"
+            );
+          }
+        }
+      } finally {
+        setOpeningSessionId((prev) =>
+          prev === session.sessionId ? null : prev
+        );
+      }
+    },
+    [openingSessionId, onOpenSessionContext, loadInsights]
   );
 
   useEffect(() => {
@@ -243,6 +294,20 @@ export function ContextInsightsPage({
               >
                 重试
               </Button>
+            </div>
+          )}
+
+          {notice && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+              <span>{notice}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                aria-label="关闭提示"
+                className="shrink-0 rounded p-0.5 text-amber-700/80 hover:bg-amber-500/15 hover:text-amber-900 dark:text-amber-300"
+              >
+                <X className="size-3.5" />
+              </button>
             </div>
           )}
 
@@ -501,10 +566,9 @@ export function ContextInsightsPage({
                         <button
                           key={session.sessionId}
                           type="button"
-                          onClick={() =>
-                            onOpenSessionContext(session.sessionId)
-                          }
-                          className="group flex w-full cursor-pointer flex-col gap-2.5 rounded-xl border border-border/80 bg-card/70 p-3.5 text-left transition-all hover:border-brand/45 hover:bg-card hover:shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                          disabled={openingSessionId === session.sessionId}
+                          onClick={() => void handleOpenCard(session)}
+                          className="group flex w-full cursor-pointer flex-col gap-2.5 rounded-xl border border-border/80 bg-card/70 p-3.5 text-left transition-all hover:border-brand/45 hover:bg-card hover:shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:opacity-60"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0 flex-1 space-y-1">
@@ -512,6 +576,14 @@ export function ContextInsightsPage({
                                 <span className="truncate text-sm font-semibold text-foreground group-hover:text-brand transition-colors">
                                   {session.title || "未命名会话"}
                                 </span>
+                                {session.source === "cli" && (
+                                  <Badge
+                                    variant="secondary"
+                                    className="h-4.5 px-1.5 font-mono text-[10px] text-muted-foreground"
+                                  >
+                                    CLI
+                                  </Badge>
+                                )}
                                 {session.hasSwarm && (
                                   <Badge
                                     variant="secondary"
