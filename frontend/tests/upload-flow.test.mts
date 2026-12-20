@@ -68,7 +68,7 @@ function makeFile(name: string, content: string): File {
 }
 
 describe("frontend package version", () => {
-  it("is bumped to 0.2.2", () => {
+  it("is bumped to 0.3.0", () => {
     const pkgPath = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
       "../package.json"
@@ -76,7 +76,7 @@ describe("frontend package version", () => {
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
       version: string;
     };
-    assert.equal(pkg.version, "0.2.2");
+    assert.equal(pkg.version, "0.3.0");
   });
 });
 

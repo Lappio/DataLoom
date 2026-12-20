@@ -2,9 +2,9 @@
 
 ![PiLab banner](./assets/banner.jpg)
 
-# PiLab 0.2.0
+# PiLab 0.3.0
 
-**Autonomous Data Science Agent Workbench — Stateful Jupyter Kernel, Plug-and-Play Skills & Dual-Theme UI**
+**Autonomous Data Science Agent Workbench — Multi-Agent Swarm, Stateful Jupyter Kernels, Plug-and-Play Skills & Dual-Theme UI**
 
 **English** · [简体中文](./README_ZH.md)
 
@@ -82,8 +82,8 @@ flowchart TB
 </p>
 
 - **Left Sidebar**: Project-grouped session history, local folder picker (`workspaceDir`), Full / Tools Only / Skills Only / Bare selector, dark/light theme toggle, and bottom-left **Settings** gear (`Providers`: OpenCode Go & DeepSeek API backed natively by Pi `auth.json` + `settings.json`).
-- **Center Chat Pane**: Built on **Vercel AI Elements** (`<Conversation />`, `<Reasoning />`, `<Tool />`, `<CodeBlock />`, `<MessageResponse />`) with drag-and-drop CSV/Excel upload.
-- **Right Resizable Inspector**: 5 live tabs — **Analysis Report** (illustrated Markdown + export), **Plan Progress**, **Artifacts Gallery** (click-to-zoom lightbox), **Experiments & Telemetry KPIs**, and **Workspace Files**.
+- **Center Chat Pane**: Built on **Vercel AI Elements** (`<Conversation />`, `<Reasoning />`, `<Tool />`, `<CodeBlock />`, `<MessageResponse />`) with drag-and-drop CSV/Excel upload and `/swarm` multi-agent activation.
+- **Right Resizable Dual-Mode Pane**: Switch seamlessly between **Swarm Collaboration** (Overview work groups, Roster matrix with per-worker model switching, Shared Board `@mention` steering, and live Worker reasoning/code inspection on isolated Jupyter Kernels) and **Artifact Inspector** (5 live tabs — **Analysis Report**, **Plan Progress**, **Artifacts Gallery**, **Experiments & Telemetry KPIs**, and **Workspace Files**).
 
 ---
 
