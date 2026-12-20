@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { annotateSessionExperiments } from "../src/core/experiment.js";
 import { parseWebPrompt, WebSessions } from "../src/core/web-sessions.js";
 import { createBackendServer } from "../src/server.js";
 
@@ -18,6 +19,55 @@ test("web titles strip upload prompts, commands and markdown without splitting g
   assert.deepEqual(prompt.attachments, ["sample.csv"]);
   assert.ok(!prompt.content.includes("workspace:"));
   assert.equal(parseWebPrompt("样".repeat(24) + "🧪测试").title, "样".repeat(24) + "🧪…");
+});
+
+test("parseWebPrompt only falls back to 多智能体协作 for /swarm and handles empty/punctuation/multi-line inputs", () => {
+  assert.equal(parseWebPrompt("###").title, "新数据科学对话");
+  assert.equal(parseWebPrompt("???").title, "新数据科学对话");
+  assert.equal(parseWebPrompt("！？。").title, "新数据科学对话");
+  assert.equal(parseWebPrompt("***").title, "新数据科学对话");
+  assert.equal(parseWebPrompt("---").title, "新数据科学对话");
+  assert.equal(parseWebPrompt("   ").title, "新数据科学对话");
+  assert.equal(parseWebPrompt("").title, "新数据科学对话");
+  assert.equal(parseWebPrompt("###\n???").title, "新数据科学对话");
+
+  assert.equal(parseWebPrompt("###\n预测房价分布。输出报告").title, "预测房价分布");
+  assert.equal(parseWebPrompt("???\n对比线性与树模型").title, "对比线性与树模型");
+
+  assert.equal(parseWebPrompt("/swarm").title, "多智能体协作");
+  assert.equal(parseWebPrompt("  /SWARM   ").title, "多智能体协作");
+  assert.equal(parseWebPrompt("/swarm ###").title, "多智能体协作");
+  assert.equal(parseWebPrompt("/swarm ???").title, "多智能体协作");
+  assert.equal(parseWebPrompt("/swarm\n###\n???").title, "多智能体协作");
+  assert.equal(parseWebPrompt("/swarm\n###\n对比 Huber 与 Ridge 回归").title, "对比 Huber 与 Ridge 回归");
+  assert.equal(parseWebPrompt("/swarm-helper 分析数据").title, "/swarm-helper 分析数据");
+});
+
+test("annotateSessionExperiments attributes Swarm worker entries without overwriting other sessions", () => {
+  const rows = [
+    { exp_id: "coord_explicit", web_session_id: "web_1", session_id: "native_1", model: "RidgeBaseline", cv_metrics: { mae: 20.9 } },
+    { exp_id: "worker_explicit", web_session_id: "web_1", session_id: "web_1__huber", worker_name: "huber", model: "HuberRegressor", cv_metrics: { mae: 3.02 } },
+    { exp_id: "worker_legacy_sid", session_id: "web_1__huber", worker_name: "huber", model: "HuberLegacy", cv_metrics: { mae: 3.05 } },
+    { exp_id: "worker_legacy_run", run_id: "run_worker_1", worker_name: "huber", model: "HuberRunOnly", cv_metrics: { mae: 3.1 } },
+    { exp_id: "other_explicit", web_session_id: "web_2", session_id: "web_1__huber", model: "OtherOwned", cv_metrics: { mae: 1.0 } },
+    { exp_id: "other_sid", session_id: "web_2__rf", model: "OtherWorker", cv_metrics: { mae: 2.0 } },
+    { exp_id: "untagged", model: "Untagged", cv_metrics: { mae: 0.5 } },
+  ];
+
+  const annotated = annotateSessionExperiments(rows, {
+    webSessionId: "web_1",
+    nativeId: "native_1",
+    swarmMemberSessionIds: ["web_1__huber"],
+    swarmWorkerRunIds: ["run_worker_1"],
+  }) as Array<Record<string, unknown>>;
+
+  assert.equal(annotated[0].web_session_id, "web_1");
+  assert.equal(annotated[1].web_session_id, "web_1");
+  assert.equal(annotated[2].web_session_id, "web_1");
+  assert.equal(annotated[3].web_session_id, "web_1");
+  assert.equal(annotated[4].web_session_id, "web_2");
+  assert.equal(annotated[5].web_session_id, undefined);
+  assert.equal(annotated[6].web_session_id, undefined);
 });
 
 async function listen(server: http.Server) {

@@ -18,9 +18,11 @@ export function groupSessions(sessions: SessionRecord[]) {
 
 export function sessionExperiments(session: SessionRecord) {
   const ids = new Set([session.id, session.nativeId, session.metrics?.sessionId].filter(Boolean));
-  return session.experiments.filter(exp =>
-    exp.session_id ? ids.has(exp.session_id) : Boolean(exp.run_id && exp.run_id === session.metrics?.runId)
-  );
+  return session.experiments.filter(exp => {
+    const webSessionId = typeof exp.web_session_id === "string" ? exp.web_session_id.trim() : "";
+    if (webSessionId) return webSessionId === session.id;
+    return exp.session_id ? ids.has(exp.session_id) : Boolean(exp.run_id && exp.run_id === session.metrics?.runId);
+  });
 }
 
 // Only rank validation scores with a known direction. Test data stays out of selection.

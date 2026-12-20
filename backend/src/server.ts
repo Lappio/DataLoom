@@ -13,13 +13,16 @@ import {
 import { loadConfig, type PiLabConfig, resolveSafeWorkspacePath, validateSessionId } from "./config.js";
 import { PiLabApplication } from "./core/application.js";
 import { pickLocalDirectory, type PickDirectoryResult } from "./core/directory-picker.js";
+import { annotateSessionExperiments } from "./core/experiment.js";
 import { stateDirectory } from "./core/session-context.js";
 import { saveUploadedFile, UploadError } from "./core/upload.js";
 import { WebSessions } from "./core/web-sessions.js";
 import { SwarmOrchestrator } from "./swarm/orchestrator.js";
 import {
   hasPersistedSwarm,
+  readPersistedSwarmMemberSessionIds,
   readPersistedSwarmSummary,
+  readPersistedSwarmWorkerRunIds,
   SwarmStore,
 } from "./swarm/store.js";
 import { loadArtifacts } from "./tools/register_artifact.js";
@@ -160,6 +163,18 @@ export function createBackendServer(
     const active = swarms.get(sessionId);
     if (active) return active.getSummary();
     return readPersistedSwarmSummary(baseConfig.pilabHomeDir, sessionId);
+  }
+
+  function getSessionSwarmMemberSessionIds(sessionId: string): string[] {
+    const active = swarms.get(sessionId);
+    if (active) return active.getMemberSessionIds();
+    return readPersistedSwarmMemberSessionIds(baseConfig.pilabHomeDir, sessionId);
+  }
+
+  function getSessionSwarmWorkerRunIds(sessionId: string): string[] {
+    const active = swarms.get(sessionId);
+    if (active) return active.getWorkerRunIds();
+    return readPersistedSwarmWorkerRunIds(baseConfig.pilabHomeDir, sessionId);
   }
 
   function bindCoordinatorToSwarm(
@@ -557,6 +572,7 @@ export function createBackendServer(
     const created = createSession({
       application,
       sessionId: validId,
+      webSessionId: validId,
       workspaceDir: effectiveWorkspaceDir,
       configOverrides: {
         ...configOverrides,
@@ -1243,6 +1259,14 @@ export function createBackendServer(
         const planDir = sessions.get(sessionId)?.handle.planDir ?? metricsDir;
         const hasSwarm = hasSessionSwarm(sessionId);
         const swarmSummary = hasSwarm ? getSessionSwarmSummary(sessionId) : null;
+        const nativeId = sessions.get(sessionId)?.handle.sessionId ?? history.get(sessionId)?.nativeId;
+        const rawExperiments = readJsonlIfExists(path.join(sessionWorkspace, "experiment_log.jsonl"));
+        const experiments = annotateSessionExperiments(rawExperiments, {
+          webSessionId: sessionId,
+          nativeId,
+          swarmMemberSessionIds: hasSwarm ? getSessionSwarmMemberSessionIds(sessionId) : [],
+          swarmWorkerRunIds: hasSwarm ? getSessionSwarmWorkerRunIds(sessionId) : [],
+        });
         sendJson(res, 200, {
           sessionId,
           workspaceDir: sessionWorkspace,
@@ -1253,8 +1277,8 @@ export function createBackendServer(
             : null,
           hasDefaultReport: fs.existsSync(path.join(sessionWorkspace, "reports", "analysis_report.md")),
           artifacts: loadArtifacts(sessionWorkspace),
-          nativeId: sessions.get(sessionId)?.handle.sessionId ?? history.get(sessionId)?.nativeId,
-          experiments: readJsonlIfExists(path.join(sessionWorkspace, "experiment_log.jsonl")),
+          nativeId,
+          experiments,
           metrics: readJsonIfExists(path.join(metricsDir, "run_metrics.json")),
           hasSwarm,
           ...(swarmSummary ? { swarmSummary } : {}),

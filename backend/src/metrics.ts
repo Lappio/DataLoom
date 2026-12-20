@@ -10,6 +10,7 @@ export function profile(tools: boolean, skills: boolean) {
 
 export interface RunMetricsSnapshot {
   runId: string;
+  webSessionId?: string;
   workspaceId?: string;
   kernelId?: string;
   generation?: string;
@@ -74,6 +75,7 @@ export class SessionMetricsTracker {
   constructor(
     private readonly meta: {
       sessionId: string;
+      webSessionId?: string;
       sessionWorkspace: string;
       archiveRoot?: string;
       baseline?: SessionStats;
@@ -178,6 +180,7 @@ export class SessionMetricsTracker {
       }
     return {
       sessionId: this.meta.sessionId,
+      ...(this.meta.webSessionId ? { webSessionId: this.meta.webSessionId } : {}),
       runId: this.runId,
       workspaceId: this.meta.workspaceId,
       kernelId: this.meta.kernelId,

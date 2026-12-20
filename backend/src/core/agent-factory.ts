@@ -22,6 +22,7 @@ import { SessionContext, stateDirectory } from "./session-context.js";
 
 export interface SessionOptions {
   sessionId: string;
+  webSessionId?: string;
   workspaceDir?: string;
   metricsDir?: string;
   kernelIdOverride?: string;
@@ -82,6 +83,9 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
         : sessionManager === manager
           ? paths.metricsDir
           : path.join(config.pilabHomeDir, "metrics", sessionId);
+      const webSessionId = options.webSessionId
+        ? validateSessionId(options.webSessionId)
+        : options.swarmRole?.orchestrator.sessionId;
       const context = new SessionContext(
         config,
         sessionId,
@@ -89,6 +93,7 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
         metricsDir,
         app.client,
         options.kernelIdOverride,
+        webSessionId,
       );
       const historyFile = sessionManager.getSessionFile();
       if (
@@ -224,6 +229,9 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
     },
     get sessionId() {
       return current.sessionId;
+    },
+    get webSessionId() {
+      return current.webSessionId;
     },
     get sessionWorkspace() {
       return current.cwd;

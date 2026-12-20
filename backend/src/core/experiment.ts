@@ -53,3 +53,52 @@ export function stageExperiment(spec: Experiment, cwd: string) {
     spec.goal
   );
 }
+
+export interface SessionExperimentOwnership {
+  webSessionId: string;
+  nativeId?: string;
+  swarmMemberSessionIds?: Iterable<string>;
+  swarmWorkerRunIds?: Iterable<string>;
+}
+
+/**
+ * Attributes experiment_log.jsonl entries belonging to the current Web session
+ * (including its Swarm workers) with `web_session_id`, without mutating entries
+ * already tagged with another `web_session_id` or belonging to unrelated sessions.
+ */
+export function annotateSessionExperiments(
+  entries: unknown[],
+  ownership: SessionExperimentOwnership,
+): unknown[] {
+  const ownerId = ownership.webSessionId.trim();
+  if (!ownerId) return entries;
+  const ownedSessionIds = new Set(
+    [ownerId, ownership.nativeId, ...(ownership.swarmMemberSessionIds ?? [])]
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      .map((id) => id.trim()),
+  );
+  const ownedWorkerRunIds = new Set(
+    [...(ownership.swarmWorkerRunIds ?? [])]
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      .map((id) => id.trim()),
+  );
+
+  return entries.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const record = entry as Record<string, unknown>;
+    const existingWebSessionId =
+      typeof record.web_session_id === "string" ? record.web_session_id.trim() : "";
+    if (existingWebSessionId) return entry;
+
+    const sessionId = typeof record.session_id === "string" ? record.session_id.trim() : "";
+    if (sessionId) {
+      return ownedSessionIds.has(sessionId) ? { ...record, web_session_id: ownerId } : entry;
+    }
+
+    const runId = typeof record.run_id === "string" ? record.run_id.trim() : "";
+    if (runId && ownedWorkerRunIds.has(runId)) {
+      return { ...record, web_session_id: ownerId };
+    }
+    return entry;
+  });
+}

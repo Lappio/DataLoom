@@ -5,6 +5,19 @@ import { validateSessionId } from "../config.js";
 import type { DataScienceAgentHandle } from "../agent.js";
 import { profile } from "../metrics.js";
 
+function extractTitleLine(text: string): string {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const cleaned = rawLine.replace(/^#+\s*|[*`]/g, "").replace(/\s+/g, " ").trim();
+    if (!cleaned) continue;
+    const sentence = cleaned
+      .split(/[。！？!?]/)
+      .map((part) => part.trim())
+      .find((part) => part.length > 0 && !/^[\p{P}\s]+$/u.test(part));
+    if (sentence) return sentence;
+  }
+  return "";
+}
+
 // Store only the user's first request in the sidebar, never the upload envelope.
 export function parseWebPrompt(prompt: string) {
   const upload = /^Uploaded dataset file\(s\) in workspace: (.*?)\.\r?\n\r?\n([\s\S]*)$/i.exec(prompt);
@@ -12,9 +25,13 @@ export function parseWebPrompt(prompt: string) {
   const request = upload?.[2] ?? prompt;
   const onlyFiles = upload && request === "请先概览数据集并制定完整数据科学分析计划。";
   const content = onlyFiles ? `已上传数据集：${upload[1]}` : request;
-  const firstLine = request.replace(/^\s*\/swarm\b\s*/i, "").trim().split(/\r?\n/)[0]
-    .replace(/^#+\s*|[*`]/g, "").replace(/\s+/g, " ").trim();
-  const label = onlyFiles ? "分析 " + files?.[0] : firstLine.split(/[。！？!?]/)[0] || firstLine || "多智能体协作";
+  const swarmPrefix = /^\s*\/swarm(?:\s+|$)/i;
+  const isSwarm = swarmPrefix.test(request);
+  const body = isSwarm ? request.replace(swarmPrefix, "") : request;
+  const extracted = extractTitleLine(body);
+  const label = onlyFiles
+    ? "分析 " + files?.[0]
+    : extracted || (isSwarm ? "多智能体协作" : "新数据科学对话");
   let title = label;
   let count = 0;
   let cutoff = 0;

@@ -18,7 +18,12 @@ function loadSwarmPlaybookText(skillsDir: string): string | null {
   }
 }
 
-function buildSwarmRoleGuidance(role: SwarmRoleContext, skillsDir: string, includePlaybook: boolean): string[] {
+function buildSwarmRoleGuidance(
+  role: SwarmRoleContext,
+  ctx: SessionContext,
+  skillsDir: string,
+  includePlaybook: boolean,
+): string[] {
   const lines: string[] = [];
   if (role.role === "coordinator") {
     lines.push(
@@ -30,12 +35,13 @@ function buildSwarmRoleGuidance(role: SwarmRoleContext, skillsDir: string, inclu
     );
   } else {
     const parent = role.parentName || "coordinator";
+    const ownerWebSessionId = ctx.webSessionId ?? role.orchestrator.sessionId;
     lines.push(
       `[Swarm Mode Active — Role: worker (@${role.memberName})]`,
       `You are Swarm worker "@${role.memberName}" (spawned by @${parent}).`,
       `You share workspaceDir with the Swarm and own an isolated stateful Jupyter Kernel (${role.memberName}).`,
       `Write figures with prefix "figures/${role.memberName}_*.png" and models with prefix "models/${role.memberName}_*.joblib" (or under "${role.outputSubdir || `workers/${role.memberName}`}"), and register key outputs with register_artifact.`,
-      `Append experiment_log.jsonl records atomically in one write including "worker_name": "${role.memberName}". Never overwrite reports/analysis_report.md unless explicitly assigned.`,
+      `Append experiment_log.jsonl records atomically in one write including "web_session_id": "${ownerWebSessionId}", "session_id": "${ctx.sessionId}", "run_id": "${ctx.tracker.runId}", and "worker_name": "${role.memberName}". Never overwrite reports/analysis_report.md unless explicitly assigned.`,
       `When finished or blocked, report back concisely via swarm_post mentioning @${parent}.`,
     );
   }
@@ -121,12 +127,15 @@ export function domainExtensions(
     pi.on("before_agent_start", (event) => {
       ctx.startPrompt();
       if (!tools.length && !skills.length && !currentSwarmRole) return;
+      const ownerWebSessionId = ctx.webSessionId ?? currentSwarmRole?.orchestrator.sessionId;
       const guidance = [
         "You are PiLab, a data science agent. Only use enabled capabilities.",
         "Active tools: " + pi.getActiveTools().join(", "),
         skills.length && "Follow relevant skills: " + skills.map((s) => s.name).join(", "),
         skills.length && "Split data before fitting. Use a pipeline and fix random_state=42.",
-        "Append experiment_log.jsonl records in one write with session_id=" +
+        "Append experiment_log.jsonl records in one write with " +
+          (ownerWebSessionId ? `web_session_id=${ownerWebSessionId}, ` : "") +
+          "session_id=" +
           ctx.sessionId +
           " and run_id=" +
           ctx.tracker.runId +
@@ -135,7 +144,7 @@ export function domainExtensions(
           !ctx.client.generation(ctx.kernelId) &&
           "Fresh kernel. No previous Python variables are available. Rebuild from workspace files.",
         ...(currentSwarmRole
-          ? buildSwarmRoleGuidance(currentSwarmRole, config.skillsDir, !hasSwarmSkillLoaded)
+          ? buildSwarmRoleGuidance(currentSwarmRole, ctx, config.skillsDir, !hasSwarmSkillLoaded)
           : []),
       ].filter(Boolean);
       return { systemPrompt: [event.systemPrompt, ...guidance].join("\n") };

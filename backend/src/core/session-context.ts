@@ -13,6 +13,7 @@ export function stateDirectory(home: string, id: string) {
 /** A new context is built for each Pi session replacement, but not /reload. */
 export class SessionContext {
   kernelId: string = randomUUID();
+  readonly webSessionId?: string;
   readonly stateDir: string;
   readonly workspaceId: string;
   planDir: string;
@@ -30,9 +31,13 @@ export class SessionContext {
     readonly metricsDir: string,
     readonly client: PythonRuntimeClient,
     kernelIdOverride?: string,
+    webSessionIdOverride?: string,
   ) {
     if (kernelIdOverride) {
       this.kernelId = validateSessionId(kernelIdOverride);
+    }
+    if (webSessionIdOverride) {
+      this.webSessionId = validateSessionId(webSessionIdOverride);
     }
     this.workspaceId = fs.realpathSync(cwd);
     this.stateDir = stateDirectory(config.pilabHomeDir, sessionId);
@@ -64,6 +69,7 @@ export class SessionContext {
     this.last = undefined;
     this.tracker = new SessionMetricsTracker({
       sessionId: this.sessionId,
+      webSessionId: this.webSessionId,
       workspaceId: this.workspaceId,
       kernelId,
       sessionWorkspace: this.metricsDir,
@@ -107,6 +113,7 @@ export class SessionContext {
       tmp,
       JSON.stringify({
         sessionId: this.sessionId,
+        ...(this.webSessionId ? { webSessionId: this.webSessionId } : {}),
         workspaceId: this.workspaceId,
         kernelId: this.kernelId,
         runId: metrics.runId,

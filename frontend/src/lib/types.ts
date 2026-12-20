@@ -35,6 +35,7 @@ export interface ArtifactRecord {
 
 export interface ExperimentEntry {
   exp_id: string;
+  web_session_id?: string;
   session_id?: string;
   run_id?: string;
   worker_name?: string;
