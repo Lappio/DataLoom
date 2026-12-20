@@ -283,6 +283,7 @@ export interface UploadBatchForSendResult {
   aborted: boolean;
   uploadedNames: string[];
   uploadedIds: string[];
+  uploadedAttachments: PendingAttachment[];
 }
 
 export async function uploadPendingAttachmentsForSend(params: {
@@ -300,16 +301,24 @@ export async function uploadPendingAttachmentsForSend(params: {
 
   const uploadedNames: string[] = [];
   const uploadedIds: string[] = [];
+  const uploadedAttachments: PendingAttachment[] = [];
   let hasFailure = false;
 
   for (const item of items) {
     if (signal?.aborted) {
-      return { ok: false, aborted: true, uploadedNames: [], uploadedIds: [] };
+      return {
+        ok: false,
+        aborted: true,
+        uploadedNames: [],
+        uploadedIds: [],
+        uploadedAttachments: [],
+      };
     }
 
     if (isAttachmentUploadedForSession(item, sessionId)) {
       uploadedNames.push(getDisplayAttachmentName(item));
       uploadedIds.push(item.id);
+      uploadedAttachments.push(item);
       continue;
     }
 
@@ -340,19 +349,32 @@ export async function uploadPendingAttachmentsForSend(params: {
     });
 
     if (res.aborted || signal?.aborted) {
-      return { ok: false, aborted: true, uploadedNames: [], uploadedIds: [] };
+      return {
+        ok: false,
+        aborted: true,
+        uploadedNames: [],
+        uploadedIds: [],
+        uploadedAttachments: [],
+      };
     }
 
     if (res.ok) {
       uploadedNames.push(getDisplayAttachmentName(res.attachment));
       uploadedIds.push(item.id);
+      uploadedAttachments.push(res.attachment);
     } else {
       hasFailure = true;
     }
   }
 
   if (hasFailure) {
-    return { ok: false, aborted: false, uploadedNames: [], uploadedIds: [] };
+    return {
+      ok: false,
+      aborted: false,
+      uploadedNames: [],
+      uploadedIds: [],
+      uploadedAttachments: [],
+    };
   }
 
   return {
@@ -360,7 +382,76 @@ export async function uploadPendingAttachmentsForSend(params: {
     aborted: false,
     uploadedNames,
     uploadedIds,
+    uploadedAttachments,
   };
+}
+
+export interface ReconcilePendingAttachmentsResult {
+  ok: boolean;
+  uploadedNames: string[];
+  uploadedIds: string[];
+}
+
+/**
+ * Re-verifies the pending attachment list after a send-triggered upload batch finishes.
+ * Uses the batch's authoritative uploaded results so a deferred React state flush
+ * cannot leave a freshly uploaded item looking like "uploading", while still aborting
+ * if the user removed a snapshot file or added a new un-uploaded file mid-upload.
+ */
+export function reconcilePendingAttachmentsAfterUpload(params: {
+  snapshot: PendingAttachment[];
+  latestPending: PendingAttachment[];
+  uploadedAttachments: PendingAttachment[];
+  sessionId: string;
+}): ReconcilePendingAttachmentsResult {
+  const { snapshot, latestPending, uploadedAttachments, sessionId } = params;
+  if (latestPending.length === 0) {
+    return { ok: false, uploadedNames: [], uploadedIds: [] };
+  }
+
+  const latestIds = new Set(latestPending.map((item) => item.id));
+  const snapshotIntact = snapshot.every((item) => latestIds.has(item.id));
+  if (!snapshotIntact) {
+    return { ok: false, uploadedNames: [], uploadedIds: [] };
+  }
+
+  const uploadedById = new Map(
+    uploadedAttachments.map((item) => [item.id, item])
+  );
+  const reconciled = latestPending.map((item) => {
+    if (isAttachmentUploadedForSession(item, sessionId)) {
+      return item;
+    }
+    const uploaded = uploadedById.get(item.id);
+    if (uploaded && isAttachmentUploadedForSession(uploaded, sessionId)) {
+      return uploaded;
+    }
+    return item;
+  });
+
+  if (
+    reconciled.some((item) => !isAttachmentUploadedForSession(item, sessionId))
+  ) {
+    return { ok: false, uploadedNames: [], uploadedIds: [] };
+  }
+
+  return {
+    ok: true,
+    uploadedNames: reconciled.map(getDisplayAttachmentName),
+    uploadedIds: reconciled.map((item) => item.id),
+  };
+}
+
+/**
+ * Clears the composer draft after a send completes only if the user has not
+ * edited the input since clicking Send (e.g. while session creation or file
+ * uploads were in flight). Any newly typed text is preserved verbatim.
+ */
+export function resolvePostSendDraft(
+  currentDraft: string,
+  sentDraft: string
+): string {
+  return currentDraft === sentDraft ? "" : currentDraft;
 }
 
 export function buildSendMessagePayload(

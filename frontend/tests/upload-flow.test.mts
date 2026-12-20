@@ -57,6 +57,8 @@ const {
   hasBlockingPendingAttachments,
   isAttachmentUploadedForSession,
   isRetryableAttachmentError,
+  reconcilePendingAttachmentsAfterUpload,
+  resolvePostSendDraft,
   uploadPendingAttachmentsForSend,
   uploadSinglePendingAttachment,
 } = uploadsMod;
@@ -613,5 +615,158 @@ describe("pending upload orchestration (Bug 1 & Bug 2)", () => {
     assert.equal(items[0].conflictPolicy, undefined);
     assert.equal(items[0].uploadedSessionId, undefined);
     assert.equal(items[0].uploadedFilename, undefined);
+  });
+
+  it("7) sends on first click even when React defers the uploaded state flush", async () => {
+    const initial = createPendingAttachments([makeFile("sales.csv", "a,b\n1,2\n")]);
+    let committed = initial;
+    const queuedUpdates: Array<() => void> = [];
+
+    // Simulate React 18/19 deferred setState(prev => ...) where the "uploading" update
+    // flushes while awaiting the HTTP request, but the final "uploaded" update has not
+    // flushed yet when uploadPendingAttachmentsForSend resolves.
+    const deferredOnUpdate = (
+      id: string,
+      updater: (prev: PendingAttachment) => PendingAttachment
+    ) => {
+      queuedUpdates.push(() => {
+        committed = committed.map((item) =>
+          item.id === id ? updater(item) : item
+        );
+      });
+    };
+
+    const uploadResult = await uploadPendingAttachmentsForSend({
+      items: initial,
+      sessionId: "sess_first_click",
+      uploader: async () => {
+        // Flush only the "uploading" transition while network I/O is in flight
+        while (queuedUpdates.length > 0) {
+          queuedUpdates.shift()?.();
+        }
+        assert.equal(committed[0].status, "uploading");
+        return {
+          filename: "sales (1).csv",
+          resolution: "renamed",
+          size_bytes: 8,
+          workspaceDir: "/tmp/ws",
+        };
+      },
+      onUpdate: deferredOnUpdate,
+    });
+
+    assert.equal(uploadResult.ok, true);
+    // Final onUpdate is still queued, so committed state still reads "uploading"
+    assert.equal(committed[0].status, "uploading");
+    assert.equal(uploadResult.uploadedAttachments.length, 1);
+    assert.equal(uploadResult.uploadedAttachments[0].uploadedFilename, "sales (1).csv");
+
+    const reconciled = reconcilePendingAttachmentsAfterUpload({
+      snapshot: initial,
+      latestPending: committed,
+      uploadedAttachments: uploadResult.uploadedAttachments,
+      sessionId: "sess_first_click",
+    });
+    assert.equal(reconciled.ok, true);
+    assert.deepEqual(reconciled.uploadedNames, ["sales (1).csv"]);
+    assert.deepEqual(reconciled.uploadedIds, [initial[0].id]);
+
+    // Mid-upload removal still blocks sending
+    const removedResult = reconcilePendingAttachmentsAfterUpload({
+      snapshot: initial,
+      latestPending: [],
+      uploadedAttachments: uploadResult.uploadedAttachments,
+      sessionId: "sess_first_click",
+    });
+    assert.equal(removedResult.ok, false);
+
+    // Mid-upload addition of another pending file still blocks premature sending
+    const extraFile = createPendingAttachment(makeFile("extra.csv", "x\n1\n"));
+    const addedResult = reconcilePendingAttachmentsAfterUpload({
+      snapshot: initial,
+      latestPending: [...committed, extraFile],
+      uploadedAttachments: uploadResult.uploadedAttachments,
+      sessionId: "sess_first_click",
+    });
+    assert.equal(addedResult.ok, false);
+  });
+
+  it("8) resolves post-send draft safely when user edits input during async upload", async () => {
+    // 1) Draft unchanged during upload -> cleared to ""
+    assert.equal(resolvePostSendDraft("请分析销售趋势", "请分析销售趋势"), "");
+    assert.equal(resolvePostSendDraft("  请分析销售趋势  ", "  请分析销售趋势  "), "");
+    assert.equal(resolvePostSendDraft("   ", "   "), "");
+    assert.equal(resolvePostSendDraft("", ""), "");
+
+    // 2) Draft edited during upload -> new draft preserved while original prompt is sent
+    let liveDraft = "请分析销售趋势";
+    const sentDraft = liveDraft;
+    let pending = createPendingAttachments([makeFile("sales.csv", "a,b\n1,2\n")]);
+
+    const uploadRes = await uploadPendingAttachmentsForSend({
+      items: pending,
+      sessionId: "sess_draft_edit",
+      uploader: async (_sid, file) => {
+        // User modifies the composer input while the file is uploading
+        liveDraft = "下一轮请对比华东和华南地区";
+        return {
+          filename: file.name,
+          resolution: "created",
+          size_bytes: file.size,
+          workspaceDir: "/tmp/ws",
+        };
+      },
+      onUpdate: (id, updater) => {
+        pending = pending.map((item) => (item.id === id ? updater(item) : item));
+      },
+    });
+
+    assert.equal(uploadRes.ok, true);
+    liveDraft = resolvePostSendDraft(liveDraft, sentDraft);
+    const payload = buildSendMessagePayload(
+      sentDraft.trim(),
+      uploadRes.uploadedNames
+    );
+    assert.match(payload.finalPrompt, /请分析销售趋势/);
+    assert.doesNotMatch(payload.finalPrompt, /下一轮请对比华东和华南地区/);
+    assert.equal(liveDraft, "下一轮请对比华东和华南地区");
+
+    // 3) Empty initial draft (file-only send) + user types new text during upload -> preserved
+    let fileOnlyDraft = "";
+    const fileOnlySentDraft = fileOnlyDraft;
+    let fileOnlyPending = createPendingAttachments([
+      makeFile("metrics.csv", "k,v\n1,2\n"),
+    ]);
+
+    const fileOnlyRes = await uploadPendingAttachmentsForSend({
+      items: fileOnlyPending,
+      sessionId: "sess_file_only_draft",
+      uploader: async (_sid, file) => {
+        fileOnlyDraft = "顺便帮我检查异常值";
+        return {
+          filename: file.name,
+          resolution: "created",
+          size_bytes: file.size,
+          workspaceDir: "/tmp/ws",
+        };
+      },
+      onUpdate: (id, updater) => {
+        fileOnlyPending = fileOnlyPending.map((item) =>
+          item.id === id ? updater(item) : item
+        );
+      },
+    });
+
+    assert.equal(fileOnlyRes.ok, true);
+    fileOnlyDraft = resolvePostSendDraft(fileOnlyDraft, fileOnlySentDraft);
+    const fileOnlyPayload = buildSendMessagePayload(
+      fileOnlySentDraft.trim(),
+      fileOnlyRes.uploadedNames
+    );
+    assert.equal(fileOnlyPayload.userContent, "已上传数据集：metrics.csv");
+    assert.equal(fileOnlyDraft, "顺便帮我检查异常值");
+
+    // Also preserve new edits when initial draft was whitespace-only
+    assert.equal(resolvePostSendDraft("   新问题", "   "), "   新问题");
   });
 });
