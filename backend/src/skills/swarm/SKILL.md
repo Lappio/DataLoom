@@ -34,7 +34,7 @@ You are operating inside a **PiLab Multi-Agent Swarm** where one `coordinator` a
    - Always call `register_artifact` for key charts, models, and data outputs so they appear in the Swarm Artifact Timeline.
    - **Never** overwrite `reports/analysis_report.md` or another worker's scripts/artifacts unless explicitly assigned as the sole reporter.
 3. **Atomic `experiment_log.jsonl` Appends**:
-   - When logging experiments, append a single complete JSON line in one atomic write (`open("experiment_log.jsonl", "a")` with a single `f.write(json.dumps(record) + "\n")`) and include `"worker_name": "<workerName>"` alongside `exp_id`, `model`, `cv_metrics`, and `notes`.
+   - When logging experiments, append a single complete JSON line in one atomic write (`open("experiment_log.jsonl", "a")` with a single `f.write(json.dumps(record) + "\n")`) and include `"web_session_id"`, `"session_id"`, `"run_id"`, and `"worker_name": "<workerName>"` (using the IDs provided in your system instructions) alongside `exp_id`, `model`, `cv_metrics`, and `notes`.
 4. **Concise Board Reporting**:
    - When finished or blocked, always call `swarm_post` mentioning `@coordinator` (or your parent worker) with exact numbers, saved file paths, and concise takeaways.
    - Do not post empty acknowledgements ("starting now", "ready"); post results, blockers, or targeted peer handoffs.

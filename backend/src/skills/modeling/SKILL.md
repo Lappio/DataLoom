@@ -26,7 +26,7 @@ Follow these strict engineering guardrails to prevent data leakage and avoid rep
    - Keep changes only if cross-validation score genuinely improves.
 
 ## 3. Lightweight Cross-Turn Experiment Memory (`experiment_log.jsonl`)
-- **MANDATORY**: After EVERY modeling experiment, append one JSON object as a single line to `experiment_log.jsonl` in the session workspace:
+- **MANDATORY**: After EVERY modeling experiment, append one JSON object as a single line to `experiment_log.jsonl` in the session workspace (include `web_session_id`, `session_id`, and `run_id` when provided in runtime instructions):
 ```json
 {
   "exp_id": "exp_001",

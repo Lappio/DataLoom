@@ -223,6 +223,34 @@ export class SwarmOrchestrator {
     return summarizeSwarm(this.title, Array.from(this.members.values()));
   }
 
+  getMemberSessionIds(): string[] {
+    return Array.from(this.members.values())
+      .map((m) => m.kernelId)
+      .filter((id) => Boolean(id && id.trim()));
+  }
+
+  getWorkerRunIds(): string[] {
+    const runIds = new Set<string>();
+    for (const slot of this.workerSlots.values()) {
+      const activeRunId = slot.handle?.metricsTracker?.runId;
+      if (activeRunId) runIds.add(activeRunId);
+    }
+    for (const member of this.members.values()) {
+      if (member.role !== "worker") continue;
+      const metricsPath = path.join(this.store.workersRootDir, member.name, "run_metrics.json");
+      if (!fs.existsSync(metricsPath)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(metricsPath, "utf-8")) as { runId?: unknown };
+        if (typeof parsed.runId === "string" && parsed.runId.trim()) {
+          runIds.add(parsed.runId.trim());
+        }
+      } catch {
+        // Ignore unreadable worker metrics
+      }
+    }
+    return Array.from(runIds);
+  }
+
   subscribe(listener: (event: SwarmStreamEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
@@ -1114,6 +1142,7 @@ export class SwarmOrchestrator {
 
     const opening = this.createWorkerAgent({
       sessionId: member.kernelId,
+      webSessionId: this.sessionId,
       kernelIdOverride: member.kernelId,
       workspaceDir: member.workspaceDir,
       sessionHistoryDirOverride: workerDir,

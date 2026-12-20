@@ -273,6 +273,7 @@ export async function fetchSessionState(
   history = false
 ): Promise<{
   workspaceDir: string;
+  nativeId?: string;
   messages?: ChatMessage[];
   plan: PlanDocument | null;
   planMarkdown: string | null;
@@ -338,6 +339,7 @@ export async function deleteBackendSession(sessionId: string): Promise<void> {
 }
 
 export type PiLabSseEvent =
+  | { type: "session_title"; title: string }
   | {
       type: "session_ready";
       sessionId: string;

@@ -75,6 +75,14 @@ export function createPendingAttachments(files: File[]): PendingAttachment[] {
   return files.map((file) => createPendingAttachment(file));
 }
 
+// A switched-away draft may be reopened before an aborted request settles.
+// Never replay an interrupted overwrite without another conflict check.
+export function snapshotDraftFiles(files: PendingAttachment[]): PendingAttachment[] {
+  return files.map(item => item.status === "uploading"
+    ? { ...item, status: "pending", conflictPolicy: undefined }
+    : item);
+}
+
 export function isAttachmentUploadedForSession(
   item: PendingAttachment,
   sessionId: string
@@ -390,6 +398,7 @@ export interface ReconcilePendingAttachmentsResult {
   ok: boolean;
   uploadedNames: string[];
   uploadedIds: string[];
+  uploadedAttachments: PendingAttachment[];
 }
 
 /**
@@ -406,13 +415,13 @@ export function reconcilePendingAttachmentsAfterUpload(params: {
 }): ReconcilePendingAttachmentsResult {
   const { snapshot, latestPending, uploadedAttachments, sessionId } = params;
   if (latestPending.length === 0) {
-    return { ok: false, uploadedNames: [], uploadedIds: [] };
+    return { ok: false, uploadedNames: [], uploadedIds: [], uploadedAttachments: [] };
   }
 
   const latestIds = new Set(latestPending.map((item) => item.id));
   const snapshotIntact = snapshot.every((item) => latestIds.has(item.id));
   if (!snapshotIntact) {
-    return { ok: false, uploadedNames: [], uploadedIds: [] };
+    return { ok: false, uploadedNames: [], uploadedIds: [], uploadedAttachments: [] };
   }
 
   const uploadedById = new Map(
@@ -432,13 +441,14 @@ export function reconcilePendingAttachmentsAfterUpload(params: {
   if (
     reconciled.some((item) => !isAttachmentUploadedForSession(item, sessionId))
   ) {
-    return { ok: false, uploadedNames: [], uploadedIds: [] };
+    return { ok: false, uploadedNames: [], uploadedIds: [], uploadedAttachments: [] };
   }
 
   return {
     ok: true,
     uploadedNames: reconciled.map(getDisplayAttachmentName),
     uploadedIds: reconciled.map((item) => item.id),
+    uploadedAttachments: reconciled,
   };
 }
 

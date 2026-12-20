@@ -2,7 +2,7 @@
 
 ![PiLab banner](./assets/banner.jpg)
 
-# PiLab 0.3.0
+# PiLab 0.3.1
 
 **自主数据科学智能体工作台 — 多智能体 Swarm 协作 · 有状态 Jupyter Kernel · 即插即用技能规范 · 夜间/白天三栏工作台**
 

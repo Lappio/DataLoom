@@ -7,6 +7,7 @@ import type { PlanDocument } from "./tools/update_plan.js";
 export type { SwarmStreamEvent };
 
 export type PiLabStreamEvent =
+  | { type: "session_title"; title: string }
   | { type: "session_ready"; sessionId: string; activeTools: string[]; activeSkills: string[]; mode: string }
   | { type: "swarm_activated"; snapshot: SwarmSnapshot }
   | { type: "text_delta"; delta: string }

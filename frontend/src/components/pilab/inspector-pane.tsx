@@ -10,7 +10,6 @@ import {
   Box,
   CheckCircle2,
   Circle,
-  Clock,
   Download,
   FileCode2,
   FileSpreadsheet,
@@ -35,6 +34,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { fetchSessionTextFile, getSessionFileUrl } from "@/lib/api";
+import { ExperimentSummary, RunStats, type ExperimentFilter } from "./experiment-summary";
 import { cn } from "@/lib/utils";
 import type {
   ArtifactRecord,
@@ -162,6 +162,7 @@ export function InspectorPane({
   onSelectFile,
   onClearSelectedFile,
 }: InspectorPaneProps) {
+  const [filter, setFilter] = useState<ExperimentFilter>({ workspace: false });
   const [previewArtifact, setPreviewArtifact] = useState<ArtifactRecord | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [fetchedPreview, setFetchedPreview] = useState<{
@@ -384,61 +385,22 @@ export function InspectorPane({
         className="flex h-full flex-col gap-0"
       >
         {/* Top tab bar mirroring Antigravity right-pane document tabs */}
-        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
-          <TabsList className="h-8 min-w-0 justify-start overflow-x-auto bg-transparent p-0 gap-0">
-            <TabsTrigger
-              value="report"
-              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
-            >
-              <FileText className="size-3.5" />
-              <span>分析报告</span>
-            </TabsTrigger>
-            <TabsTrigger
-              value="plan"
-              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
-            >
-              <ListChecks className="size-3.5" />
-              <span>进度</span>
-              {session.plan && (
-                <span className="font-mono text-[10px] text-brand">
-                  {session.plan.progress_pct}%
-                </span>
-              )}
-            </TabsTrigger>
-            <TabsTrigger
-              value="artifacts"
-              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
-            >
-              <ImageIcon className="size-3.5" />
-              <span>图表产物</span>
-              {session.artifacts.length > 0 && (
-                <span className="font-mono text-[10px] text-muted-foreground">
-                  {session.artifacts.length}
-                </span>
-              )}
-            </TabsTrigger>
-            <TabsTrigger
-              value="experiments"
-              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
-            >
-              <BarChart3 className="size-3.5" />
-              <span>实验指标</span>
-            </TabsTrigger>
-            <TabsTrigger
-              value="files"
-              onClick={() => {
-                if (selectedFile) onClearSelectedFile();
-              }}
-              className="h-7 shrink-0 rounded-md px-1.5 text-xs data-[state=active]:bg-secondary data-[state=active]:shadow-none gap-1.5"
-            >
-              <Folder className="size-3.5" />
-              <span>文件</span>
-              {agentFiles.length > 0 && (
-                <span className="font-mono text-[10px] text-muted-foreground">
-                  {agentFiles.length}
-                </span>
-              )}
-            </TabsTrigger>
+        <div className="@container flex h-11 shrink-0 items-center justify-between gap-1 border-b border-border px-2">
+          <TabsList className="h-8 min-w-0 flex-1 justify-start gap-0 bg-transparent p-0">
+            {([
+              ["plan", "概览", ListChecks],
+              ["report", "报告", FileText],
+              ["experiments", "实验", BarChart3],
+              ["artifacts", "产物", ImageIcon],
+              ["files", "文件", Folder],
+            ] as const).map(([value, label, Icon]) => (
+              <TabsTrigger key={value} value={value}
+                onClick={() => { if (selectedFile) onClearSelectedFile(); }}
+                className="h-7 min-w-0 gap-1 rounded-md px-1 text-xs data-active:bg-secondary data-active:shadow-none">
+                <Icon className="hidden size-3.5 @min-[420px]:block" />
+                {label}
+              </TabsTrigger>
+            ))}
           </TabsList>
 
           <div className="flex items-center gap-1">
@@ -733,15 +695,15 @@ export function InspectorPane({
 
         {/* 2. Live Task Plan Progress */}
         <TabsContent value="plan" className="mt-0 flex-1 min-h-0">
-          <ScrollArea className="h-full">
-            <div className="p-5 space-y-4">
+          <div className="h-full overflow-y-auto">
+            <div className="space-y-5 p-4 [overflow-wrap:anywhere]">
               {session.plan ? (
                 <>
                   <div className="rounded-xl border border-border bg-card p-4 space-y-3">
                     <div className="flex items-start justify-between gap-3">
                       <div>
                         <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                          Execution Goal
+                          本对话进度
                         </p>
                         <h3 className="mt-0.5 text-sm font-semibold">
                           {session.plan.goal}
@@ -794,20 +756,32 @@ export function InspectorPane({
                   </div>
                 </>
               ) : (
-                <div className="flex flex-col items-center justify-center py-20 text-center">
-                  <ListChecks className="size-10 text-muted-foreground/40 mb-3" />
-                  <p className="text-sm font-medium text-foreground/80">
-                    暂无执行计划
-                  </p>
-                  <p className="mt-1 max-w-xs text-xs text-muted-foreground">
-                    {session.mode === "full" || session.mode === "tools-only"
-                      ? "Agent 更新分析计划后，这里会显示各阶段的进度。"
-                      : "当前模式未启用计划工具。新建会话时选择 Full 或 Tools Only 即可使用。"}
+                <div className="rounded-xl border bg-card/60 p-4">
+                  <h3 className="flex items-center gap-2 text-sm font-medium"><ListChecks className="size-4 text-brand" />本对话进度</h3>
+                  <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+                    {!session.id || session.localDraft ? "选择或开始对话后，可在这里查看分析进度和结果。" :
+                      session.mode === "full" || session.mode === "tools-only" ? "暂无执行计划，智能体更新计划后将在此显示。" : "当前模式未启用计划工具。"}
                   </p>
                 </div>
               )}
+              <ExperimentSummary filter={filter} setFilter={setFilter} session={session} compact />
+              {session.experiments.length > 0 && <button className="text-xs text-brand hover:underline" onClick={() => onTabChange("experiments")}>查看全部实验与测试集成绩 →</button>}
+              <section className="space-y-2">
+                <h3 className="text-sm font-medium">工作区产物</h3>
+                {agentFiles.length === 0 && <p className="text-xs text-muted-foreground">暂无报告、图表或模型文件。</p>}
+                {agentFiles.slice(0, 5).map(file => {
+                  const Icon = getFileIcon(file);
+                  return <button key={file.path} className="flex w-full items-center gap-2 rounded-lg border bg-card/50 p-2 text-left text-xs hover:bg-accent"
+                    title={file.path} onClick={() => onSelectFile(file)}>
+                    <Icon className="size-4 shrink-0 text-brand" />
+                    <span className="truncate">{file.title || file.name}</span>
+                  </button>;
+                })}
+                {agentFiles.length > 5 && <button className="text-xs text-brand" onClick={() => onTabChange("files")}>查看全部 {agentFiles.length} 个文件</button>}
+              </section>
+              <RunStats session={session} />
             </div>
-          </ScrollArea>
+          </div>
         </TabsContent>
 
         {/* 3. Figures Gallery & Registered Artifacts */}
@@ -914,126 +888,11 @@ export function InspectorPane({
           </ScrollArea>
         </TabsContent>
 
-        {/* 4. Experiment Log & Engineering Metrics (Phase 3 ready!) */}
-        <TabsContent value="experiments" className="mt-0 flex-1 min-h-0">
-          <ScrollArea className="h-full">
-            <div className="p-5 space-y-5">
-              {/* Telemetry KPI cards */}
-              <div className="grid grid-cols-2 gap-3">
-                <div className="rounded-xl border border-border bg-card p-3.5">
-                  <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <Clock className="size-3.5" />
-                    <span>总耗时 / 工具调用</span>
-                  </div>
-                  <p className="mt-1.5 font-mono text-lg font-semibold">
-                    {session.metrics
-                      ? `${(session.metrics.durationMs / 1000).toFixed(1)}s`
-                      : "--"}
-                    <span className="ml-2 text-xs font-normal text-muted-foreground">
-                      ({session.metrics?.totalToolCalls ?? 0} calls)
-                    </span>
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-border bg-card p-3.5">
-                  <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <BarChart3 className="size-3.5" />
-                    <span>Token 消耗 / 估算成本</span>
-                  </div>
-                  <p className="mt-1.5 font-mono text-lg font-semibold">
-                    {session.metrics
-                      ? `${(session.metrics.tokens.total / 1000).toFixed(1)}k`
-                      : "--"}
-                    <span className="ml-2 text-xs font-normal text-muted-foreground">
-                      ${session.metrics?.estimatedCostUsd.toFixed(4) ?? "0.0000"}
-                    </span>
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-border bg-card p-3.5">
-                  <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <CheckCircle2 className="size-3.5 text-emerald-500" />
-                    <span>代码执行成功率</span>
-                  </div>
-                  <p className="mt-1.5 font-mono text-lg font-semibold">
-                    {session.metrics?.codeExecutions.total
-                      ? `${Math.round(session.metrics.codeExecutions.succeeded / session.metrics.codeExecutions.total * 100)}%`
-                      : "--"}
-                    <span className="ml-2 text-xs font-normal text-muted-foreground">
-                      ({session.metrics?.codeExecutions.succeeded ?? 0}/
-                      {session.metrics?.codeExecutions.total ?? 0})
-                    </span>
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-border bg-card p-3.5">
-                  <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <RefreshCw className="size-3.5 text-brand" />
-                    <span>同工具失败后成功</span>
-                  </div>
-                  <p className="mt-1.5 font-mono text-lg font-semibold">
-                    {session.metrics?.codeExecutions.selfCorrectionCount ?? 0}
-                    <span className="ml-2 text-xs font-normal text-muted-foreground">
-                      mode: {session.metrics?.mode ?? session.mode}
-                    </span>
-                  </p>
-                </div>
-              </div>
-
-              {/* Experiment comparison table */}
-              <div className="space-y-2.5">
-                <h3 className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-                  模型实验记录 (experiment_log.jsonl)
-                </h3>
-                {session.experiments.length > 0 ? (
-                  <div className="overflow-x-auto rounded-xl border border-border">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-muted/70 text-muted-foreground">
-                        <tr>
-                          <th className="px-3 py-2 font-medium">ID</th>
-                          <th className="px-3 py-2 font-medium">模型</th>
-                          <th className="px-3 py-2 font-medium">CV 指标</th>
-                          <th className="px-3 py-2 font-medium">说明 / 问题</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border bg-card/50">
-                        {session.experiments.map((exp) => (
-                          <tr key={exp.exp_id} className="hover:bg-accent/40">
-                            <td className="px-3 py-2.5 font-mono text-[11px] text-brand">
-                              {exp.exp_id}
-                            </td>
-                            <td className="px-3 py-2.5 font-medium">
-                              <div>{exp.model}</div>
-                              {exp.features && (
-                                <div className="text-[10px] text-muted-foreground">
-                                  {exp.features}
-                                </div>
-                              )}
-                            </td>
-                            <td className="px-3 py-2.5 font-mono text-[11px]">
-                              {exp.cv_metrics
-                                ? Object.entries(exp.cv_metrics)
-                                    .map(([k, v]) => `${k}=${v}`)
-                                    .join(", ")
-                                : "-"}
-                            </td>
-                            <td className="px-3 py-2.5 text-[11px] text-muted-foreground">
-                              {exp.notes ?? exp.issues ?? "-"}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <div className="rounded-xl border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
-                    建模阶段每次实验会自动追加记录到{" "}
-                    <code className="font-mono">experiment_log.jsonl</code>。
-                  </div>
-                )}
-              </div>
-            </div>
-          </ScrollArea>
+        <TabsContent value="experiments" className="mt-0 min-h-0 flex-1 overflow-y-auto">
+          <div className="space-y-5 p-4">
+            <ExperimentSummary filter={filter} setFilter={setFilter} session={session} />
+            <RunStats session={session} />
+          </div>
         </TabsContent>
 
         {/* 5. Agent-Produced Files Only */}

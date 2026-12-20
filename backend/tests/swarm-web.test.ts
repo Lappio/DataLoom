@@ -368,3 +368,208 @@ test("Swarm HTTP routes, /swarm activation, persistent SSE, human board post, an
   const afterDeleteSwarm = (await (await fetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
   assert.deepEqual(afterDeleteSwarm, { active: false, snapshot: null });
 });
+
+test("Swarm propagates owning web_session_id to coordinator and workers and attributes worker experiments to the owning Web session", { timeout: 45000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pilab-swarm-exp-"));
+  const workspaceDir = path.join(root, "shared_ws");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const capturedPrompts: { coordinator: string[]; worker: string[] } = {
+    coordinator: [],
+    worker: [],
+  };
+  let coordCalls = 0;
+
+  const mockLlm = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const parsed = JSON.parse(body);
+    const sysText = String(parsed.messages[0]?.content ?? "");
+    const lastText = JSON.stringify(parsed.messages.at(-1)?.content ?? "");
+
+    if (sysText.includes("Role: worker (@huber)")) {
+      capturedPrompts.worker.push(sysText);
+      if (parsed.messages.at(-1)?.role !== "tool") {
+        sendSseDelta(
+          res,
+          {
+            role: "assistant",
+            tool_calls: [
+              {
+                index: 0,
+                id: "huber_post_1",
+                type: "function",
+                function: {
+                  name: "swarm_post",
+                  arguments: JSON.stringify({
+                    message: "@coordinator HuberRegressor CV MAE=3.02 logged.",
+                  }),
+                },
+              },
+            ],
+          },
+          "tool_calls",
+        );
+        return;
+      }
+      sendSseDelta(res, { role: "assistant", content: "Huber done." }, "stop");
+      return;
+    }
+
+    capturedPrompts.coordinator.push(sysText);
+    if (lastText.includes("[Swarm Board Update for @coordinator]")) {
+      sendSseDelta(res, { role: "assistant", content: "Synthesized Huber MAE 3.02." }, "stop");
+      return;
+    }
+
+    if (coordCalls === 0) {
+      coordCalls += 1;
+      sendSseDelta(
+        res,
+        {
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "c_add_huber",
+              type: "function",
+              function: {
+                name: "swarm",
+                arguments: JSON.stringify({
+                  action: "add",
+                  name: "huber",
+                  brief: "Train HuberRegressor and log CV MAE.",
+                }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+
+    sendSseDelta(res, { role: "assistant", content: "Spawned @huber." }, "stop");
+  });
+
+  const config = {
+    pilabHomeDir: path.join(root, "home"),
+    workspaceRoot: root,
+    provider: "local",
+    model: "mock",
+    baseUrl: (await listen(mockLlm)) + "/v1",
+  };
+  let backend = createBackendServer(config);
+  let base = await listen(backend.server);
+  let sseCollector: Awaited<ReturnType<typeof openSwarmSseCollector>> | undefined;
+
+  async function shutdownBackend() {
+    await sseCollector?.close();
+    sseCollector = undefined;
+    backend.server.close();
+    await backend.shutdownAll();
+  }
+
+  t.after(async () => {
+    await shutdownBackend();
+    mockLlm.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  sseCollector = await openSwarmSseCollector(`${base}/api/sessions/web_exp_1/swarm/events`);
+
+  const chatRes = await fetch(`${base}/api/sessions/web_exp_1/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      prompt: "/swarm Compare Ridge baseline vs Huber regression",
+      workspaceDir,
+    }),
+  });
+  assert.equal(chatRes.status, 200);
+  await chatRes.text();
+
+  await sseCollector.waitFor((list) =>
+    list.some(
+      (e) =>
+        e.type === "swarm_coordinator_turn" &&
+        e.phase === "end" &&
+        e.finalText?.includes("Huber MAE 3.02"),
+    ),
+  );
+
+  // Verify system prompts propagate web_session_id=web_exp_1 to both coordinator and worker
+  assert.ok(capturedPrompts.coordinator.some((p) => p.includes("web_session_id=web_exp_1")));
+  assert.ok(capturedPrompts.worker.some((p) => p.includes("web_session_id=web_exp_1")));
+  assert.ok(capturedPrompts.worker.some((p) => p.includes('"web_session_id": "web_exp_1"')));
+  assert.ok(capturedPrompts.worker.some((p) => p.includes("session_id=web_exp_1__huber")));
+
+  // Write synthetic coordinator + worker (with & without web_session_id) + unrelated session experiments
+  const expLog = path.join(workspaceDir, "experiment_log.jsonl");
+  const syntheticRows = [
+    {
+      exp_id: "exp_coord_baseline",
+      web_session_id: "web_exp_1",
+      session_id: "web_exp_1",
+      model: "RidgeBaseline",
+      cv_metrics: { mae: 20.9 },
+    },
+    {
+      exp_id: "exp_worker_huber_tagged",
+      web_session_id: "web_exp_1",
+      session_id: "web_exp_1__huber",
+      worker_name: "huber",
+      model: "HuberRegressor",
+      cv_metrics: { mae: 3.02 },
+    },
+    {
+      exp_id: "exp_worker_huber_legacy",
+      session_id: "web_exp_1__huber",
+      worker_name: "huber",
+      model: "HuberRegressorLegacy",
+      cv_metrics: { mae: 2.95 },
+    },
+    {
+      exp_id: "exp_other_session",
+      web_session_id: "web_exp_2",
+      session_id: "web_exp_2__rf",
+      worker_name: "rf",
+      model: "RandomForest",
+      cv_metrics: { mae: 1.5 },
+    },
+    {
+      exp_id: "exp_untagged",
+      model: "UntaggedModel",
+      cv_metrics: { mae: 0.5 },
+    },
+  ];
+  fs.writeFileSync(expLog, syntheticRows.map((row) => JSON.stringify(row)).join("\n") + "\n", "utf-8");
+
+  const checkStateAttribution = async () => {
+    const s1 = (await (
+      await fetch(`${base}/api/sessions/web_exp_1/state?workspaceDir=${encodeURIComponent(workspaceDir)}`)
+    ).json()) as { experiments: Array<Record<string, unknown>> };
+    const byId1 = new Map(s1.experiments.map((e) => [e.exp_id, e]));
+    assert.equal(byId1.get("exp_coord_baseline")?.web_session_id, "web_exp_1");
+    assert.equal(byId1.get("exp_worker_huber_tagged")?.web_session_id, "web_exp_1");
+    assert.equal(byId1.get("exp_worker_huber_legacy")?.web_session_id, "web_exp_1");
+    assert.equal(byId1.get("exp_other_session")?.web_session_id, "web_exp_2");
+    assert.equal(byId1.get("exp_untagged")?.web_session_id, undefined);
+
+    const s2 = (await (
+      await fetch(`${base}/api/sessions/web_exp_2/state?workspaceDir=${encodeURIComponent(workspaceDir)}`)
+    ).json()) as { experiments: Array<Record<string, unknown>> };
+    const byId2 = new Map(s2.experiments.map((e) => [e.exp_id, e]));
+    assert.equal(byId2.get("exp_worker_huber_legacy")?.web_session_id, undefined);
+    assert.equal(byId2.get("exp_other_session")?.web_session_id, "web_exp_2");
+  };
+
+  // Verify live Swarm attribution
+  await checkStateAttribution();
+
+  // Verify persisted Swarm attribution survives backend restart
+  await shutdownBackend();
+  backend = createBackendServer(config);
+  base = await listen(backend.server);
+  await checkStateAttribution();
+});

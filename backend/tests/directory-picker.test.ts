@@ -44,12 +44,13 @@ test("command builders generate expected platform arguments and escape prompts",
 
   const winPrompt = "User's \u2018smart\u2019 \u201Aquotes\u201B $(calc) 项目";
   const win = buildWindowsPickerCommand(winPrompt);
-  assert.equal(win.command, "powershell.exe");
+  assert.equal(win.command, "pwsh.exe");
   assert.equal(win.args[0], "-NoProfile");
   assert.equal(win.args[1], "-STA");
   assert.equal(win.args[2], "-Command");
   const script = win.args[3];
   assert.match(script, /System\.Windows\.Forms\.FolderBrowserDialog/);
+  assert.match(script, /AutoUpgradeEnabled = \$true/);
   assert.match(
     script,
     /if \(\$dialog\.PSObject\.Properties\['UseDescriptionForTitle'\]\) \{ \$dialog\.UseDescriptionForTitle = \$true \}/,
@@ -157,7 +158,7 @@ test("pickLocalDirectory Windows success, cancel, and missing PowerShell", async
     platform: "win32",
     prompt: "Pick \u2018Project\u2019 'Dir'",
     runCommand: async (command, args, opts) => {
-      assert.equal(command, "powershell.exe");
+      assert.equal(command, "pwsh.exe");
       assert.equal(args[0], "-NoProfile");
       assert.equal(args[1], "-STA");
       assert.equal(opts.env?.PILAB_PICKER_PROMPT, "Pick \u2018Project\u2019 'Dir'");
@@ -170,6 +171,19 @@ test("pickLocalDirectory Windows success, cancel, and missing PowerShell", async
     cancelled: false,
     supported: true,
   });
+
+  const tried: string[] = [];
+  const fallback = await pickLocalDirectory({
+    platform: "win32",
+    runCommand: async command => {
+      tried.push(command);
+      if (command === "pwsh.exe") throw makeError("missing pwsh", { code: "ENOENT" });
+      return { stdout: "D:\\Sample Project", stderr: "" };
+    },
+    validateDirectory: () => true,
+  });
+  assert.deepEqual(tried, ["pwsh.exe", "powershell.exe"]);
+  assert.equal(fallback.path, "D:\\Sample Project");
 
   const winCancel = await pickLocalDirectory({
     platform: "win32",

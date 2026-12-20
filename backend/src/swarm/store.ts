@@ -112,6 +112,53 @@ export function readPersistedSwarmSummary(
   }
 }
 
+/** Read-only lookup of all member session/kernel IDs persisted for a Web session's Swarm. */
+export function readPersistedSwarmMemberSessionIds(
+  pilabHomeDir: string,
+  sessionId: string,
+): string[] {
+  try {
+    const file = path.join(swarmDirectory(pilabHomeDir, sessionId), "swarm.json");
+    if (!fs.existsSync(file)) return [];
+    const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as PersistedSwarmMetadata;
+    return (parsed.members ?? [])
+      .map((m) => m.kernelId)
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/** Read-only lookup of persisted worker run IDs from worker run_metrics.json files. */
+export function readPersistedSwarmWorkerRunIds(
+  pilabHomeDir: string,
+  sessionId: string,
+): string[] {
+  try {
+    const root = swarmDirectory(pilabHomeDir, sessionId);
+    const file = path.join(root, "swarm.json");
+    if (!fs.existsSync(file)) return [];
+    const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as PersistedSwarmMetadata;
+    const runIds: string[] = [];
+    for (const member of parsed.members ?? []) {
+      if (member.role !== "worker") continue;
+      const metricsPath = path.join(root, "workers", member.name, "run_metrics.json");
+      if (!fs.existsSync(metricsPath)) continue;
+      try {
+        const metrics = JSON.parse(fs.readFileSync(metricsPath, "utf-8")) as { runId?: unknown };
+        if (typeof metrics.runId === "string" && metrics.runId.trim()) {
+          runIds.push(metrics.runId.trim());
+        }
+      } catch {
+        // Ignore corrupt worker metrics
+      }
+    }
+    return runIds;
+  } catch {
+    return [];
+  }
+}
+
 export class SwarmStore {
   readonly rootDir: string;
   readonly metadataPath: string;
