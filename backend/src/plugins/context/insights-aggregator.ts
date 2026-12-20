@@ -8,7 +8,14 @@ import { hasPersistedSwarm, swarmDirectory } from "../../swarm/store.js";
 import type { SwarmSnapshot } from "../../swarm/types.js";
 import { analyzeSessionContext, findPiSessionFile } from "./analyzer.js";
 import { ledgerPathForStateDir } from "./telemetry-extension.js";
-import { createEmptyCategoryMap, inferContextWindow, round2, round4 } from "./token-estimator.js";
+import {
+  contextOccupancyPercent,
+  createEmptyCategoryMap,
+  historicalContextWindow,
+  round2,
+  round4,
+  type ContextModelCatalog,
+} from "./token-estimator.js";
 import {
   CONTEXT_CATEGORY_LABELS,
   CONTEXT_CATEGORY_ORDER,
@@ -31,6 +38,7 @@ export interface GlobalInsightsOptions {
   getActiveSessionHandle?: (sessionId: string) => DataScienceAgentHandle | null | undefined;
   getSwarmSnapshot?: (sessionId: string) => SwarmSnapshot | null | undefined;
   hasSessionSwarm?: (sessionId: string) => boolean;
+  modelCatalog?: ContextModelCatalog;
 }
 
 interface CachedSessionInsight {
@@ -114,6 +122,7 @@ export class InsightsAggregator {
     liveHandle: DataScienceAgentHandle | null,
     swarmSnapshot: SwarmSnapshot | null,
     hasSwarm: boolean,
+    modelCatalog: ContextModelCatalog | undefined,
   ): CachedSessionInsight {
     const stateDir = stateDirectory(pilabHomeDir, record.nativeId);
     const located = findPiSessionFile(
@@ -133,6 +142,7 @@ export class InsightsAggregator {
       safeMtimeMs(ledgerFile),
       safeMtimeMs(metricsFile),
       safeMtimeMs(swarmFile),
+      safeMtimeMs(path.join(pilabHomeDir, "agent", "models.json")),
       hasSwarm ? "1" : "0",
     ].join("|");
 
@@ -151,6 +161,7 @@ export class InsightsAggregator {
       history,
       liveHandle,
       swarmSnapshot,
+      modelCatalog,
     });
 
     const categoryTokens = {
@@ -252,6 +263,7 @@ export class InsightsAggregator {
   private collectArchivedCliMetrics(
     pilabHomeDir: string,
     knownSessionIds: Set<string>,
+    modelCatalog: ContextModelCatalog | undefined,
   ): CachedSessionInsight[] {
     const metricsRoot = path.join(pilabHomeDir, "metrics");
     if (!fs.existsSync(metricsRoot)) return [];
@@ -288,16 +300,21 @@ export class InsightsAggregator {
       const promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
       const cacheHitRate = promptTokens > 0 ? round4(cacheReadTokens / promptTokens) : 0;
 
-      const modelStr = latest.model || "unknown";
-      const [prov, mod] = modelStr.includes("/") ? modelStr.split("/", 2) : ["", modelStr];
-      const contextWindow = inferContextWindow(prov, mod);
-      const lastPrompt =
-        (latest.tokens?.input ?? 0) +
-        (latest.tokens?.cacheRead ?? 0) +
-        (latest.tokens?.cacheWrite ?? 0);
-      const occupancyPercent = contextWindow > 0 ? round2((lastPrompt / contextWindow) * 100) : 0;
       const updatedAt = latest.finishedAt || latest.startedAt || new Date().toISOString();
       const workspaceDir = latest.workspaceId || "";
+      const sessionContext = findPiSessionFile(pilabHomeDir, sessionId, sessionId, workspaceDir)
+        ? analyzeSessionContext({ pilabHomeDir, sessionId, workspaceDir, modelCatalog })
+        : null;
+      const modelStr = sessionContext && sessionContext.model.modelId !== "unknown"
+        ? `${sessionContext.model.provider}/${sessionContext.model.modelId}`
+        : latest.model || "unknown";
+      const slash = modelStr.indexOf("/");
+      const provider = slash >= 0 ? modelStr.slice(0, slash) : undefined;
+      const modelId = modelStr.slice(slash + 1);
+      const contextWindow = sessionContext?.occupancy.contextWindow
+        ?? historicalContextWindow(modelCatalog, provider, modelId, latest.contextUsage?.contextWindow);
+      const occupancyTokens = sessionContext?.occupancy.tokens ?? latest.contextUsage?.tokens ?? null;
+      const occupancyPercent = contextOccupancyPercent(occupancyTokens, contextWindow);
 
       const dailyBuckets: Record<string, ContextDailyBucket> = {};
       for (const run of runs) {
@@ -348,7 +365,7 @@ export class InsightsAggregator {
         estimatedCostUsd,
         toolCalls,
         occupancyPercent,
-        occupancyTokens: lastPrompt,
+        occupancyTokens,
         contextWindow,
         compactionCount: 0,
         hasSwarm: false,
@@ -357,14 +374,12 @@ export class InsightsAggregator {
       extra.push({
         signature: `cli|${sessionId}|${updatedAt}|${totalTokens}`,
         card,
-        categoryTokens: {
-          system: Math.round(lastPrompt * 0.2),
-          tools: Math.round(lastPrompt * 0.15),
-          injected: Math.round(lastPrompt * 0.05),
-          user: Math.round(lastPrompt * 0.2),
-          assistant: Math.round(lastPrompt * 0.2),
-          tool_results: Math.max(0, lastPrompt - Math.round(lastPrompt * 0.8)),
-        },
+        categoryTokens: Object.fromEntries(
+          CONTEXT_CATEGORY_ORDER.map((category) => [
+            category,
+            sessionContext?.composition.find((slice) => slice.category === category)?.tokens ?? 0,
+          ]),
+        ) as Record<ContextCategoryKey, number>,
         categoryBytes: { system: 0, tools: 0, injected: 0, user: 0, assistant: 0, tool_results: 0 },
         categoryItems: { system: 0, tools: 0, injected: 0, user: 0, assistant: 0, tool_results: 0 },
         cacheWriteTokens,
@@ -406,11 +421,11 @@ export class InsightsAggregator {
         Boolean(swarmSnapshot) ??
         hasPersistedSwarm(pilabHomeDir, rec.sessionId);
       allInsights.push(
-        this.summarizeWebSession(pilabHomeDir, history, rec, liveHandle, swarmSnapshot, hasSwarm),
+        this.summarizeWebSession(pilabHomeDir, history, rec, liveHandle, swarmSnapshot, hasSwarm, options.modelCatalog),
       );
     }
 
-    const cliExtra = this.collectArchivedCliMetrics(pilabHomeDir, knownSessionIds);
+    const cliExtra = this.collectArchivedCliMetrics(pilabHomeDir, knownSessionIds, options.modelCatalog);
     for (const item of cliExtra) {
       allInsights.push(item);
     }
@@ -647,6 +662,7 @@ export class InsightsAggregator {
     let estimatedCostUsd = 0;
     let totalToolCalls = 0;
     let occupancySum = 0;
+    let knownOccupancies = 0;
 
     const aggRaw = createEmptyCategoryMap();
     for (const { item, scopedTotals } of scopedEntries) {
@@ -657,7 +673,10 @@ export class InsightsAggregator {
       totalTokens += scopedTotals.totalTokens;
       estimatedCostUsd += scopedTotals.estimatedCostUsd;
       totalToolCalls += scopedTotals.toolCalls;
-      occupancySum += item.card.occupancyPercent;
+      if (item.card.occupancyPercent !== null) {
+        occupancySum += item.card.occupancyPercent;
+        knownOccupancies++;
+      }
 
       for (const cat of CONTEXT_CATEGORY_ORDER) {
         aggRaw[cat].tokens += item.categoryTokens[cat] ?? 0;
@@ -686,7 +705,7 @@ export class InsightsAggregator {
     const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens;
     const cacheHitRate = promptTotal > 0 ? round4(cacheReadTokens / promptTotal) : 0;
     const avgOccupancyPercent =
-      scopedEntries.length > 0 ? round2(occupancySum / scopedEntries.length) : 0;
+      knownOccupancies > 0 ? round2(occupancySum / knownOccupancies) : null;
 
     const sessions = scopedEntries
       .map(({ item, scopedTotals }) => {

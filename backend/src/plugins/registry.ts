@@ -43,7 +43,6 @@ export const BUILTIN_PLUGINS: readonly PluginManifest[] = [
   {
     id: "pilab-context",
     name: "上下文洞察",
-    subtitle: "dsh-context",
     description:
       "跨会话上下文热力图、六大类 Token 构成、Token/耗时联动条带、系统提示词 Diff、手动压缩与上下文剪枝。",
     version: "0.4.0",
@@ -415,7 +414,7 @@ export class PluginRegistry {
     if (!fs.existsSync(readmePath)) {
       fs.writeFileSync(
         readmePath,
-        `# ${name}\n\n${manifestDoc.description || "Custom PiLab extension plugin."}\n`,
+        `# ${name}\n\n${manifestDoc.description || "Custom DataLoom extension plugin."}\n`,
         "utf-8",
       );
     }

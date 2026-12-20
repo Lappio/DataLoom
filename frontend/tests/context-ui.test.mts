@@ -151,6 +151,12 @@ describe("occupancy helpers", () => {
       "34% · 43k/128k"
     );
     assert.equal(formatOccupancyPillLabel(null), "上下文");
+    assert.equal(formatOccupancyPillLabel({
+      tokens: 4_000,
+      contextWindow: 0,
+      percent: null,
+      source: "estimated",
+    }), "4k/未知");
   });
 });
 

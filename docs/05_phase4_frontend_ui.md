@@ -33,12 +33,10 @@
 
 ---
 
-## 3. 本地一键联调启动方式
+## 3. 启动本地网页工作台
 
 ```powershell
-# 终端 1：启动 Node.js 后端 SSE 服务（Python 计算底座会在首次执行代码时自动懒加载）
-npm --prefix backend run dev
-
-# 终端 2：启动 Next.js 前端工作台（默认 http://127.0.0.1:3000）
-npm --prefix frontend run dev
+dataloom web
 ```
+
+命令启动生产版前端和编译后的后端。前端默认访问 `http://127.0.0.1:3000`，Python 计算底座在首次执行代码时才加载。Windows 上可以在仓库根目录运行 `.\dataloom.cmd web`。安装和重新构建步骤见[安装说明](../README_ZH.md)。

@@ -52,6 +52,7 @@ export async function resolveModelAndRuntime(
     if (!modelId) {
       throw new Error("PILAB_BASE_URL is set but no model ID was specified (set PILAB_MODEL or --model).");
     }
+    const configuredModel = modelRuntime.getModel(providerId, modelId);
     modelRuntime.registerProvider(providerId, {
       name: providerId,
       baseUrl: config.baseUrl,
@@ -66,8 +67,8 @@ export async function resolveModelAndRuntime(
           reasoning: config.thinkingLevel !== "off",
           input: ["text"],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 128_000,
-          maxTokens: 8_192,
+          contextWindow: configuredModel?.contextWindow ?? 128_000,
+          maxTokens: configuredModel?.maxTokens ?? 8_192,
         },
       ],
     });

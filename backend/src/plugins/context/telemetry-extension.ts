@@ -9,7 +9,6 @@ import {
   byteLength,
   estimateContentTokens,
   estimateTextTokens,
-  inferContextWindow,
   round2,
   safeJsonStringify,
 } from "./token-estimator.js";
@@ -298,8 +297,8 @@ export function createContextTelemetryExtension(
 
         const provider = msg.provider || extCtx.model?.provider;
         const model = msg.model || extCtx.model?.id;
-        const contextWindow =
-          extCtx.model?.contextWindow ?? inferContextWindow(provider, model);
+        const liveUsage = extCtx.getContextUsage?.();
+        const contextWindow = liveUsage?.contextWindow ?? extCtx.model?.contextWindow ?? 0;
 
         const leafEntry = extCtx.sessionManager?.getLeafEntry?.();
         const entryId =
@@ -331,7 +330,6 @@ export function createContextTelemetryExtension(
           costUsd,
         });
 
-        const liveUsage = extCtx.getContextUsage?.();
         const promptAnchor = inputTokens + cacheReadTokens + cacheWriteTokens;
         const reportedTokens =
           liveUsage?.tokens !== undefined && liveUsage.tokens !== null
@@ -414,8 +412,7 @@ export function createContextTelemetryExtension(
 
         const contextWindow =
           usageAfter?.contextWindow ??
-          extCtx.model?.contextWindow ??
-          inferContextWindow(extCtx.model?.provider, extCtx.model?.id);
+          extCtx.model?.contextWindow ?? 0;
         const percent =
           usageAfter?.percent !== undefined && usageAfter.percent !== null
             ? round2(usageAfter.percent)

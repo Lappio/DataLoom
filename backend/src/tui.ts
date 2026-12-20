@@ -123,14 +123,15 @@ export function parseTuiArgs(argv: string[]): TuiCliOptions {
 
 function printUsage(): void {
   console.log(`
-PiLab — Official Pi Interactive TUI for Data Science Agent
+DataLoom — Official Pi Interactive TUI for Data Science Agent
 
 Usage:
-  pilab [options] [initial prompt]
+  dataloom [options] [initial prompt]
+  dataloom web            Start the local web workbench
 
 Options:
   -w, --cwd <dir>         Target working directory (default: current directory process.cwd())
-  --isolated              Use isolated PiLab/workspace/<session_id> instead of current directory
+  --isolated              Use workspace/<session_id> instead of current directory
   -d, --dataset <path>    Focus on a CSV/Excel file (referenced directly if inside cwd, else copied)
   -g, --goal <text>       Optional initial prompt to send automatically on TUI startup
   -s, --session <id>      Custom session_id (default: tui_YYYYMMDD_HHMMSS_PID)
@@ -145,7 +146,7 @@ Options:
 
 Notes:
   - Default workspace is your current directory (just like Codex / Antigravity):
-    cd into any data folder and run pilab to inspect and analyze files directly.
+    cd into any data folder and run dataloom to inspect and analyze files directly.
   - No manual .env editing required: type /apikey (or /login) right inside the TUI.
   - Python Jupyter Kernel runtime starts lazily on first execute_python / inspect_dataset
     and shuts down automatically on exit.
@@ -188,7 +189,7 @@ export async function runTui(argv: string[] = process.argv.slice(2)): Promise<vo
   if (opts.dataset) {
     const srcPath = path.resolve(opts.dataset);
     if (!fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) {
-      console.error(`[PiLab] Dataset file not found: ${srcPath}`);
+      console.error(`[DataLoom] Dataset file not found: ${srcPath}`);
       process.exit(1);
     }
 
@@ -226,7 +227,7 @@ export async function runTui(argv: string[] = process.argv.slice(2)): Promise<vo
     ...runtime.takeUnreportedDiagnostics(),
     {
       type: "info" as const,
-      message: `PiLab [${modeTag}] | cwd=${handle.sessionWorkspace} | tools=${handle.activeTools.length} | skills=[${handle.activeSkills.join(",") || "none"}] | python=lazy`,
+      message: `DataLoom [${modeTag}] | cwd=${handle.sessionWorkspace} | tools=${handle.activeTools.length} | skills=[${handle.activeSkills.join(",") || "none"}] | python=lazy`,
     },
     ...(datasetFilename
       ? [{ type: "info" as const, message: `Target dataset: ${datasetFilename}` }]
@@ -254,7 +255,7 @@ export async function runTui(argv: string[] = process.argv.slice(2)): Promise<vo
   } finally {
     const metrics = await handle.cleanup();
     console.log(
-      `\n[PiLab] Session "${handle.sessionId}" closed.\n` +
+      `\n[DataLoom] Session "${handle.sessionId}" closed.\n` +
         `  Workspace  : ${handle.sessionWorkspace}\n` +
         `  Metrics    : ${path.join(handle.metricsDir, "run_metrics.json")}\n` +
         `  Trajectory : ${path.join(handle.metricsDir, "trajectory.jsonl")}\n` +
@@ -270,7 +271,7 @@ const isEntryPoint =
 
 if (isEntryPoint) {
   runTui().catch((err) => {
-    console.error("[PiLab TUI Fatal]", err);
+    console.error("[DataLoom TUI Fatal]", err);
     process.exit(1);
   });
 }

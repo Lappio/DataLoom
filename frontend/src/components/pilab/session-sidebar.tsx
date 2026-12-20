@@ -8,7 +8,6 @@ import {
   ChevronsUpDown,
   FolderOpen,
   FolderPlus,
-  Layers,
   Moon,
   MoreVertical,
   PanelLeftClose,
@@ -49,7 +48,7 @@ import {
 } from "@/lib/extensions-api";
 import { groupSessions } from "@/lib/workbench";
 import { cn } from "@/lib/utils";
-import type { BackendHealth, Profile, SessionRecord } from "@/lib/types";
+import type { BackendHealth, SessionRecord } from "@/lib/types";
 import {
   ExtensionsGridPlusIcon,
   PluginIconBadge,
@@ -67,7 +66,6 @@ interface SessionSidebarProps {
   plugins: PluginManifest[];
   extensionsCollapsed: boolean;
   theme: "dark" | "light";
-  defaultMode: Profile;
   health: BackendHealth | null;
   onSelectSession: (id: string) => void;
   onNewTempSession: () => void;
@@ -77,7 +75,6 @@ interface SessionSidebarProps {
   projectError?: string | null;
   onDeleteSession: (id: string) => void;
   onToggleTheme: () => void;
-  onToggleDefaultMode: (mode: Profile) => void;
   onCollapse: () => void;
   onOpenExtensions: () => void;
   onOpenPlugin: (pluginId: string) => void;
@@ -93,7 +90,6 @@ export function SessionSidebar({
   plugins,
   extensionsCollapsed,
   theme,
-  defaultMode,
   health,
   onSelectSession,
   onNewTempSession,
@@ -103,7 +99,6 @@ export function SessionSidebar({
   projectError,
   onDeleteSession,
   onToggleTheme,
-  onToggleDefaultMode,
   onCollapse,
   onOpenExtensions,
   onOpenPlugin,
@@ -150,11 +145,11 @@ export function SessionSidebar({
         <div className="flex items-center gap-2">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src="/pilab-icon.png"
-            alt="PiLab"
+            src="/dataloom-icon.png"
+            alt="DataLoom"
             className="size-6 rounded-md object-cover ring-1 ring-border/60 shadow-xs"
           />
-          <span className="font-semibold text-sm tracking-tight">PiLab</span>
+          <span className="font-semibold text-sm tracking-tight">DataLoom</span>
           <Badge
             variant="secondary"
             className="h-4 px-1.5 text-[10px] font-mono bg-sidebar-accent text-muted-foreground"
@@ -215,7 +210,7 @@ export function SessionSidebar({
           className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium bg-sidebar-accent/85 hover:bg-sidebar-accent text-sidebar-accent-foreground transition-colors"
         >
           <Plus className="size-4 text-brand" />
-          <span>新建临时对话</span>
+          <span>新建对话</span>
         </button>
 
         {/* Extensions Section (replaces old Token & Metrics button) */}
@@ -355,21 +350,6 @@ export function SessionSidebar({
           )}
         </div>
 
-        <label className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground">
-          <span className="flex items-center gap-2">
-            <Layers className="size-3.5 shrink-0" />新会话模式
-          </span>
-          <select
-            className="rounded-md border border-border bg-background px-1.5 py-1 text-foreground"
-            value={defaultMode}
-            onChange={event => onToggleDefaultMode(event.target.value as Profile)}
-          >
-            <option value="full">Full</option>
-            <option value="tools-only">Tools Only</option>
-            <option value="skills-only">Skills Only</option>
-            <option value="bare">Bare</option>
-          </select>
-        </label>
       </div>
 
       <Separator className="bg-sidebar-border/80" />
@@ -414,7 +394,7 @@ export function SessionSidebar({
         <div className="space-y-3 pb-4">
           {grouped.length === 0 ? (
             <div className="px-2.5 py-6 text-center text-[11px] leading-relaxed text-muted-foreground/75">
-              点击「新建项目」选择本地目录，或直接发送消息开始临时对话。
+              点击「新建项目」选择本地目录，或点击「新建对话」开始聊天。
             </div>
           ) : (
             grouped.map(([key, group]) => (
@@ -444,6 +424,7 @@ export function SessionSidebar({
                       key={session.id}
                       className={cn(
                         "group relative flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs cursor-pointer transition-colors",
+                        key && "ml-6",
                         active
                           ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
                           : "text-sidebar-foreground/80 hover:bg-sidebar-accent/50 hover:text-foreground"

@@ -208,7 +208,7 @@ function assertWorkspaceDirAllowed(explicitWorkspaceDir: string, pilabHomeDir: s
   const resolved = path.resolve(explicitWorkspaceDir.trim());
   if (isSameOrInsideDirectory(resolved, pilabHomeDir)) {
     throw new WorkspaceForbiddenError(
-      "Access to PiLab internal home directory as a session workspace is forbidden.",
+      "Access to DataLoom internal home directory as a session workspace is forbidden.",
     );
   }
   return resolved;
@@ -534,6 +534,7 @@ export function createBackendServer(
         const models = modelRuntime.getModels(id).map((m) => ({
           id: m.id,
           name: m.name || m.id,
+          contextWindow: m.contextWindow,
         }));
         const available = await modelRuntime.getAvailable(id);
         const authStatus = modelRuntime.getProviderAuthStatus(id);
@@ -929,11 +930,17 @@ export function createBackendServer(
           modelId?: string;
           baseUrl?: string;
           apiProtocol?: string;
+          contextWindow?: number;
           setAsDefault?: boolean;
         }>(req);
 
         if (!body.providerId?.trim()) {
           sendJson(res, 400, { error: "Missing 'providerId'." });
+          return;
+        }
+        if (body.contextWindow !== undefined &&
+          (!Number.isSafeInteger(body.contextWindow) || body.contextWindow <= 0)) {
+          sendJson(res, 400, { error: "上下文窗口必须是正整数。" });
           return;
         }
 
@@ -950,6 +957,7 @@ export function createBackendServer(
             modelId: body.modelId,
             baseUrl: body.baseUrl,
             apiProtocol: body.apiProtocol,
+            contextWindow: body.contextWindow,
             setAsDefault: body.setAsDefault ?? true,
             thinkingLevel: cfg.thinkingLevel,
           },
@@ -1740,7 +1748,7 @@ if (isEntryPoint) {
   const { server, shutdownAll } = createBackendServer();
   server.listen(cfg.backendPort, cfg.backendHost, () => {
     console.log(
-      `[PiLab Backend] Listening on http://${cfg.backendHost}:${cfg.backendPort} (runtime=${cfg.runtimeUrl}, home=${cfg.pilabHomeDir})`,
+      `[DataLoom Backend] Listening on http://${cfg.backendHost}:${cfg.backendPort} (runtime=${cfg.runtimeUrl}, home=${cfg.pilabHomeDir})`,
     );
   });
 

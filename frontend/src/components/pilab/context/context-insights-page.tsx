@@ -26,6 +26,7 @@ import { cn } from "@/lib/utils";
 import {
   fetchContextInsights,
   filterInsightSessions,
+  formatContextWindow,
   formatCostUsd,
   formatOccupancyPercent,
   formatRatePercent,
@@ -46,6 +47,7 @@ import {
 export interface ContextInsightsPageProps {
   onOpenSessionContext: (sessionId: string) => void;
   onBackToChat?: () => void;
+  refreshNonce?: number;
 }
 
 const RANGE_OPTIONS = [
@@ -64,6 +66,7 @@ const SORT_OPTIONS: Array<{ key: SessionSortKey; label: string }> = [
 export function ContextInsightsPage({
   onOpenSessionContext,
   onBackToChat,
+  refreshNonce = 0,
 }: ContextInsightsPageProps) {
   const [rangeDays, setRangeDays] = useState<number>(90);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
@@ -128,7 +131,7 @@ export function ContextInsightsPage({
         );
       });
     return () => controller.abort();
-  }, [rangeDays, selectedDate, requestKey]);
+  }, [rangeDays, selectedDate, requestKey, refreshNonce]);
 
   const filteredSessions = useMemo(
     () =>
@@ -164,17 +167,9 @@ export function ContextInsightsPage({
               <Layers className="size-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-base font-semibold tracking-tight text-foreground">
-                  上下文洞察
-                </h1>
-                <Badge
-                  variant="secondary"
-                  className="text-[10px] font-mono uppercase tracking-wider"
-                >
-                  dsh-context
-                </Badge>
-              </div>
+              <h1 className="text-base font-semibold tracking-tight text-foreground">
+                上下文洞察
+              </h1>
               <p className="text-xs text-muted-foreground">
                 跨会话 Token 消耗、缓存效率、活跃热力图与窗口压力回溯
               </p>
@@ -356,7 +351,7 @@ export function ContextInsightsPage({
                         ).text
                       )}
                     >
-                      {formatOccupancyPercent(kpis?.avgOccupancyPercent ?? 0)}
+                      {formatOccupancyPercent(kpis?.avgOccupancyPercent)}
                     </span>
                   </div>
                 </div>
@@ -573,9 +568,8 @@ export function ContextInsightsPage({
                                   toneCls.text
                                 )}
                               >
-                                {session.occupancyPercent !== null
-                                  ? `窗口 ${formatOccupancyPercent(session.occupancyPercent)}`
-                                  : "窗口 —"}
+                                窗口 {formatTokens(session.occupancyTokens)} / {formatContextWindow(session.contextWindow)}
+                                {session.occupancyPercent !== null && ` · ${formatOccupancyPercent(session.occupancyPercent)}`}
                               </span>
                             </div>
 

@@ -97,6 +97,6 @@ npm --prefix backend run cli -- --dataset data.csv --goal "..." --bare
   npm --prefix backend run cli -- --dir evals/runs/group2_bare -d evals/data/train.csv --bare
   npm --prefix backend run cli -- --dir evals/runs/group3_full -d evals/data/train.csv
 
-  # 3. 网页服务端：POST /api/sessions 传 workspaceDir 打开本地项目，不传则回退临时会话目录
-  npm --prefix backend run dev
+  # 3. 启动 Web 工作台和后端服务
+  dataloom web
   ```

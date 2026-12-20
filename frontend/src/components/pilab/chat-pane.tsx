@@ -225,7 +225,7 @@ const EMPTY_GREETINGS = [
   "Let's slice, test, and verify.",
   "Numbers not adding up? Let's check.",
   "Time to test a bold hypothesis.",
-  "What should PiLab analyze next?",
+  "What should DataLoom analyze next?",
   "From raw tables to real insight.",
   "Ready to explore a new angle?",
   "Let's see what the data reveals.",
@@ -1104,7 +1104,7 @@ export function ChatPane({
               onKeyDown={handleKeyDown}
               rows={2}
               aria-label="输入消息"
-              placeholder="Ask PiLab"
+              placeholder="Ask DataLoom"
               className="block max-h-[min(200px,32dvh)] w-full resize-none overflow-y-auto bg-transparent px-4 pt-3 pb-2 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
             />
 

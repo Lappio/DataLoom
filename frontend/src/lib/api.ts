@@ -116,6 +116,7 @@ export async function saveProviderConfig(params: {
   modelId?: string;
   baseUrl?: string;
   apiProtocol?: string;
+  contextWindow?: number;
   setAsDefault?: boolean;
 }): Promise<ProvidersStateResponse> {
   const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/settings/providers`, {

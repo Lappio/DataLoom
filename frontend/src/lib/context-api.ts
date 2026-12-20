@@ -104,7 +104,7 @@ export interface ContextModelInfo {
 export interface ContextOccupancy {
   tokens: number;
   contextWindow: number;
-  percent: number;
+  percent: number | null;
   source: "provider_anchored" | "estimated";
 }
 
@@ -176,7 +176,8 @@ export interface ContextTurnPoint {
   reasoningTokens: number;
   answerTokens: number;
   contextTokens: number;
-  occupancyPercent: number;
+  contextWindow: number;
+  occupancyPercent: number | null;
   estimatedCostUsd: number;
   cacheHitRate: number;
   reasoningMs: number;
@@ -269,8 +270,8 @@ export interface ContextFleetMember {
   parentName: string | null;
   model: string | null;
   contextWindow: number;
-  occupancyTokens: number;
-  occupancyPercent: number;
+  occupancyTokens: number | null;
+  occupancyPercent: number | null;
   turns: number;
   toolCalls: number;
   totalTokens: number;
@@ -341,7 +342,7 @@ export interface ContextInsightsKpis {
   cacheHitRate: number;
   estimatedCostUsd: number;
   totalToolCalls: number;
-  avgOccupancyPercent: number;
+  avgOccupancyPercent: number | null;
 }
 
 export interface ContextDailyTrendPoint {
@@ -381,8 +382,8 @@ export interface ContextInsightSessionCard {
   cacheHitRate: number;
   estimatedCostUsd: number;
   toolCalls: number;
-  occupancyPercent: number;
-  occupancyTokens: number;
+  occupancyPercent: number | null;
+  occupancyTokens: number | null;
   contextWindow: number;
   compactionCount: number;
   hasSwarm: boolean;
@@ -573,6 +574,10 @@ export function formatTokens(tokens: number | null | undefined): string {
   return `${sign}${(abs / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
 }
 
+export function formatContextWindow(contextWindow?: number | null): string {
+  return contextWindow && contextWindow > 0 ? formatTokens(contextWindow) : "未知";
+}
+
 export function formatTokensExact(tokens: number | null | undefined): string {
   if (tokens === null || tokens === undefined || !Number.isFinite(tokens)) {
     return "—";
@@ -711,15 +716,12 @@ export function formatOccupancyPillLabel(
   ) {
     return "上下文";
   }
-  const pct = Number.isFinite(occupancy.percent)
-    ? Math.round(occupancy.percent)
-    : occupancy.contextWindow > 0
-      ? Math.round((occupancy.tokens / occupancy.contextWindow) * 100)
-      : 0;
   const used = formatTokens(occupancy.tokens);
-  const cap =
-    occupancy.contextWindow > 0 ? formatTokens(occupancy.contextWindow) : "?";
-  return `${pct}% · ${used}/${cap}`;
+  const cap = formatContextWindow(occupancy.contextWindow);
+  const percent = occupancy.percent ?? (occupancy.contextWindow > 0
+    ? (occupancy.tokens / occupancy.contextWindow) * 100
+    : null);
+  return percent === null ? `${used}/${cap}` : `${formatOccupancyPercent(percent)} · ${used}/${cap}`;
 }
 
 export function normalizeCompositionSlices(

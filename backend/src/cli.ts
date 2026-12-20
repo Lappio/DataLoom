@@ -97,7 +97,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
 
 function printUsage(): void {
   console.log(`
-PiLab Data Science Agent CLI (Batch / Ablation Experiment Runner)
+DataLoom Data Science Agent CLI (Batch / Ablation Experiment Runner)
 
 Usage:
   npm --prefix backend run cli -- --dataset <path/to/data.csv> [options]
@@ -221,13 +221,13 @@ async function main(): Promise<void> {
     await handle.dispose();
     console.error(
       `[ERROR] No authenticated LLM provider found in ~/.pilab/agent/auth.json or environment.\n` +
-        `Run \`pilab\` and use /login or /apikey, or configure providers in the web UI Settings.`,
+        `Run \`dataloom\` and use /login or /apikey, or configure providers in the web UI Settings.`,
     );
     process.exit(1);
   }
 
   console.log(
-    `[PiLab] Session=${opts.sessionId} | Workspace=${effectiveWorkspace} | Mode=${profile(enableCustomTools, enableSkills).toUpperCase()} | Model=${handle.resolvedModel.provider}/${handle.resolvedModel.model} (${handle.resolutionSource})`,
+    `[DataLoom] Session=${opts.sessionId} | Workspace=${effectiveWorkspace} | Mode=${profile(enableCustomTools, enableSkills).toUpperCase()} | Model=${handle.resolvedModel.provider}/${handle.resolvedModel.model} (${handle.resolutionSource})`,
   );
 
   const userPrompt = datasetRelPath
@@ -239,7 +239,7 @@ async function main(): Promise<void> {
     const { metrics } = await handle.runPrompt(prompt);
     const artifacts = loadArtifacts(handle.sessionWorkspace);
 
-    console.log("\n\n================ PiLab Run Summary ================");
+    console.log("\n\n================ DataLoom Run Summary ================");
     console.log(`Session Workspace : ${handle.sessionWorkspace}`);
     console.log(`Run archive       : ${handle.metricsTracker.archiveDir}`);
     console.log(`Mode              : ${metrics.mode}`);

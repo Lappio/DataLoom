@@ -133,7 +133,7 @@ export function buildSwarmTools(
     name: "swarm",
     label: "Swarm Control",
     description:
-      "Manage the PiLab multi-agent Swarm: set title/overview (coordinator only), spawn workers (add), check roster status, list available models, switch a waiting member's model, or permanently kill a worker.",
+      "Manage the DataLoom multi-agent Swarm: set title/overview (coordinator only), spawn workers (add), check roster status, list available models, switch a waiting member's model, or permanently kill a worker.",
     promptSnippet:
       "Coordinate Swarm members: title, overview, add workers (single, n copies, or sharded tasks), status, models, model switch, and kill.",
     promptGuidelines: [

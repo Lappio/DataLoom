@@ -148,7 +148,7 @@ export function SettingsDialog({
       setErrorMsg(
         err instanceof Error
           ? err.message
-          : "无法连接 PiLab 后端服务 (http://127.0.0.1:3001)。"
+          : "无法连接 DataLoom 后端服务 (http://127.0.0.1:3001)。"
       );
     } finally {
       setLoading(false);

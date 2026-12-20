@@ -971,10 +971,7 @@ export function ExtensionsHubPage({
                           </div>
                         </div>
 
-                        <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
-                          <span className="truncate font-mono text-[10px] opacity-80" title={skill.filePath}>
-                            {skill.filePath}
-                          </span>
+                        <div className="flex items-center justify-end border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
                           <div className="flex shrink-0 items-center gap-1">
                             <Button
                               variant="ghost"

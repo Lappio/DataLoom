@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils";
 import {
   compactSessionContext,
   fetchQuickContext,
+  formatContextWindow,
   formatCostUsd,
   formatOccupancyPercent,
   formatOccupancyPillLabel,
@@ -90,7 +91,7 @@ export function ContextOccupancyPill({
       title={
         effectiveQuick?.occupancy?.tokens !== null &&
         effectiveQuick?.occupancy?.tokens !== undefined
-          ? `上下文占用 ${formatTokensExact(effectiveQuick.occupancy.tokens)} / ${formatTokensExact(effectiveQuick.occupancy.contextWindow)} tokens（点击查看上下文面板）`
+          ? `上下文占用 ${formatTokensExact(effectiveQuick.occupancy.tokens)} / ${effectiveQuick.occupancy.contextWindow > 0 ? formatTokensExact(effectiveQuick.occupancy.contextWindow) : "未知"} tokens（点击查看上下文面板）`
           : "查看当前会话上下文洞察"
       }
       className={cn(
@@ -115,6 +116,7 @@ export interface ContextQuickModalProps {
   sessionId: string | null;
   workspaceDir?: string;
   isStreaming?: boolean;
+  refreshNonce?: number;
   onOpenFullPanel: () => void;
 }
 
@@ -124,6 +126,7 @@ export function ContextQuickModal({
   sessionId,
   workspaceDir,
   isStreaming = false,
+  refreshNonce = 0,
   onOpenFullPanel,
 }: ContextQuickModalProps) {
   const [quick, setQuick] = useState<QuickContextSnapshot | null>(null);
@@ -219,7 +222,7 @@ export function ContextQuickModal({
       controller.abort();
       manualAbortRef.current?.abort();
     };
-  }, [open, sessionId, workspaceDir]);
+  }, [open, sessionId, workspaceDir, refreshNonce]);
 
   const handleCompact = async () => {
     if (!sessionId || compacting || isStreaming) return;
@@ -306,7 +309,7 @@ export function ContextQuickModal({
           </div>
           <DialogDescription>
             {effectiveQuick?.model?.modelId
-              ? `${effectiveQuick.model.provider ? `${effectiveQuick.model.provider} / ` : ""}${effectiveQuick.model.modelId} · 窗口 ${formatTokens(effectiveQuick.model.contextWindow)}`
+              ? `${effectiveQuick.model.provider ? `${effectiveQuick.model.provider} / ` : ""}${effectiveQuick.model.modelId} · 窗口 ${formatContextWindow(effectiveQuick.model.contextWindow)}`
               : "零 LLM 调用实时检查当前会话上下文构成与占用压力"}
           </DialogDescription>
         </DialogHeader>
@@ -340,7 +343,7 @@ export function ContextQuickModal({
                   </span>
                   <span className="font-mono text-xs text-muted-foreground">
                     {formatTokens(occupancy?.tokens)} /{" "}
-                    {formatTokens(occupancy?.contextWindow)} tokens
+                    {formatContextWindow(occupancy?.contextWindow)} tokens
                   </span>
                 </div>
                 <Badge variant="outline" className="text-[10px]">
@@ -414,7 +417,7 @@ export function ContextQuickModal({
                       <div
                         key={turn.turnIndex}
                         className="flex flex-col items-center gap-1"
-                        title={`Turn #${turn.turnIndex}: ${formatTokensExact(turn.contextTokens)} tok · 输出 ${formatTokens(turn.outputTokens)}`}
+                        title={`Turn #${turn.turnIndex}: ${formatTokensExact(turn.contextTokens)} / ${formatContextWindow(turn.contextWindow)} tok · 输出 ${formatTokens(turn.outputTokens)}`}
                       >
                         <div className="flex h-12 w-full items-end justify-center">
                           <div

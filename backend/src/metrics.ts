@@ -15,6 +15,7 @@ export interface RunMetricsSnapshot {
   kernelId?: string;
   generation?: string;
   model?: string;
+  contextUsage?: SessionStats["contextUsage"];
   thinkingLevel?: string;
   sessionId: string;
   mode: ReturnType<typeof profile>;
@@ -186,6 +187,7 @@ export class SessionMetricsTracker {
       kernelId: this.meta.kernelId,
       generation: this.meta.generation,
       model: this.meta.model,
+      ...(stats?.contextUsage ? { contextUsage: stats.contextUsage } : {}),
       thinkingLevel: this.meta.thinkingLevel,
       mode,
       enableCustomTools: this.meta.enableCustomTools,

@@ -1,3 +1,4 @@
+import type { Models } from "@earendil-works/pi-ai";
 import {
   CONTEXT_CATEGORY_LABELS,
   CONTEXT_CATEGORY_ORDER,
@@ -152,7 +153,6 @@ export function normalizeCompositionToAnchor(
   totalTokens: number;
   source: "provider_anchored" | "estimated";
 } {
-  const safeWindow = Math.max(1, Math.round(contextWindow || 128_000));
   const rawTotal = CONTEXT_CATEGORY_ORDER.reduce((acc, key) => acc + Math.max(0, raw[key].tokens), 0);
 
   const useAnchor = anchorTokens !== null && Number.isFinite(anchorTokens) && anchorTokens > 0;
@@ -204,7 +204,7 @@ export function normalizeCompositionToAnchor(
       tokens,
       bytes: raw[category].bytes,
       ratio: finalTotal > 0 ? round4(tokens / finalTotal) : 0,
-      windowRatio: safeWindow > 0 ? round4(tokens / safeWindow) : 0,
+      windowRatio: contextWindow > 0 ? round4(tokens / contextWindow) : 0,
       itemCount: raw[category].itemCount,
     };
   });
@@ -216,41 +216,37 @@ export function normalizeCompositionToAnchor(
   };
 }
 
-/**
- * Fallback context window lookup for historical closed sessions when live Model metadata is absent.
- */
-export function inferContextWindow(provider?: string | null, modelId?: string | null): number {
-  const p = (provider ?? "").toLowerCase();
-  const m = (modelId ?? "").toLowerCase();
+export type ContextModelCatalog = Pick<Models, "getModel" | "getModels">;
 
-  if (!m && !p) return 128_000;
+export function catalogContextWindow(
+  catalog: ContextModelCatalog | undefined,
+  provider?: string,
+  modelId?: string,
+): number {
+  if (!catalog || !modelId) return 0;
+  if (provider) return catalog.getModel(provider, modelId)?.contextWindow ?? 0;
 
-  // 1M+ window models
-  if (m.includes("1m") || m.includes("gemini-1.5") || m.includes("gemini-2") || m.includes("gemini-3")) {
-    return 1_000_000;
+  // Some archived metrics only stored a model ID. Providers may expose different limits.
+  const windows = new Set(catalog.getModels().filter((m) => m.id === modelId).map((m) => m.contextWindow));
+  return windows.size === 1 ? (windows.values().next().value ?? 0) : 0;
+}
+
+export function historicalContextWindow(
+  catalog: ContextModelCatalog | undefined,
+  provider?: string,
+  modelId?: string,
+  recordedWindow?: number,
+): number {
+  // Older Context Insights used 128k for DeepSeek whenever model metadata was missing.
+  if (!recordedWindow || (recordedWindow === 128_000 && provider === "opencode-go" &&
+      (modelId === "deepseek-v4.1-flash" || modelId === "deepseek-v4-pro"))) {
+    return catalogContextWindow(catalog, provider, modelId) || recordedWindow || 0;
   }
-  if (m.includes("gpt-4.1")) {
-    return 1_047_576;
-  }
-  if (m.includes("gpt-5")) {
-    return 400_000;
-  }
-  if (m.includes("claude") || p === "anthropic") {
-    return 200_000;
-  }
-  if (m.includes("o1") || m.includes("o3") || m.includes("o4")) {
-    return 200_000;
-  }
-  if (m.includes("deepseek")) {
-    return 128_000;
-  }
-  if (m.includes("gpt-4o") || m.includes("gpt-4-turbo") || m.includes("codex")) {
-    return 128_000;
-  }
-  if (m.includes("qwen") || m.includes("kimi") || m.includes("moonshot") || m.includes("glm") || m.includes("minimax")) {
-    return 128_000;
-  }
-  return 128_000;
+  return recordedWindow;
+}
+
+export function contextOccupancyPercent(tokens: number | null, contextWindow: number): number | null {
+  return tokens !== null && contextWindow > 0 ? round2((tokens / contextWindow) * 100) : null;
 }
 
 export function round4(n: number): number {

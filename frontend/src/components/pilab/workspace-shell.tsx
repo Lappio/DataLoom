@@ -403,7 +403,6 @@ export function PiLabWorkspace() {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [theme, setTheme] = useState<"dark" | "light">("dark");
-  const [defaultMode, setDefaultMode] = useState<Profile>("full");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mainView, setMainView] = useState<MainAreaView>({ kind: "chat" });
   const [extensionsState, setExtensionsState] = useState<ExtensionsStateResponse>(
@@ -477,8 +476,8 @@ export function PiLabWorkspace() {
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) ?? null;
   const inspectorSession = useMemo(
-    () => activeSession ?? createEmptySessionPlaceholder(defaultMode),
-    [activeSession, defaultMode]
+    () => activeSession ?? createEmptySessionPlaceholder("full"),
+    [activeSession]
   );
 
   // Sync dark/light class & cached sidebar extensions collapse state
@@ -732,6 +731,7 @@ export function PiLabWorkspace() {
         model: updated.hasConfiguredAuth ? updated.activeModel : null,
       };
       setProvidersState(updated);
+      setContextRefreshNonce((nonce) => nonce + 1);
       const nextHealth = await fetchBackendHealth();
       if (nextHealth) {
         setHealth(nextHealth);
@@ -1048,7 +1048,7 @@ export function PiLabWorkspace() {
       drafts: drafts.current,
       nowTime: nowTimeStr(),
       createLocalDraftSession: (key, title, updatedAt) => ({
-        ...createEmptySessionPlaceholder(defaultMode),
+        ...createEmptySessionPlaceholder("full"),
         id: key,
         localDraft: true,
         temporary: true,
@@ -1073,7 +1073,7 @@ export function PiLabWorkspace() {
     setInspectorOpen(false);
     setNewChatCounter(c => c + 1);
     if (window.matchMedia("(max-width: 1099px)").matches) setSidebarCollapsed(true);
-  }, [abortAllPendingUploads, applyPendingFilesUpdate, changeDraft, defaultMode]);
+  }, [abortAllPendingUploads, applyPendingFilesUpdate, changeDraft]);
 
   const createNewSession = useCallback(async (directory?: string): Promise<SessionRecord | null> => {
     if (creatingSessionRef.current) return null;
@@ -1084,7 +1084,7 @@ export function PiLabWorkspace() {
     const origin = activeSessionIdRef.current;
     const original = sessionsRef.current.find(s => s.id === origin);
     const id = (!directory && original?.localDraft) ? original.id : `web_${nanoid()}`;
-    const mode = (!directory && original?.localDraft) ? original.mode : defaultMode;
+    const mode = (!directory && original?.localDraft) ? original.mode : "full";
     try {
       const { provider, model } = selectedModelRef.current;
       const created = await createBackendSession({
@@ -1109,7 +1109,7 @@ export function PiLabWorkspace() {
       return entry;
     } catch (error) {
       const message = error instanceof TypeError
-        ? "无法连接 PiLab 后端，请检查服务后重试。"
+        ? "无法连接 DataLoom 后端，请检查服务后重试。"
         : error instanceof Error ? error.message : "创建会话失败，请重试。";
       if (directory) setProjectError(message);
       else setSessionError(message);
@@ -1118,7 +1118,7 @@ export function PiLabWorkspace() {
       creatingSessionRef.current = false;
       setCreating(false);
     }
-  }, [defaultMode, switchConversation, refreshSessionWorkspaceState]);
+  }, [switchConversation, refreshSessionWorkspaceState]);
 
   const updatePendingAttachment = useCallback(
     (id: string, updater: (prev: PendingAttachment) => PendingAttachment) => {
@@ -1172,7 +1172,7 @@ export function PiLabWorkspace() {
       if (!result.path) {
         setProjectError(result.error === "Directory picker timed out"
           ? "选择文件夹已超时，请重新选择。"
-          : "无法打开项目文件夹。请确认本机 PiLab 后端和桌面环境可用后重试。");
+          : "无法打开项目文件夹。请确认本机 DataLoom 后端和桌面环境可用后重试。");
         return;
       }
       const key = workspaceKey(result.path);
@@ -2229,7 +2229,6 @@ export function PiLabWorkspace() {
             extensionsState.preferences.sidebarExtensionsCollapsed
           }
           theme={theme}
-          defaultMode={defaultMode}
           health={health}
           onSelectSession={(id) => {
             const found = sessions.find(s => s.id === id);
@@ -2242,7 +2241,6 @@ export function PiLabWorkspace() {
           projectError={projectError}
           onDeleteSession={handleDeleteSession}
           onToggleTheme={handleToggleTheme}
-          onToggleDefaultMode={setDefaultMode}
           onCollapse={() => setSidebarCollapsed(true)}
           onOpenExtensions={handleOpenExtensions}
           onOpenPlugin={handleOpenPlugin}
@@ -2289,6 +2287,7 @@ export function PiLabWorkspace() {
               )}
               <div className="flex-1 min-h-0">
                 <ContextInsightsPage
+                  refreshNonce={contextRefreshNonce}
                   onOpenSessionContext={(sid) => {
                     void handleOpenSessionContext(sid);
                   }}
@@ -2455,6 +2454,7 @@ export function PiLabWorkspace() {
             activeSession && !activeSession.localDraft ? activeSession.id : null
           }
           workspaceDir={activeContextWorkspaceDir}
+          refreshNonce={contextRefreshNonce}
           isStreaming={Boolean(
             activeSession?.messages.some(
               (m) => m.isStreaming || m.sendStatus === "retrying"
@@ -2475,6 +2475,7 @@ export function PiLabWorkspace() {
         onOpenChange={setSettingsOpen}
         onUpdated={() => {
           void handleRefreshModels();
+          setContextRefreshNonce((nonce) => nonce + 1);
         }}
       />
     </div>

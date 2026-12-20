@@ -94,8 +94,8 @@ export async function GET(
       {
         error:
           err instanceof Error
-            ? `Failed to reach PiLab backend: ${err.message}`
-            : "Failed to reach PiLab backend.",
+            ? `Failed to reach DataLoom backend: ${err.message}`
+            : "Failed to reach DataLoom backend.",
       },
       { status: 502, headers: { "Cache-Control": "no-store" } }
     );

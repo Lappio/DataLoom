@@ -10,6 +10,7 @@ import {
   formatBytes,
   formatCostUsd,
   formatDurationMs,
+  formatContextWindow,
   formatRatePercent,
   formatShortTimestamp,
   formatTokens,
@@ -820,7 +821,6 @@ export function TokenTimingDualStrips({
 
 export interface EvolutionTimelineChartProps {
   turns: ContextTurnPoint[];
-  contextWindow?: number;
   selectedTurnIndex?: number | null;
   onSelectTurn?: (turnIndex: number | null) => void;
   className?: string;
@@ -828,7 +828,6 @@ export interface EvolutionTimelineChartProps {
 
 export function EvolutionTimelineChart({
   turns,
-  contextWindow,
   selectedTurnIndex: controlledSelected,
   onSelectTurn,
   className,
@@ -848,17 +847,16 @@ export function EvolutionTimelineChart({
     const innerH = H - pad.top - pad.bottom;
 
     if (!turns || turns.length === 0) {
-      return { W, H, pad, innerW, innerH, maxY: 1, points: [], windowY: null };
+      return { W, H, pad, innerW, innerH, maxY: 1, points: [], windowY: null, contextWindow: 0 };
     }
 
     const maxTurnTok = Math.max(
       1,
       ...turns.map((t) => Math.max(t.contextTokens, t.inputTokens))
     );
-    const shouldShowCeiling =
-      contextWindow &&
-      contextWindow > 0 &&
-      contextWindow <= maxTurnTok * 1.45;
+    const firstWindow = turns[0].contextWindow;
+    const contextWindow = turns.every((turn) => turn.contextWindow === firstWindow) ? firstWindow : 0;
+    const shouldShowCeiling = contextWindow > 0 && contextWindow <= maxTurnTok * 1.45;
     const maxY = Math.max(
       maxTurnTok * 1.15,
       shouldShowCeiling && contextWindow ? contextWindow * 1.06 : 0
@@ -879,8 +877,8 @@ export function EvolutionTimelineChart({
         ? pad.top + innerH - (contextWindow / maxY) * innerH
         : null;
 
-    return { W, H, pad, innerW, innerH, maxY, points, windowY };
-  }, [turns, contextWindow]);
+    return { W, H, pad, innerW, innerH, maxY, points, windowY, contextWindow };
+  }, [turns]);
 
   const activePoint =
     activeIdx !== null
@@ -966,7 +964,7 @@ export function EvolutionTimelineChart({
           ))}
 
           {/* Context window ceiling line */}
-          {chart.windowY !== null && contextWindow && (
+          {chart.windowY !== null && (
             <g>
               <line
                 x1={chart.pad.left}
@@ -983,7 +981,7 @@ export function EvolutionTimelineChart({
                 textAnchor="end"
                 className="fill-rose-500 font-mono text-[9.5px]"
               >
-                窗口上限 {formatTokens(contextWindow)}
+                窗口上限 {formatContextWindow(chart.contextWindow)}
               </text>
             </g>
           )}
@@ -1135,7 +1133,7 @@ export function EvolutionTimelineChart({
               )}
             </div>
             <span className="font-mono font-semibold text-foreground">
-              上下文 {formatTokensExact(activePoint.turn.contextTokens)} tok
+              上下文 {formatTokensExact(activePoint.turn.contextTokens)} / {formatContextWindow(activePoint.turn.contextWindow)} tok
             </span>
           </div>
 

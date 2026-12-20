@@ -521,7 +521,7 @@ describe("P1: failed send recovery and retry", () => {
   it("formats network TypeError, Error messages, and unknown errors cleanly", () => {
     assert.equal(
       formatChatSendError(new TypeError("Failed to fetch")),
-      "无法连接 PiLab 后端，请检查服务后重试。"
+      "无法连接 DataLoom 后端，请检查服务后重试。"
     );
     assert.equal(
       formatChatSendError(new Error("SSE 对话请求失败 (503): Service Unavailable")),
