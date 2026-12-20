@@ -16,6 +16,15 @@ export type PiLabStreamEvent =
   | { type: "tool_end"; toolCallId: string; toolName: string; isError: boolean; text: string; details?: unknown }
   | { type: "plan_update"; plan: PlanDocument }
   | { type: "artifact_registered"; artifact: ArtifactRecord; artifacts: ArtifactRecord[] }
+  | { type: "context_usage"; tokens: number | null; contextWindow: number; percent: number | null }
+  | {
+      type: "compaction_end";
+      reason: string;
+      tokensBefore: number;
+      tokensAfter?: number;
+      summary?: string;
+      aborted?: boolean;
+    }
   | { type: "metrics"; metrics: RunMetricsSnapshot }
   | { type: "done"; finalText: string; metrics: RunMetricsSnapshot }
   | { type: "error"; message: string };
@@ -48,6 +57,17 @@ export function forwardEvent(event: AgentSessionEvent, emit: (ev: PiLabStreamEve
       isError: Boolean(event.isError),
       text,
       details: event.result?.details,
+    });
+  } else if (event.type === "compaction_end") {
+    emit({
+      type: "compaction_end",
+      reason: event.reason,
+      tokensBefore: event.result?.tokensBefore ?? 0,
+      ...(event.result?.estimatedTokensAfter !== undefined
+        ? { tokensAfter: event.result.estimatedTokensAfter }
+        : {}),
+      ...(event.result?.summary ? { summary: event.result.summary } : {}),
+      ...(event.aborted ? { aborted: true } : {}),
     });
   }
 }

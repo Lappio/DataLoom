@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -17,8 +18,11 @@ import { annotateSessionExperiments } from "./core/experiment.js";
 import { stateDirectory } from "./core/session-context.js";
 import { saveUploadedFile, UploadError } from "./core/upload.js";
 import { WebSessions } from "./core/web-sessions.js";
+import { handleContextRoutes } from "./plugins/context/index.js";
+import { handleExtensionsRoutes } from "./plugins/extensions-routes.js";
 import { SwarmOrchestrator } from "./swarm/orchestrator.js";
 import {
+  buildSnapshotFromLoaded,
   hasPersistedSwarm,
   readPersistedSwarmMemberSessionIds,
   readPersistedSwarmSummary,
@@ -36,6 +40,16 @@ interface ActiveSessionEntry {
 }
 
 class SessionClosingError extends Error {}
+
+class WorkspaceForbiddenError extends Error {
+  readonly statusCode = 403;
+  readonly code = "FORBIDDEN_WORKSPACE";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkspaceForbiddenError";
+  }
+}
 
 const IGNORED_LIST_ENTRIES = new Set([
   ".git",
@@ -62,12 +76,189 @@ const MIME_BY_EXT: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
+const LOOPBACK_ORIGIN_REGEX = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+const LOOPBACK_HOST_REGEX = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
+function isPublicHealthRoute(method: string | undefined, pathname: string): boolean {
+  return method === "GET" && pathname === "/api/health";
+}
+
+function parseConfiguredAllowedOrigins(extra?: string[]): Set<string> {
+  const set = new Set<string>();
+  const envVal = process.env.PILAB_ALLOWED_ORIGINS ?? "";
+  for (const item of envVal.split(",")) {
+    const trimmed = item.trim().replace(/\/+$/, "");
+    if (trimmed) set.add(trimmed.toLowerCase());
+  }
+  for (const item of extra ?? []) {
+    const trimmed = item.trim().replace(/\/+$/, "");
+    if (trimmed) set.add(trimmed.toLowerCase());
+  }
+  return set;
+}
+
+function parseConfiguredAllowedHosts(extraOrigins: Set<string>): Set<string> {
+  const hosts = new Set<string>();
+  for (const origin of extraOrigins) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host) hosts.add(parsed.host.toLowerCase());
+      if (parsed.hostname) hosts.add(parsed.hostname.toLowerCase());
+    } catch {
+      // Ignore non-URL origin entries
+    }
+  }
+  return hosts;
+}
+
+function isAllowedHostHeader(hostHeader: string | undefined, extraHosts: Set<string>): boolean {
+  if (typeof hostHeader !== "string") return false;
+  const trimmed = hostHeader.trim();
+  if (!trimmed) return false;
+  if (LOOPBACK_HOST_REGEX.test(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  if (extraHosts.has(lower)) return true;
+  const withoutPort = lower.startsWith("[")
+    ? lower.replace(/\]:\d+$/, "]")
+    : lower.replace(/:\d+$/, "");
+  return extraHosts.has(withoutPort);
+}
+
+function isAllowedOrigin(origin: string, extraAllowed: Set<string>): boolean {
+  const normalized = origin.trim().replace(/\/+$/, "");
+  if (!normalized) return false;
+  if (LOOPBACK_ORIGIN_REGEX.test(normalized)) return true;
+  return extraAllowed.has(normalized.toLowerCase());
+}
+
+function buildCorsHeaders(
+  req: IncomingMessage,
+  extraAllowed: Set<string>,
+): { blocked: boolean; headers: Record<string, string> } {
+  const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  const baseHeaders: Record<string, string> = {
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-PiLab-Token, Authorization",
+    Vary: "Origin",
+  };
+
+  if (rawOrigin) {
+    if (!isAllowedOrigin(rawOrigin, extraAllowed)) {
+      return { blocked: true, headers: { Vary: "Origin" } };
+    }
+    return {
+      blocked: false,
+      headers: {
+        ...baseHeaders,
+        "Access-Control-Allow-Origin": rawOrigin,
+      },
+    };
+  }
+
+  return {
+    blocked: false,
+    headers: baseHeaders,
+  };
+}
+
+function canonicalizePathForContainment(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    const real = fs.realpathSync(resolved);
+    return process.platform === "win32" ? real.toLowerCase() : real;
+  } catch {
+    let current = resolved;
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      tail.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realAncestor = fs.realpathSync(current);
+        const combined = path.join(realAncestor, ...tail);
+        return process.platform === "win32" ? combined.toLowerCase() : combined;
+      } catch {
+        // Keep walking up until an existing ancestor is found
+      }
+    }
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+}
+
+function isSameOrInsideDirectory(candidate: string, forbiddenRoot: string): boolean {
+  const lexicalCandidate =
+    process.platform === "win32" ? path.resolve(candidate).toLowerCase() : path.resolve(candidate);
+  const lexicalRoot =
+    process.platform === "win32"
+      ? path.resolve(forbiddenRoot).toLowerCase()
+      : path.resolve(forbiddenRoot);
+  const lexicalRel = path.relative(lexicalRoot, lexicalCandidate);
+  if (lexicalRel === "" || (!lexicalRel.startsWith("..") && !path.isAbsolute(lexicalRel))) {
+    return true;
+  }
+
+  const realCandidate = canonicalizePathForContainment(candidate);
+  const realRoot = canonicalizePathForContainment(forbiddenRoot);
+  const realRel = path.relative(realRoot, realCandidate);
+  return realRel === "" || (!realRel.startsWith("..") && !path.isAbsolute(realRel));
+}
+
+function assertWorkspaceDirAllowed(explicitWorkspaceDir: string, pilabHomeDir: string): string {
+  const resolved = path.resolve(explicitWorkspaceDir.trim());
+  if (isSameOrInsideDirectory(resolved, pilabHomeDir)) {
+    throw new WorkspaceForbiddenError(
+      "Access to PiLab internal home directory as a session workspace is forbidden.",
+    );
+  }
+  return resolved;
+}
+
+function extractRequestToken(req: IncomingMessage): string {
+  const headerToken = req.headers["x-pilab-token"];
+  if (typeof headerToken === "string" && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (match?.[1]) return match[1].trim();
+  }
+  return "";
+}
+
+function verifyLocalToken(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf-8");
+  const b = Buffer.from(expected, "utf-8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function persistLocalSessionToken(pilabHomeDir: string, token: string): string {
+  const runtimeDir = path.join(pilabHomeDir, "runtime");
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const tokenPath = path.join(runtimeDir, "server-token");
+  const tmpPath = `${tokenPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, token + "\n", { encoding: "utf-8", mode: 0o600 });
+  fs.renameSync(tmpPath, tokenPath);
+  try {
+    fs.chmodSync(tokenPath, 0o600);
+  } catch {
+    // Windows ignores POSIX chmod
+  }
+  return tokenPath;
+}
+
+function sendJsonWithHeaders(
+  res: ServerResponse,
+  statusCode: number,
+  data: unknown,
+  corsHeaders: Record<string, string>,
+): void {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    ...corsHeaders,
   });
   res.end(JSON.stringify(data));
 }
@@ -126,6 +317,10 @@ function readJsonlIfExists(filePath: string): unknown[] {
 export interface BackendServerOptions {
   pickDirectory?: typeof pickLocalDirectory;
   createSession?: typeof createDataScienceSession;
+  /** Override generated per-process local session token (for deterministic tests). */
+  authToken?: string;
+  /** Additional allowed CORS origins beyond loopback hosts. */
+  allowedOrigins?: string[];
 }
 
 export function createBackendServer(
@@ -135,6 +330,13 @@ export function createBackendServer(
   const baseConfig = loadConfig(configOverrides);
   const pickDirectory = serverOptions.pickDirectory ?? pickLocalDirectory;
   const createSession = serverOptions.createSession ?? createDataScienceSession;
+  const authToken =
+    serverOptions.authToken?.trim() ||
+    process.env.PILAB_LOCAL_AUTH_TOKEN?.trim() ||
+    crypto.randomBytes(32).toString("hex");
+  const authTokenPath = persistLocalSessionToken(baseConfig.pilabHomeDir, authToken);
+  const extraAllowedOrigins = parseConfiguredAllowedOrigins(serverOptions.allowedOrigins);
+  const extraAllowedHosts = parseConfiguredAllowedHosts(extraAllowedOrigins);
   const agentDir = path.join(baseConfig.pilabHomeDir, "agent");
   fs.mkdirSync(agentDir, { recursive: true });
 
@@ -143,6 +345,7 @@ export function createBackendServer(
   const history = new WebSessions(baseConfig.pilabHomeDir);
   const opening = new Map<string, Promise<ActiveSessionEntry>>();
   const closing = new Map<string, Promise<boolean>>();
+  const exclusiveLocks = new Set<string>();
   const sessions = new Map<string, ActiveSessionEntry>();
   const swarms = new Map<string, SwarmOrchestrator>();
   const pendingSwarmListeners = new Map<
@@ -189,7 +392,7 @@ export function createBackendServer(
       getSessionFile: () => entry.handle.session?.sessionManager?.getSessionFile(),
       setModel: (provider, model) => entry.handle.setModel(provider, model),
       abort: () => entry.handle.abort(),
-      isBusy: () => entry.busy,
+      isBusy: () => entry.busy || exclusiveLocks.has(sessionId),
       runAutonomousTurn: async (prompt, onEvent) => {
         if (closing.has(sessionId) || sessions.get(sessionId) !== entry) {
           throw new Error(`Session "${sessionId}" is no longer active.`);
@@ -407,9 +610,18 @@ export function createBackendServer(
     };
   }
 
+  function isSessionLockedOrBusy(sessionId: string): boolean {
+    return (
+      exclusiveLocks.has(sessionId) ||
+      Boolean(sessions.get(sessionId)?.busy) ||
+      opening.has(sessionId) ||
+      closing.has(sessionId)
+    );
+  }
+
   async function invalidateIdleSessions() {
     for (const [id, entry] of sessions.entries()) {
-      if (!entry.busy && !closing.has(id)) {
+      if (!entry.busy && !exclusiveLocks.has(id) && !closing.has(id)) {
         await entry.handle.dispose();
         sessions.delete(id);
       }
@@ -419,7 +631,7 @@ export function createBackendServer(
   async function syncSessionsToModel(provider: string, model: string, forceRefresh = false) {
     for (const [id, entry] of sessions.entries()) {
       if (closing.has(id)) continue;
-      if (entry.busy) {
+      if (entry.busy || exclusiveLocks.has(id)) {
         entry.pendingModel = { provider, model, forceRefresh };
         continue;
       }
@@ -428,7 +640,7 @@ export function createBackendServer(
         await entry.handle.setModel(provider, model, { forceRefresh });
       } catch {
         // Fallback: if the live runtime cannot adopt the new provider/credential in-place, drop it so next turn reopens cleanly.
-        if (sessions.get(id) === entry && !entry.busy && !closing.has(id)) {
+        if (sessions.get(id) === entry && !entry.busy && !exclusiveLocks.has(id) && !closing.has(id)) {
           sessions.delete(id);
           await entry.handle.dispose();
         }
@@ -522,6 +734,9 @@ export function createBackendServer(
     sessionId: string,
     explicitWorkspaceDir?: string,
   ): { sessionWorkspace: string; metricsDir: string } {
+    const validatedExplicit = explicitWorkspaceDir?.trim()
+      ? assertWorkspaceDirAllowed(explicitWorkspaceDir, baseConfig.pilabHomeDir)
+      : undefined;
     const active = sessions.get(sessionId);
     if (active) {
       return {
@@ -534,9 +749,7 @@ export function createBackendServer(
     if (saved) return {
       sessionWorkspace: saved.workspaceDir, metricsDir: stateDirectory(baseConfig.pilabHomeDir, saved.nativeId),
     };
-    const bound = explicitWorkspaceDir?.trim()
-      ? path.resolve(explicitWorkspaceDir.trim())
-      : sessionWorkspaces.get(sessionId);
+    const bound = validatedExplicit ?? sessionWorkspaces.get(sessionId);
     if (bound) {
       sessionWorkspaces.set(sessionId, bound);
       return { sessionWorkspace: bound, metricsDir: bound };
@@ -558,15 +771,15 @@ export function createBackendServer(
   ): Promise<ActiveSessionEntry> {
     const validId = validateSessionId(sessionId);
     assertNotClosing(validId);
+    const validatedExplicit = options.workspaceDir?.trim()
+      ? assertWorkspaceDirAllowed(options.workspaceDir, baseConfig.pilabHomeDir)
+      : undefined;
     const existing = sessions.get(validId);
     if (existing) return existing;
     const pending = opening.get(validId);
     if (pending) return pending;
     const saved = history.get(validId);
-    const effectiveWorkspaceDir = saved?.workspaceDir ?? (
-      options.workspaceDir?.trim()
-        ? path.resolve(options.workspaceDir.trim())
-        : sessionWorkspaces.get(validId));
+    const effectiveWorkspaceDir = saved?.workspaceDir ?? (validatedExplicit ?? sessionWorkspaces.get(validId));
 
     const listeners = new Set<(ev: PiLabStreamEvent) => void>();
     const created = createSession({
@@ -612,25 +825,64 @@ export function createBackendServer(
   }
 
   const server = http.createServer(async (req, res) => {
+    const cors = buildCorsHeaders(req, extraAllowedOrigins);
+    const sendJson = (targetRes: ServerResponse, statusCode: number, data: unknown) =>
+      sendJsonWithHeaders(targetRes, statusCode, data, cors.headers);
+
     try {
-      if (req.method === "OPTIONS") {
-        res.writeHead(204, {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type",
+      if (!isAllowedHostHeader(req.headers.host, extraAllowedHosts)) {
+        sendJson(res, 403, {
+          error: "Disallowed Host header. Only local loopback hosts are permitted.",
+          code: "FORBIDDEN_HOST",
         });
+        return;
+      }
+
+      if (cors.blocked) {
+        sendJson(res, 403, {
+          error: "Cross-origin request blocked. Only local loopback origins are permitted.",
+          code: "FORBIDDEN_ORIGIN",
+        });
+        return;
+      }
+
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, cors.headers);
         res.end();
         return;
       }
 
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", "http://127.0.0.1");
+      } catch {
+        sendJson(res, 400, { error: "Malformed request URL.", code: "INVALID_URL" });
+        return;
+      }
       const pathname = url.pathname;
 
-      // 1. Health check (reflects real 4-level resolved model & auth status)
+      if (!isPublicHealthRoute(req.method, pathname)) {
+        const providedToken = extractRequestToken(req);
+        if (!verifyLocalToken(providedToken, authToken)) {
+          sendJson(res, 401, {
+            error: "Missing or invalid local session token.",
+            code: "UNAUTHORIZED",
+          });
+          return;
+        }
+      }
+
+      // 1. Health check (minimal public status; omits local filesystem paths)
       if (req.method === "GET" && pathname === "/api/health") {
-        let runtimeStatus: unknown = { status: "lazy_idle" };
+        let runtimeStatus: { status: string; active_sessions?: number } = { status: "lazy_idle" };
         try {
-          runtimeStatus = await runtimeClient.health();
+          const rawRuntime = await runtimeClient.health();
+          runtimeStatus = {
+            status: rawRuntime.status ?? "ok",
+            ...(typeof rawRuntime.active_sessions === "number"
+              ? { active_sessions: rawRuntime.active_sessions }
+              : {}),
+          };
         } catch {
           runtimeStatus = { status: "lazy_idle" };
         }
@@ -641,7 +893,6 @@ export function createBackendServer(
           model: resolved.model?.id ?? null,
           hasConfiguredAuth: resolved.hasConfiguredAuth,
           resolutionSource: resolved.resolutionSource,
-          pilabHomeDir: baseConfig.pilabHomeDir,
           enableCustomTools: baseConfig.enableCustomTools,
           enableSkills: baseConfig.enableSkills,
           activeAgentSessions: sessions.size,
@@ -741,6 +992,76 @@ export function createBackendServer(
         return;
       }
 
+      // 4b. Extensions Hub: plugins, skills, sub-agents, MCP servers & sidebar preferences
+      if (
+        await handleExtensionsRoutes(req, res, url, {
+          config: loadConfig(configOverrides),
+          agentDir,
+          sendJson,
+          readJsonBody,
+          onExtensionsMutated: () => invalidateIdleSessions(),
+        })
+      ) {
+        return;
+      }
+
+      // 4c. Context Insights (pilab-context): global dashboard, session context, compact & prune
+      if (
+        await handleContextRoutes(req, res, url, {
+          pilabHomeDir: baseConfig.pilabHomeDir,
+          history,
+          getActiveSessionHandle: (sessionId) => sessions.get(sessionId)?.handle,
+          getOrCreateSessionHandle: async (sessionId, opts) => {
+            const entry = await getOrCreateSession(sessionId, {
+              workspaceDir: opts?.workspaceDir,
+            });
+            return entry.handle;
+          },
+          isSessionBusy: (sessionId) => isSessionLockedOrBusy(sessionId),
+          withSessionExclusiveLock: async (sessionId, fn) => {
+            assertNotClosing(sessionId);
+            if (isSessionLockedOrBusy(sessionId)) {
+              const busyErr = new Error("当前会话正在生成回复，请等待回复完成后再执行上下文操作。") as Error & {
+                code?: string;
+              };
+              busyErr.code = "SESSION_BUSY";
+              throw busyErr;
+            }
+            exclusiveLocks.add(sessionId);
+            const existing = sessions.get(sessionId);
+            if (existing) existing.busy = true;
+            try {
+              return await fn();
+            } finally {
+              const current = sessions.get(sessionId);
+              try {
+                if (current) {
+                  await flushPendingModel(sessionId, current);
+                }
+              } finally {
+                if (current) {
+                  current.busy = false;
+                }
+                exclusiveLocks.delete(sessionId);
+              }
+            }
+          },
+          resolveSessionDirs,
+          getSwarmSnapshot: (sessionId) => {
+            const active = swarms.get(sessionId);
+            if (active) return active.getSnapshot();
+            if (!hasPersistedSwarm(baseConfig.pilabHomeDir, sessionId)) return null;
+            const loaded = new SwarmStore(baseConfig.pilabHomeDir, sessionId).loadOrNull();
+            return loaded ? buildSnapshotFromLoaded(loaded) : null;
+          },
+          hasSessionSwarm,
+          sendJson,
+          readJsonBody,
+        })
+      ) {
+        return;
+      }
+
       // 5. List active sessions
       if (req.method === "GET" && pathname === "/api/sessions") {
         if (url.searchParams.has("history")) {
@@ -790,7 +1111,7 @@ export function createBackendServer(
           enableSkills: body.enableSkills,
         });
         assertNotClosing(sessionId);
-        if (desired && !entry.busy) {
+        if (desired && !entry.busy && !exclusiveLocks.has(sessionId)) {
           const cur = entry.handle.resolvedModel;
           if (!cur || cur.provider !== desired.provider || cur.model !== desired.model) {
             await entry.handle.setModel(desired.provider, desired.model);
@@ -922,6 +1243,11 @@ export function createBackendServer(
           model: body.model,
         });
 
+        assertNotClosing(sessionId);
+        if (exclusiveLocks.has(sessionId)) {
+          sendJson(res, 409, { error: `Session "${sessionId}" is busy with an exclusive context operation.` });
+          return;
+        }
         const entry = await getOrCreateSession(sessionId, {
           workspaceDir: body.workspaceDir,
           provider: desired?.provider ?? body.provider,
@@ -931,7 +1257,7 @@ export function createBackendServer(
         });
 
         assertNotClosing(sessionId);
-        if (entry.busy) {
+        if (entry.busy || exclusiveLocks.has(sessionId)) {
           sendJson(res, 409, { error: `Session "${sessionId}" is already processing a prompt.` });
           return;
         }
@@ -979,7 +1305,7 @@ export function createBackendServer(
             "Content-Type": "text/event-stream; charset=utf-8",
             "Cache-Control": "no-cache, no-transform",
             Connection: "keep-alive",
-            "Access-Control-Allow-Origin": "*",
+            ...cors.headers,
           });
           sseStarted = true;
 
@@ -1068,7 +1394,7 @@ export function createBackendServer(
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
-          "Access-Control-Allow-Origin": "*",
+          ...cors.headers,
         });
         res.flushHeaders?.();
         res.write(": connected\n\n");
@@ -1343,7 +1669,8 @@ export function createBackendServer(
         const ext = path.extname(absPath).toLowerCase();
         res.writeHead(200, {
           "Content-Type": MIME_BY_EXT[ext] ?? "application/octet-stream",
-          "Access-Control-Allow-Origin": "*",
+          "X-Content-Type-Options": "nosniff",
+          ...cors.headers,
         });
         fs.createReadStream(absPath).pipe(res);
         return;
@@ -1364,6 +1691,14 @@ export function createBackendServer(
         sendJson(res, err.statusCode, err.toResponseBody());
         return;
       }
+      if (err instanceof WorkspaceForbiddenError) {
+        sendJson(res, err.statusCode, { error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof URIError) {
+        sendJson(res, 400, { error: "Malformed URL encoding in request path.", code: "INVALID_URL" });
+        return;
+      }
       sendJson(res, err instanceof SessionClosingError ? 409 : 500, {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1372,6 +1707,8 @@ export function createBackendServer(
 
   return {
     server,
+    authToken,
+    authTokenPath,
     async shutdownAll() {
       for (const clients of swarmSseClients.values()) {
         for (const clientRes of clients) {

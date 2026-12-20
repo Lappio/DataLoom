@@ -334,21 +334,29 @@ test("POST /api/system/pick-directory handles CORS, success, cancel, and unexpec
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  const preflight = await fetch(`${base}/api/system/pick-directory`, { method: "OPTIONS" });
+  const authHeaders = { "X-PiLab-Token": backend.authToken };
+
+  const preflight = await fetch(`${base}/api/system/pick-directory`, {
+    method: "OPTIONS",
+    headers: { Origin: "http://localhost:3000" },
+  });
   assert.equal(preflight.status, 204);
-  assert.equal(preflight.headers.get("access-control-allow-origin"), "*");
+  assert.equal(preflight.headers.get("access-control-allow-origin"), "http://localhost:3000");
   assert.match(preflight.headers.get("access-control-allow-methods") ?? "", /POST/);
 
-  const okRes = await fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  const okRes = await fetch(`${base}/api/system/pick-directory`, {
+    method: "POST",
+    headers: { Origin: "http://localhost:3000", ...authHeaders },
+  });
   assert.equal(okRes.status, 200);
-  assert.equal(okRes.headers.get("access-control-allow-origin"), "*");
+  assert.equal(okRes.headers.get("access-control-allow-origin"), "http://localhost:3000");
   assert.deepEqual(await okRes.json(), { path: root, cancelled: false, supported: true });
   assert.equal(seenPrompt, undefined);
 
   mode = "cancel";
   const cancelRes = await fetch(`${base}/api/system/pick-directory`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...authHeaders },
     body: JSON.stringify({ prompt: "Choose project folder" }),
   });
   assert.equal(cancelRes.status, 200);
@@ -356,7 +364,10 @@ test("POST /api/system/pick-directory handles CORS, success, cancel, and unexpec
   assert.equal(seenPrompt, "Choose project folder");
 
   mode = "throw";
-  const errRes = await fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  const errRes = await fetch(`${base}/api/system/pick-directory`, {
+    method: "POST",
+    headers: authHeaders,
+  });
   assert.equal(errRes.status, 500);
   assert.deepEqual(await errRes.json(), { error: "unexpected picker crash" });
 });
@@ -401,10 +412,11 @@ test("POST /api/system/pick-directory coalesces concurrent requests into a singl
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  const req1 = fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  const authHeaders = { "X-PiLab-Token": backend.authToken };
+  const req1 = fetch(`${base}/api/system/pick-directory`, { method: "POST", headers: authHeaders });
   await startedPromise;
-  const req2 = fetch(`${base}/api/system/pick-directory`, { method: "POST" });
-  const req3 = fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  const req2 = fetch(`${base}/api/system/pick-directory`, { method: "POST", headers: authHeaders });
+  const req3 = fetch(`${base}/api/system/pick-directory`, { method: "POST", headers: authHeaders });
   // Give req2 & req3 a moment to enter the handler while req1 is still in flight
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(invocations, 1);
@@ -418,7 +430,7 @@ test("POST /api/system/pick-directory coalesces concurrent requests into a singl
   }
 
   // After completion, a subsequent request invokes pickDirectory again
-  const res4 = await fetch(`${base}/api/system/pick-directory`, { method: "POST" });
+  const res4 = await fetch(`${base}/api/system/pick-directory`, { method: "POST", headers: authHeaders });
   assert.equal(res4.status, 200);
   assert.equal(invocations, 2);
 });

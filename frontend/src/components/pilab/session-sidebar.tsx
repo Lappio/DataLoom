@@ -3,12 +3,14 @@
 import { version } from "../../../package.json";
 import { useMemo, useState } from "react";
 import {
-  Activity,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   FolderOpen,
   FolderPlus,
   Layers,
   Moon,
+  MoreVertical,
   PanelLeftClose,
   Plus,
   Settings,
@@ -25,6 +27,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import {
@@ -32,13 +42,30 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import {
+  getSidebarPinCandidates,
+  getSidebarPinnedPlugins,
+  type PluginManifest,
+} from "@/lib/extensions-api";
 import { groupSessions } from "@/lib/workbench";
 import { cn } from "@/lib/utils";
 import type { BackendHealth, Profile, SessionRecord } from "@/lib/types";
+import {
+  ExtensionsGridPlusIcon,
+  PluginIconBadge,
+} from "./extensions/extensions-hub-page";
+
+export type MainAreaView =
+  | { kind: "chat" }
+  | { kind: "extensions" }
+  | { kind: "plugin"; pluginId: string };
 
 interface SessionSidebarProps {
   sessions: SessionRecord[];
   activeSessionId: string | null;
+  mainView: MainAreaView;
+  plugins: PluginManifest[];
+  extensionsCollapsed: boolean;
   theme: "dark" | "light";
   defaultMode: Profile;
   health: BackendHealth | null;
@@ -52,13 +79,19 @@ interface SessionSidebarProps {
   onToggleTheme: () => void;
   onToggleDefaultMode: (mode: Profile) => void;
   onCollapse: () => void;
-  onJumpToMetrics: () => void;
+  onOpenExtensions: () => void;
+  onOpenPlugin: (pluginId: string) => void;
+  onToggleExtensionsCollapsed: () => void;
+  onTogglePluginSidebarPin: (pluginId: string, showInSidebar: boolean) => void;
   onOpenSettings: () => void;
 }
 
 export function SessionSidebar({
   sessions,
   activeSessionId,
+  mainView,
+  plugins,
+  extensionsCollapsed,
   theme,
   defaultMode,
   health,
@@ -72,12 +105,24 @@ export function SessionSidebar({
   onToggleTheme,
   onToggleDefaultMode,
   onCollapse,
-  onJumpToMetrics,
+  onOpenExtensions,
+  onOpenPlugin,
+  onToggleExtensionsCollapsed,
+  onTogglePluginSidebarPin,
   onOpenSettings,
 }: SessionSidebarProps) {
   const [deleteTarget, setDeleteTarget] = useState<SessionRecord | null>(null);
+  const [extMenuOpen, setExtMenuOpen] = useState(false);
 
   const grouped = useMemo(() => groupSessions(sessions), [sessions]);
+  const pinCandidates = useMemo(
+    () => getSidebarPinCandidates(plugins),
+    [plugins]
+  );
+  const pinnedPlugins = useMemo(
+    () => getSidebarPinnedPlugins(plugins),
+    [plugins]
+  );
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const toggle = (key: string) => setCollapsed(prev => {
     const next = new Set(prev);
@@ -173,14 +218,142 @@ export function SessionSidebar({
           <span>新建临时对话</span>
         </button>
 
-        <button
-          type="button"
-          onClick={onJumpToMetrics}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground transition-colors"
-        >
-          <Activity className="size-3.5 shrink-0" />
-          <span>Token 与实验统计</span>
-        </button>
+        {/* Extensions Section (replaces old Token & Metrics button) */}
+        <div className="pt-0.5 space-y-0.5" data-testid="sidebar-extensions-section">
+          <div
+            className={cn(
+              "group/ext-header flex items-center justify-between rounded-lg transition-colors",
+              mainView.kind === "extensions"
+                ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
+                : "text-sidebar-foreground/85 hover:bg-sidebar-accent/60 hover:text-foreground"
+            )}
+          >
+            <button
+              type="button"
+              onClick={onOpenExtensions}
+              aria-current={mainView.kind === "extensions" ? "page" : undefined}
+              className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-1.5 text-left text-xs cursor-pointer"
+            >
+              <ExtensionsGridPlusIcon className="size-3.5 shrink-0" />
+              <span className="truncate">扩展插件</span>
+            </button>
+
+            <div
+              className={cn(
+                "flex shrink-0 items-center gap-0.5 pr-1 transition-opacity",
+                extMenuOpen
+                  ? "opacity-100"
+                  : "opacity-45 group-hover/ext-header:opacity-100 focus-within:opacity-100"
+              )}
+            >
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleExtensionsCollapsed();
+                      }}
+                      aria-label={
+                        extensionsCollapsed
+                          ? "展开已固定插件列表"
+                          : "收起已固定插件列表"
+                      }
+                      aria-expanded={!extensionsCollapsed}
+                      className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-foreground cursor-pointer"
+                    >
+                      {extensionsCollapsed ? (
+                        <ChevronsUpDown className="size-3.5" />
+                      ) : (
+                        <ChevronsDownUp className="size-3.5" />
+                      )}
+                    </button>
+                  }
+                />
+                <TooltipContent side="right">
+                  {extensionsCollapsed ? "展开插件快捷入口" : "收起插件快捷入口"}
+                </TooltipContent>
+              </Tooltip>
+
+              <DropdownMenu open={extMenuOpen} onOpenChange={setExtMenuOpen}>
+                <DropdownMenuTrigger
+                  render={
+                    <button
+                      type="button"
+                      onClick={(e) => e.stopPropagation()}
+                      aria-label="配置侧边栏显示的插件"
+                      data-testid="sidebar-extensions-menu-trigger"
+                      className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-foreground cursor-pointer"
+                    >
+                      <MoreVertical className="size-3.5" />
+                    </button>
+                  }
+                />
+                <DropdownMenuContent
+                  align="start"
+                  side="right"
+                  sideOffset={8}
+                  className="w-48"
+                >
+                  <DropdownMenuGroup>
+                    <DropdownMenuLabel className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                      在侧边栏中显示
+                    </DropdownMenuLabel>
+                    {pinCandidates.length === 0 ? (
+                      <div className="px-2 py-1.5 text-xs text-muted-foreground/80">
+                        暂无可固定的已启用插件
+                      </div>
+                    ) : (
+                      pinCandidates.map((plugin) => (
+                        <DropdownMenuCheckboxItem
+                          key={plugin.id}
+                          checked={plugin.showInSidebar}
+                          onCheckedChange={(checked) =>
+                            onTogglePluginSidebarPin(plugin.id, Boolean(checked))
+                          }
+                          className="cursor-pointer py-1.5 text-xs"
+                        >
+                          <PluginIconBadge icon={plugin.icon} size="sm" />
+                          <span className="truncate">{plugin.name}</span>
+                        </DropdownMenuCheckboxItem>
+                      ))
+                    )}
+                  </DropdownMenuGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </div>
+
+          {!extensionsCollapsed && pinnedPlugins.length > 0 && (
+            <div
+              className="space-y-0.5 pl-2"
+              data-testid="sidebar-pinned-plugins"
+            >
+              {pinnedPlugins.map((plugin) => {
+                const isPluginActive =
+                  mainView.kind === "plugin" && mainView.pluginId === plugin.id;
+                return (
+                  <button
+                    key={plugin.id}
+                    type="button"
+                    onClick={() => onOpenPlugin(plugin.id)}
+                    aria-current={isPluginActive ? "page" : undefined}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer",
+                      isPluginActive
+                        ? "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
+                        : "text-sidebar-foreground/80 hover:bg-sidebar-accent/55 hover:text-foreground"
+                    )}
+                  >
+                    <PluginIconBadge icon={plugin.icon} size="sm" />
+                    <span className="truncate">{plugin.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         <label className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs text-muted-foreground">
           <span className="flex items-center gap-2">
@@ -264,7 +437,8 @@ export function SessionSidebar({
                 </div>
 
                 {!collapsed.has(key) && group.items.map((session) => {
-                  const active = session.id === activeSessionId;
+                  const active =
+                    mainView.kind === "chat" && session.id === activeSessionId;
                   return (
                     <div
                       key={session.id}

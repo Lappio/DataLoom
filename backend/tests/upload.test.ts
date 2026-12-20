@@ -31,11 +31,16 @@ async function startTestBackend(t: test.TestContext) {
     await backend.shutdownAll();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { root, base };
+  const authedFetch = (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (!headers.has("X-PiLab-Token")) headers.set("X-PiLab-Token", backend.authToken);
+    return fetch(url, { ...init, headers });
+  };
+  return { root, base, authedFetch };
 }
 
 test("raw binary upload: rejects duplicates and empty files, supports rename and atomic overwrite with CJK+space filename", async (t) => {
-  const { root, base } = await startTestBackend(t);
+  const { root, base, authedFetch } = await startTestBackend(t);
   const sessionId = "upload_raw_1";
   const filename = "销售 样本.csv";
   const dir = path.join(root, sessionId);
@@ -48,7 +53,7 @@ test("raw binary upload: rejects duplicates and empty files, supports rename and
   ) => {
     const params = new URLSearchParams({ filename: name });
     if (conflict !== undefined) params.set("conflict", conflict);
-    return fetch(`${base}/api/sessions/${sessionId}/upload?${params.toString()}`, {
+    return authedFetch(`${base}/api/sessions/${sessionId}/upload?${params.toString()}`, {
       method: "POST",
       body,
     });
@@ -160,14 +165,14 @@ test("raw binary upload: rejects duplicates and empty files, supports rename and
 });
 
 test("JSON upload: supports conflict policies, base64/text, rejects empty and invalid policies", async (t) => {
-  const { root, base } = await startTestBackend(t);
+  const { root, base, authedFetch } = await startTestBackend(t);
   const sessionId = "upload_json_1";
   const filename = "销售 样本.csv";
   const customDir = path.join(root, "custom-ws");
   const filePath = path.join(customDir, filename);
 
   const uploadJson = (payload: Record<string, unknown>, query = "") =>
-    fetch(`${base}/api/sessions/${sessionId}/upload${query}`, {
+    authedFetch(`${base}/api/sessions/${sessionId}/upload${query}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
@@ -263,7 +268,7 @@ test("JSON upload: supports conflict policies, base64/text, rejects empty and in
     "INVALID_CONFLICT_POLICY",
   );
 
-  const badQuery = await fetch(
+  const badQuery = await authedFetch(
     `${base}/api/sessions/${sessionId}/upload?filename=ok.csv&conflict=invalid`,
     { method: "POST", body: "x" },
   );
@@ -273,7 +278,7 @@ test("JSON upload: supports conflict policies, base64/text, rejects empty and in
     "INVALID_CONFLICT_POLICY",
   );
 
-  const emptyQueryConflict = await fetch(
+  const emptyQueryConflict = await authedFetch(
     `${base}/api/sessions/${sessionId}/upload?filename=ok.csv&conflict=`,
     { method: "POST", body: "x" },
   );
@@ -285,11 +290,11 @@ test("JSON upload: supports conflict policies, base64/text, rejects empty and in
 });
 
 test("filename validation rejects empty, dot, dotdot, traversal, and control chars while keeping CJK/spaces", async (t) => {
-  const { root, base } = await startTestBackend(t);
+  const { root, base, authedFetch } = await startTestBackend(t);
   const sessionId = "upload_validation";
 
   // Missing query filename
-  const missingRaw = await fetch(`${base}/api/sessions/${sessionId}/upload`, {
+  const missingRaw = await authedFetch(`${base}/api/sessions/${sessionId}/upload`, {
     method: "POST",
     body: "abc",
   });
@@ -297,7 +302,7 @@ test("filename validation rejects empty, dot, dotdot, traversal, and control cha
   assert.equal(((await missingRaw.json()) as Record<string, unknown>).code, "INVALID_FILENAME");
 
   // Missing JSON filename
-  const missingJson = await fetch(`${base}/api/sessions/${sessionId}/upload`, {
+  const missingJson = await authedFetch(`${base}/api/sessions/${sessionId}/upload`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ contentText: "abc" }),
@@ -322,14 +327,14 @@ test("filename validation rejects empty, dot, dotdot, traversal, and control cha
   ];
 
   for (const unsafe of unsafeNames) {
-    const rawRes = await fetch(
+    const rawRes = await authedFetch(
       `${base}/api/sessions/${sessionId}/upload?filename=${encodeURIComponent(unsafe)}`,
       { method: "POST", body: "payload" },
     );
     assert.equal(rawRes.status, 400, `raw filename ${JSON.stringify(unsafe)} should be 400`);
     assert.equal(((await rawRes.json()) as Record<string, unknown>).code, "INVALID_FILENAME");
 
-    const jsonRes = await fetch(`${base}/api/sessions/${sessionId}/upload`, {
+    const jsonRes = await authedFetch(`${base}/api/sessions/${sessionId}/upload`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ filename: unsafe, contentText: "payload" }),
@@ -397,7 +402,7 @@ test("atomic overwrite preserves original file and cleans up temp file on write 
 });
 
 test("concurrent uploads: reject allows only one winner; rename allocates distinct unique filenames", async (t) => {
-  const { root, base } = await startTestBackend(t);
+  const { root, base, authedFetch } = await startTestBackend(t);
   const sessionId = "upload_race";
   const filename = "销售 样本.csv";
   const dir = path.join(root, sessionId);
@@ -405,7 +410,7 @@ test("concurrent uploads: reject allows only one winner; rename allocates distin
   // 1) 6 concurrent uploads of the same new file with default reject policy -> exactly 1 created, 5 rejected (409)
   const rejectResults = await Promise.all(
     Array.from({ length: 6 }, (_, i) =>
-      fetch(`${base}/api/sessions/${sessionId}/upload?filename=${encodeURIComponent(filename)}`, {
+      authedFetch(`${base}/api/sessions/${sessionId}/upload?filename=${encodeURIComponent(filename)}`, {
         method: "POST",
         body: `winner-${i}`,
       }).then(async (res) => ({ status: res.status, body: (await res.json()) as Record<string, unknown> })),
@@ -423,7 +428,7 @@ test("concurrent uploads: reject allows only one winner; rename allocates distin
   // 2) 5 concurrent uploads with conflict=rename -> all 5 succeed with unique filenames (2)..(6)
   const renameResults = await Promise.all(
     Array.from({ length: 5 }, (_, i) =>
-      fetch(
+      authedFetch(
         `${base}/api/sessions/${sessionId}/upload?filename=${encodeURIComponent(filename)}&conflict=rename`,
         {
           method: "POST",

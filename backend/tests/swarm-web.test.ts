@@ -38,10 +38,13 @@ function sendSseDelta(
   res.end("data: [DONE]\n\n");
 }
 
-async function openSwarmSseCollector(url: string) {
+async function openSwarmSseCollector(url: string, authToken: string) {
   const controller = new AbortController();
   const events: SwarmStreamEvent[] = [];
-  const resp = await fetch(url, { signal: controller.signal });
+  const resp = await fetch(url, {
+    signal: controller.signal,
+    headers: { "X-PiLab-Token": authToken },
+  });
   assert.equal(resp.status, 200);
   const reader = resp.body!.getReader();
   const decoder = new TextDecoder();
@@ -245,17 +248,23 @@ test("Swarm HTTP routes, /swarm activation, persistent SSE, human board post, an
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  const authedFetch = (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (!headers.has("X-PiLab-Token")) headers.set("X-PiLab-Token", backend.authToken);
+    return fetch(url, { ...init, headers });
+  };
+
   // 1. Before Swarm exists: GET /swarm returns inactive, /state has hasSwarm=false
-  const beforeSwarm = (await (await fetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
+  const beforeSwarm = (await (await authedFetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
   assert.deepEqual(beforeSwarm, { active: false, snapshot: null });
-  const beforeState = (await (await fetch(`${base}/api/sessions/S1/state`)).json()) as any;
+  const beforeState = (await (await authedFetch(`${base}/api/sessions/S1/state`)).json()) as any;
   assert.equal(beforeState.hasSwarm, false);
 
   // 2. Connect persistent SSE stream BEFORE /chat triggers /swarm
-  sseCollector = await openSwarmSseCollector(`${base}/api/sessions/S1/swarm/events`);
+  sseCollector = await openSwarmSseCollector(`${base}/api/sessions/S1/swarm/events`, backend.authToken);
 
   // 3. Activate Swarm via /swarm slash command on POST /chat
-  const chatRes = await fetch(`${base}/api/sessions/S1/chat`, {
+  const chatRes = await authedFetch(`${base}/api/sessions/S1/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -282,17 +291,17 @@ test("Swarm HTTP routes, /swarm activation, persistent SSE, human board post, an
   assert.ok(sseCollector.events.some((e) => e.type === "swarm_board_message"));
 
   // 5. Check GET /state & GET /swarm
-  const stateJson = (await (await fetch(`${base}/api/sessions/S1/state`)).json()) as any;
+  const stateJson = (await (await authedFetch(`${base}/api/sessions/S1/state`)).json()) as any;
   assert.equal(stateJson.hasSwarm, true);
   assert.equal(stateJson.swarmSummary.title, "Web Swarm Demo");
   assert.equal(stateJson.swarmSummary.totalMembers, 2);
 
-  const swarmJson = (await (await fetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
+  const swarmJson = (await (await authedFetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
   assert.equal(swarmJson.active, true);
   assert.equal(swarmJson.snapshot.title, "Web Swarm Demo");
 
   // 6. Human-in-the-loop POST /swarm/board with targetMember wakes @eda -> wakes @coordinator
-  const boardRes = await fetch(`${base}/api/sessions/S1/swarm/board`, {
+  const boardRes = await authedFetch(`${base}/api/sessions/S1/swarm/board`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -315,7 +324,7 @@ test("Swarm HTTP routes, /swarm activation, persistent SSE, human board post, an
   );
 
   // 7. Model switch, abort, kill, and stop endpoints
-  const modelRes = await fetch(`${base}/api/sessions/S1/swarm/workers/eda/model`, {
+  const modelRes = await authedFetch(`${base}/api/sessions/S1/swarm/workers/eda/model`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ provider: "local", model: "mock" }),
@@ -326,13 +335,13 @@ test("Swarm HTTP routes, /swarm activation, persistent SSE, human board post, an
     model: "mock",
   });
 
-  const abortRes = await fetch(`${base}/api/sessions/S1/swarm/workers/eda/abort`, {
+  const abortRes = await authedFetch(`${base}/api/sessions/S1/swarm/workers/eda/abort`, {
     method: "POST",
   });
   assert.equal(abortRes.status, 200);
   assert.deepEqual(await abortRes.json(), { aborted: false });
 
-  const killRes = await fetch(`${base}/api/sessions/S1/swarm/workers/eda`, {
+  const killRes = await authedFetch(`${base}/api/sessions/S1/swarm/workers/eda`, {
     method: "DELETE",
   });
   assert.equal(killRes.status, 200);
@@ -340,7 +349,7 @@ test("Swarm HTTP routes, /swarm activation, persistent SSE, human board post, an
   assert.equal(killBody.killed, true);
   assert.equal(killBody.member.state, "killed");
 
-  const stopRes = await fetch(`${base}/api/sessions/S1/swarm/stop`, { method: "POST" });
+  const stopRes = await authedFetch(`${base}/api/sessions/S1/swarm/stop`, { method: "POST" });
   assert.equal(stopRes.status, 200);
   assert.deepEqual(await stopRes.json(), { stopped: true });
 
@@ -349,9 +358,9 @@ test("Swarm HTTP routes, /swarm activation, persistent SSE, human board post, an
   backend = createBackendServer(config);
   base = await listen(backend.server);
 
-  const afterRestartState = (await (await fetch(`${base}/api/sessions/S1/state`)).json()) as any;
+  const afterRestartState = (await (await authedFetch(`${base}/api/sessions/S1/state`)).json()) as any;
   assert.equal(afterRestartState.hasSwarm, true);
-  const afterRestartSwarm = (await (await fetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
+  const afterRestartSwarm = (await (await authedFetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
   assert.equal(afterRestartSwarm.active, true);
   assert.equal(
     afterRestartSwarm.snapshot.members.find((m: any) => m.name === "coordinator").state,
@@ -363,9 +372,9 @@ test("Swarm HTTP routes, /swarm activation, persistent SSE, human board post, an
   );
 
   // 9. DELETE /api/sessions/S1 disposes and removes persisted Swarm
-  const delRes = await fetch(`${base}/api/sessions/S1`, { method: "DELETE" });
+  const delRes = await authedFetch(`${base}/api/sessions/S1`, { method: "DELETE" });
   assert.equal(delRes.status, 200);
-  const afterDeleteSwarm = (await (await fetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
+  const afterDeleteSwarm = (await (await authedFetch(`${base}/api/sessions/S1/swarm`)).json()) as any;
   assert.deepEqual(afterDeleteSwarm, { active: false, snapshot: null });
 });
 
@@ -476,9 +485,15 @@ test("Swarm propagates owning web_session_id to coordinator and workers and attr
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  sseCollector = await openSwarmSseCollector(`${base}/api/sessions/web_exp_1/swarm/events`);
+  const authedFetch = (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (!headers.has("X-PiLab-Token")) headers.set("X-PiLab-Token", backend.authToken);
+    return fetch(url, { ...init, headers });
+  };
 
-  const chatRes = await fetch(`${base}/api/sessions/web_exp_1/chat`, {
+  sseCollector = await openSwarmSseCollector(`${base}/api/sessions/web_exp_1/swarm/events`, backend.authToken);
+
+  const chatRes = await authedFetch(`${base}/api/sessions/web_exp_1/chat`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -547,7 +562,7 @@ test("Swarm propagates owning web_session_id to coordinator and workers and attr
 
   const checkStateAttribution = async () => {
     const s1 = (await (
-      await fetch(`${base}/api/sessions/web_exp_1/state?workspaceDir=${encodeURIComponent(workspaceDir)}`)
+      await authedFetch(`${base}/api/sessions/web_exp_1/state?workspaceDir=${encodeURIComponent(workspaceDir)}`)
     ).json()) as { experiments: Array<Record<string, unknown>> };
     const byId1 = new Map(s1.experiments.map((e) => [e.exp_id, e]));
     assert.equal(byId1.get("exp_coord_baseline")?.web_session_id, "web_exp_1");
@@ -557,7 +572,7 @@ test("Swarm propagates owning web_session_id to coordinator and workers and attr
     assert.equal(byId1.get("exp_untagged")?.web_session_id, undefined);
 
     const s2 = (await (
-      await fetch(`${base}/api/sessions/web_exp_2/state?workspaceDir=${encodeURIComponent(workspaceDir)}`)
+      await authedFetch(`${base}/api/sessions/web_exp_2/state?workspaceDir=${encodeURIComponent(workspaceDir)}`)
     ).json()) as { experiments: Array<Record<string, unknown>> };
     const byId2 = new Map(s2.experiments.map((e) => [e.exp_id, e]));
     assert.equal(byId2.get("exp_worker_huber_legacy")?.web_session_id, undefined);

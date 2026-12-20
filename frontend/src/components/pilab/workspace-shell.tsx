@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { nanoid } from "nanoid";
-import { Layers, Network } from "lucide-react";
+import { ArrowLeft, Gauge, Layers, Network, PanelLeftOpen } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   ResizableHandle,
@@ -69,15 +70,35 @@ import type {
   SessionRecord,
   SwarmSummary,
 } from "@/lib/types";
+import {
+  DEFAULT_EXTENSIONS_STATE,
+  fetchExtensionsState,
+  isPluginEnabled,
+  parseContextSlashCommand,
+  readCachedSidebarExtensionsCollapsed,
+  updateExtensionPlugin,
+  updateExtensionsPreferences,
+  writeCachedSidebarExtensionsCollapsed,
+  type ExtensionsStateResponse,
+} from "@/lib/extensions-api";
 import { workspaceKey } from "@/lib/workbench";
 import { cn } from "@/lib/utils";
 import { ChatPane } from "./chat-pane";
+import {
+  ContextInsightsPage,
+  ContextQuickModal,
+  ContextSessionPanel,
+} from "./context";
+import {
+  ExtensionsHubPage,
+  PluginIconBadge,
+} from "./extensions/extensions-hub-page";
 import { InspectorPane, type InspectorTab } from "./inspector-pane";
-import { SessionSidebar } from "./session-sidebar";
+import { SessionSidebar, type MainAreaView } from "./session-sidebar";
 import { SettingsDialog } from "./settings-dialog";
 import { SwarmPane, type SwarmSubView } from "./swarm/swarm-pane";
 
-type RightPaneMode = "swarm" | "inspector";
+type RightPaneMode = "swarm" | "inspector" | "context";
 
 function basenameFromPath(dirPath: string): string {
   const cleaned = dirPath.replace(/[\\/]+$/, "");
@@ -384,6 +405,13 @@ export function PiLabWorkspace() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [defaultMode, setDefaultMode] = useState<Profile>("full");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mainView, setMainView] = useState<MainAreaView>({ kind: "chat" });
+  const [extensionsState, setExtensionsState] = useState<ExtensionsStateResponse>(
+    DEFAULT_EXTENSIONS_STATE
+  );
+  const [extensionsLoading, setExtensionsLoading] = useState(false);
+  const [contextQuickModalOpen, setContextQuickModalOpen] = useState(false);
+  const [contextRefreshNonce, setContextRefreshNonce] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [rightPaneMode, setRightPaneMode] = useState<RightPaneMode>("inspector");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("plan");
@@ -453,7 +481,7 @@ export function PiLabWorkspace() {
     [activeSession, defaultMode]
   );
 
-  // Sync dark/light class onto <html>
+  // Sync dark/light class & cached sidebar extensions collapse state
   useEffect(() => {
     const saved = window.localStorage.getItem("pilab-theme");
     if (saved === "light" || saved === "dark") {
@@ -461,6 +489,16 @@ export function PiLabWorkspace() {
       document.documentElement.classList.toggle("dark", saved === "dark");
     } else {
       document.documentElement.classList.add("dark");
+    }
+    const cachedExtCollapsed = readCachedSidebarExtensionsCollapsed();
+    if (cachedExtCollapsed) {
+      setExtensionsState((prev) => ({
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          sidebarExtensionsCollapsed: true,
+        },
+      }));
     }
   }, []);
 
@@ -513,6 +551,113 @@ export function PiLabWorkspace() {
     }).catch(() => { /* Keep local sessions available while reconnecting. */ });
     return () => { cancelled = true; };
   }, [online]);
+
+  const activeWorkspaceDirForExtensions =
+    activeSession &&
+    !activeSession.localDraft &&
+    !activeSession.workspaceDir.startsWith("workspace/")
+      ? activeSession.workspaceDir
+      : undefined;
+
+  const handleRefreshExtensions = useCallback(async () => {
+    setExtensionsLoading(true);
+    try {
+      const next = await fetchExtensionsState(activeWorkspaceDirForExtensions);
+      setExtensionsState(next);
+      writeCachedSidebarExtensionsCollapsed(
+        next.preferences.sidebarExtensionsCollapsed
+      );
+    } catch {
+      // Keep fallback/cached state while backend reconnects
+    } finally {
+      setExtensionsLoading(false);
+    }
+  }, [activeWorkspaceDirForExtensions]);
+
+  useEffect(() => {
+    if (!online) return;
+    void handleRefreshExtensions();
+  }, [online, handleRefreshExtensions]);
+
+  const contextPluginEnabled = useMemo(
+    () => isPluginEnabled(extensionsState.plugins, "pilab-context"),
+    [extensionsState.plugins]
+  );
+
+  const handleExtensionsStateChange = useCallback(
+    (next: ExtensionsStateResponse) => {
+      setExtensionsState(next);
+      writeCachedSidebarExtensionsCollapsed(
+        next.preferences.sidebarExtensionsCollapsed
+      );
+    },
+    []
+  );
+
+  const handleToggleExtensionsCollapsed = useCallback(() => {
+    const nextCollapsed = !extensionsState.preferences.sidebarExtensionsCollapsed;
+    writeCachedSidebarExtensionsCollapsed(nextCollapsed);
+    setExtensionsState((prev) => ({
+      ...prev,
+      preferences: {
+        ...prev.preferences,
+        sidebarExtensionsCollapsed: nextCollapsed,
+      },
+    }));
+    void updateExtensionsPreferences(
+      { sidebarExtensionsCollapsed: nextCollapsed },
+      activeWorkspaceDirForExtensions
+    )
+      .then((updated) => {
+        setExtensionsState(updated);
+        writeCachedSidebarExtensionsCollapsed(
+          updated.preferences.sidebarExtensionsCollapsed
+        );
+      })
+      .catch(() => {
+        // Optimistic state + localStorage mirror remain active if offline
+      });
+  }, [
+    activeWorkspaceDirForExtensions,
+    extensionsState.preferences.sidebarExtensionsCollapsed,
+  ]);
+
+  const handleTogglePluginSidebarPin = useCallback(
+    (pluginId: string, showInSidebar: boolean) => {
+      setExtensionsState((prev) => ({
+        ...prev,
+        plugins: prev.plugins.map((p) =>
+          p.id === pluginId ? { ...p, showInSidebar } : p
+        ),
+      }));
+      void updateExtensionPlugin(
+        pluginId,
+        { showInSidebar },
+        activeWorkspaceDirForExtensions
+      )
+        .then((updated) => {
+          setExtensionsState(updated);
+        })
+        .catch(() => {
+          void handleRefreshExtensions();
+        });
+    },
+    [activeWorkspaceDirForExtensions, handleRefreshExtensions]
+  );
+
+  const handleOpenExtensions = useCallback(() => {
+    setMainView({ kind: "extensions" });
+    if (window.matchMedia("(max-width: 1099px)").matches) {
+      setSidebarCollapsed(true);
+    }
+  }, []);
+
+  const handleOpenPlugin = useCallback((pluginId: string) => {
+    setMainView({ kind: "plugin", pluginId });
+    if (window.matchMedia("(max-width: 1099px)").matches) {
+      setSidebarCollapsed(true);
+    }
+  }, []);
 
   const handleRefreshModels = useCallback(async () => {
     setModelsLoading(true);
@@ -806,6 +951,14 @@ export function PiLabWorkspace() {
           agentFiles: nextAgentFiles,
         };
       });
+      if (
+        ev.phase === "end" ||
+        (ev.phase === "event" &&
+          (ev.event?.type === "context_usage" ||
+            ev.event?.type === "compaction_end"))
+      ) {
+        setContextRefreshNonce((n) => n + 1);
+      }
     },
     [updateSession]
   );
@@ -879,6 +1032,7 @@ export function PiLabWorkspace() {
   );
 
   const switchConversation = useCallback((id: string | null, discard = false) => {
+    setMainView({ kind: "chat" });
     const current = activeSessionIdRef.current;
     if (id && current === id) {
       if (window.matchMedia("(max-width: 1099px)").matches) setSidebarCollapsed(true);
@@ -1003,6 +1157,7 @@ export function PiLabWorkspace() {
   }, [createNewSession]);
 
   const handleNewChat = useCallback(() => {
+    setMainView({ kind: "chat" });
     if (!creatingSessionRef.current) switchConversation(null);
   }, [switchConversation]);
 
@@ -1043,6 +1198,69 @@ export function PiLabWorkspace() {
       void refreshSessionWorkspaceState(found.id, found.workspaceDir, !found.messages.length);
     }
   }
+
+  const handleOpenSessionContext = useCallback(
+    async (sessionId: string) => {
+      if (creatingSessionRef.current) return;
+      let target = sessionsRef.current.find((s) => s.id === sessionId);
+      if (!target) {
+        try {
+          const saved = await listSavedSessions();
+          const matched = saved.find((item) => item.sessionId === sessionId);
+          if (matched) {
+            const isTemp =
+              basenameFromPath(matched.workspaceDir) === matched.sessionId;
+            const wsName = isTemp
+              ? "临时会话"
+              : basenameFromPath(matched.workspaceDir);
+            target = {
+              id: matched.sessionId,
+              title:
+                matched.title ||
+                (isTemp ? "新数据科学对话" : `${wsName} 分析对话`),
+              temporary: isTemp,
+              workspaceDir: matched.workspaceDir,
+              workspaceName: wsName,
+              mode: matched.mode,
+              updatedAt: new Date(matched.updatedAt).toLocaleTimeString(
+                "zh-CN",
+                { hour: "2-digit", minute: "2-digit" }
+              ),
+              messages: [],
+              plan: null,
+              artifacts: [],
+              experiments: [],
+              metrics: null,
+              reportMarkdown: null,
+              agentFiles: [],
+              hasSwarm: Boolean(matched.hasSwarm),
+            };
+            setSessions((prev) =>
+              prev.some((s) => s.id === target!.id) ? prev : [target!, ...prev]
+            );
+          }
+        } catch {
+          // Ignore network errors while resolving historical session
+        }
+      }
+      if (target) {
+        switchConversation(target.id);
+        setRightPaneMode("context");
+        setInspectorOpen(true);
+        setContextRefreshNonce((n) => n + 1);
+        if (!target.localDraft) {
+          void refreshSessionWorkspaceState(
+            target.id,
+            target.workspaceDir,
+            !target.messages.length
+          );
+        }
+      } else {
+        setMainView({ kind: "chat" });
+      }
+    },
+    [refreshSessionWorkspaceState, switchConversation]
+  );
 
   const handleOpenGeneratedFile = useCallback((file: GeneratedFileRecord) => {
     setSelectedFile(file);
@@ -1349,8 +1567,14 @@ export function PiLabWorkspace() {
                 ...prev,
                 metrics: ev.metrics,
               }));
+            } else if (
+              ev.type === "context_usage" ||
+              ev.type === "compaction_end"
+            ) {
+              setContextRefreshNonce((n) => n + 1);
             } else if (ev.type === "done") {
               receivedTerminal = true;
+              setContextRefreshNonce((n) => n + 1);
               updateSession(sid, (prev) => ({
                 ...prev,
                 metrics: ev.metrics,
@@ -1454,6 +1678,12 @@ export function PiLabWorkspace() {
     const sentDraft = draft;
     const trimmed = sentDraft.trim();
     if (!trimmed && filesSnapshot.length === 0) return;
+
+    if (contextPluginEnabled && parseContextSlashCommand(trimmed).isContextCommand) {
+      changeDraft("");
+      setContextQuickModalOpen(true);
+      return;
+    }
 
     // Never send while unresolved duplicate conflicts or 0-byte empty files exist.
     if (hasBlockingPendingAttachments(filesSnapshot)) {
@@ -1608,6 +1838,7 @@ export function PiLabWorkspace() {
   }, [
     activeSession,
     applyPendingFilesUpdate,
+    contextPluginEnabled,
     draft,
     changeDraft,
     ensureTargetSession,
@@ -1783,40 +2014,57 @@ export function PiLabWorkspace() {
     }
   }, [abortAllPendingUploads, activeSession, updateSession]);
 
+  const effectiveRightPaneMode: RightPaneMode =
+    rightPaneMode === "swarm" && !activeHasSwarm
+      ? "inspector"
+      : rightPaneMode === "context" && !contextPluginEnabled
+        ? "inspector"
+        : rightPaneMode;
+
+  const showRightPaneModeSwitch = activeHasSwarm || contextPluginEnabled;
+  const activeContextWorkspaceDir =
+    activeSession &&
+    !activeSession.localDraft &&
+    !activeSession.workspaceDir.startsWith("workspace/")
+      ? activeSession.workspaceDir
+      : undefined;
+
   const inspector = inspectorOpen && (
     <div className="flex h-full min-w-0 flex-col bg-background">
-      {activeHasSwarm && (
+      {showRightPaneModeSwitch && (
         <div
           data-testid="right-pane-mode-switch"
           className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/30 px-3"
         >
           <div className="inline-flex items-center rounded-lg border border-border/80 bg-secondary/70 p-0.5">
-            <button
-              type="button"
-              onClick={() => setRightPaneMode("swarm")}
-              className={cn(
-                "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
-                rightPaneMode === "swarm"
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              )}
-            >
-              <Network className="size-3.5 text-brand" />
-              <span>Swarm 协作</span>
-              {activeSwarmSummary &&
-                activeSwarmSummary.workingCount > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
-                    <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                    {activeSwarmSummary.workingCount}
-                  </span>
+            {activeHasSwarm && (
+              <button
+                type="button"
+                onClick={() => setRightPaneMode("swarm")}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
+                  effectiveRightPaneMode === "swarm"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
                 )}
-            </button>
+              >
+                <Network className="size-3.5 text-brand" />
+                <span>Swarm 协作</span>
+                {activeSwarmSummary &&
+                  activeSwarmSummary.workingCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+                      <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                      {activeSwarmSummary.workingCount}
+                    </span>
+                  )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setRightPaneMode("inspector")}
               className={cn(
                 "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
-                rightPaneMode === "inspector"
+                effectiveRightPaneMode === "inspector"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground"
               )}
@@ -1829,9 +2077,25 @@ export function PiLabWorkspace() {
                 </span>
               )}
             </button>
+            {contextPluginEnabled && (
+              <button
+                type="button"
+                onClick={() => setRightPaneMode("context")}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
+                  effectiveRightPaneMode === "context"
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <Gauge className="size-3.5 text-brand" />
+                <span>上下文</span>
+              </button>
+            )}
           </div>
 
-          {rightPaneMode === "inspector" &&
+          {activeHasSwarm &&
+            effectiveRightPaneMode !== "swarm" &&
             swarm.unreadBoardCount > 0 && (
               <button
                 type="button"
@@ -1847,7 +2111,7 @@ export function PiLabWorkspace() {
         </div>
       )}
 
-      {activeHasSwarm && rightPaneMode === "swarm" ? (
+      {activeHasSwarm && effectiveRightPaneMode === "swarm" ? (
         <SwarmPane
           sessionId={activeSession?.id ?? ""}
           workspaceDir={activeSession?.workspaceDir}
@@ -1875,6 +2139,49 @@ export function PiLabWorkspace() {
           onStopAll={swarm.stopAll}
           onOpenFile={handleOpenGeneratedFile}
         />
+      ) : contextPluginEnabled && effectiveRightPaneMode === "context" ? (
+        <div className="flex-1 min-h-0">
+          {activeSession && !activeSession.localDraft ? (
+            <ContextSessionPanel
+              key={activeSession.id}
+              sessionId={activeSession.id}
+              workspaceDir={activeContextWorkspaceDir}
+              refreshNonce={contextRefreshNonce}
+              isStreaming={Boolean(
+                activeSession.messages.some(
+                  (m) => m.isStreaming || m.sendStatus === "retrying"
+                )
+              )}
+              onOpenGlobalInsights={() =>
+                setMainView({ kind: "plugin", pluginId: "pilab-context" })
+              }
+            />
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+              <div className="flex size-10 items-center justify-center rounded-xl border border-border bg-secondary/70 text-brand">
+                <Gauge className="size-5" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-foreground">
+                  尚无活跃会话上下文
+                </p>
+                <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
+                  发送第一条消息后即可在此实时查看六大类上下文构成、Token 与耗时联动、演化时间线与压缩剪枝控制。
+                </p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() =>
+                  setMainView({ kind: "plugin", pluginId: "pilab-context" })
+                }
+              >
+                打开全局上下文洞察
+              </Button>
+            </div>
+          )}
+        </div>
       ) : (
         <div className="flex-1 min-h-0">
           <InspectorPane
@@ -1901,6 +2208,11 @@ export function PiLabWorkspace() {
     </div>
   );
 
+  const activePluginManifest =
+    mainView.kind === "plugin"
+      ? extensionsState.plugins.find((p) => p.id === mainView.pluginId) ?? null
+      : null;
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
       {/* Column 1: Left Sessions & Projects Sidebar */}
@@ -1911,6 +2223,11 @@ export function PiLabWorkspace() {
         <SessionSidebar
           sessions={sessions}
           activeSessionId={activeSession?.id ?? null}
+          mainView={mainView}
+          plugins={extensionsState.plugins}
+          extensionsCollapsed={
+            extensionsState.preferences.sidebarExtensionsCollapsed
+          }
           theme={theme}
           defaultMode={defaultMode}
           health={health}
@@ -1927,88 +2244,229 @@ export function PiLabWorkspace() {
           onToggleTheme={handleToggleTheme}
           onToggleDefaultMode={setDefaultMode}
           onCollapse={() => setSidebarCollapsed(true)}
-          onJumpToMetrics={() => {
-            if (compact) setSidebarCollapsed(true);
-            setSelectedFile(null);
-            setRightPaneMode("inspector");
-            setInspectorOpen(true);
-            setInspectorTab("experiments");
-          }}
+          onOpenExtensions={handleOpenExtensions}
+          onOpenPlugin={handleOpenPlugin}
+          onToggleExtensionsCollapsed={handleToggleExtensionsCollapsed}
+          onTogglePluginSidebarPin={handleTogglePluginSidebarPin}
           onOpenSettings={() => setSettingsOpen(true)}
         />
         </div>
         </>
       )}
 
-      {/* Columns 2 & 3: Resizable Chat + Workspace Inspector */}
+      {/* Columns 2 & 3: Main View (Chat + Inspector / Extensions Hub / Plugin Page) */}
       <main className="flex-1 min-w-0 h-full">
-        <ResizablePanelGroup orientation="horizontal" className="h-full w-full">
-          <ResizablePanel minSize={compact ? "100%" : "420px"}>
-            <ChatPane
-              session={activeSession}
-              health={health}
-              providersState={providersState}
-              modelsLoading={modelsLoading}
-              isStreaming={Boolean(
-                activeSession?.messages.some(
-                  (m) => m.isStreaming || m.sendStatus === "retrying"
-                )
+        {mainView.kind === "extensions" ? (
+          <ExtensionsHubPage
+            state={extensionsState}
+            activeWorkspaceDir={activeWorkspaceDirForExtensions}
+            loading={extensionsLoading}
+            sidebarCollapsed={sidebarCollapsed}
+            onExpandSidebar={() => setSidebarCollapsed(false)}
+            onStateChange={handleExtensionsStateChange}
+            onRefresh={handleRefreshExtensions}
+            onOpenPlugin={handleOpenPlugin}
+            onBackToChat={() => setMainView({ kind: "chat" })}
+          />
+        ) : mainView.kind === "plugin" ? (
+          mainView.pluginId === "pilab-context" && contextPluginEnabled ? (
+            <div className="relative flex h-full min-w-0 flex-col bg-background">
+              {sidebarCollapsed && (
+                <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="size-7 text-muted-foreground hover:text-foreground"
+                    onClick={() => setSidebarCollapsed(false)}
+                    aria-label="展开侧边栏"
+                  >
+                    <PanelLeftOpen className="size-4" />
+                  </Button>
+                  <span className="text-xs text-muted-foreground">
+                    上下文洞察
+                  </span>
+                </div>
               )}
-              isUploading={pendingFiles.some(
-                (item) => item.status === "uploading"
-              )}
-              sidebarCollapsed={sidebarCollapsed}
-              inspectorOpen={inspectorOpen}
-              greetingSeed={newChatCounter}
-              pendingFiles={pendingFiles}
-              draft={draft}
-              onDraftChange={changeDraft}
-              creating={creating}
-              sessionError={sessionError}
-              onAddFiles={handleAddFiles}
-              onRemovePendingFile={handleRemovePendingFile}
-              onRetryPendingFile={retryPendingFile}
-              onSend={handleSend}
-              onRetryMessage={handleRetryMessage}
-              onStop={handleStop}
-              onSelectModel={handleSelectModel}
-              onRefreshModels={handleRefreshModels}
-              onExpandSidebar={() => setSidebarCollapsed(false)}
-              onToggleInspector={() => setInspectorOpen((v) => !v)}
-              onOpenGeneratedFile={handleOpenGeneratedFile}
-              onOpenSettings={() => setSettingsOpen(true)}
-              hasSwarm={activeHasSwarm}
-              swarmSummary={activeSwarmSummary}
-              swarmPaneActive={inspectorOpen && rightPaneMode === "swarm"}
-              onFocusSwarm={() => {
-                if (inspectorOpen && rightPaneMode === "swarm") {
-                  setInspectorOpen(false);
-                } else {
-                  setRightPaneMode("swarm");
-                  setInspectorOpen(true);
+              <div className="flex-1 min-h-0">
+                <ContextInsightsPage
+                  onOpenSessionContext={(sid) => {
+                    void handleOpenSessionContext(sid);
+                  }}
+                  onBackToChat={() => setMainView({ kind: "chat" })}
+                />
+              </div>
+            </div>
+          ) : (
+            <section className="flex h-full min-w-0 flex-col bg-background">
+              <header className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
+                <div className="flex items-center gap-2">
+                  {sidebarCollapsed && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-foreground"
+                      onClick={() => setSidebarCollapsed(false)}
+                      aria-label="展开侧边栏"
+                    >
+                      <PanelLeftOpen className="size-4" />
+                    </Button>
+                  )}
+                  <span className="text-sm font-semibold">
+                    {activePluginManifest?.name ?? mainView.pluginId}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => setMainView({ kind: "extensions" })}
+                  >
+                    管理扩展
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 gap-1 text-xs"
+                    onClick={() => setMainView({ kind: "chat" })}
+                  >
+                    <ArrowLeft className="size-3.5" />
+                    <span>返回对话</span>
+                  </Button>
+                </div>
+              </header>
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+                <PluginIconBadge
+                  icon={activePluginManifest?.icon ?? "blocks"}
+                  size="md"
+                />
+                <div className="space-y-1">
+                  <h2 className="text-base font-semibold">
+                    {activePluginManifest?.name ?? mainView.pluginId}
+                  </h2>
+                  <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+                    {activePluginManifest?.enabled === false
+                      ? "该插件当前处于禁用状态，可在「扩展插件」管理中心重新启用。"
+                      : activePluginManifest?.description ??
+                        "该本地扩展插件未注册自定义主页面视图。"}
+                  </p>
+                  {activePluginManifest?.sourcePath && (
+                    <p className="font-mono text-[11px] text-muted-foreground/80">
+                      {activePluginManifest.sourcePath}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </section>
+          )
+        ) : (
+          <ResizablePanelGroup orientation="horizontal" className="h-full w-full">
+            <ResizablePanel minSize={compact ? "100%" : "420px"}>
+              <ChatPane
+                session={activeSession}
+                health={health}
+                providersState={providersState}
+                modelsLoading={modelsLoading}
+                isStreaming={Boolean(
+                  activeSession?.messages.some(
+                    (m) => m.isStreaming || m.sendStatus === "retrying"
+                  )
+                )}
+                isUploading={pendingFiles.some(
+                  (item) => item.status === "uploading"
+                )}
+                sidebarCollapsed={sidebarCollapsed}
+                inspectorOpen={inspectorOpen}
+                greetingSeed={newChatCounter}
+                pendingFiles={pendingFiles}
+                draft={draft}
+                onDraftChange={changeDraft}
+                creating={creating}
+                sessionError={sessionError}
+                onAddFiles={handleAddFiles}
+                onRemovePendingFile={handleRemovePendingFile}
+                onRetryPendingFile={retryPendingFile}
+                onSend={handleSend}
+                onRetryMessage={handleRetryMessage}
+                onStop={handleStop}
+                onSelectModel={handleSelectModel}
+                onRefreshModels={handleRefreshModels}
+                onExpandSidebar={() => setSidebarCollapsed(false)}
+                onToggleInspector={() => setInspectorOpen((v) => !v)}
+                onOpenGeneratedFile={handleOpenGeneratedFile}
+                onOpenSettings={() => setSettingsOpen(true)}
+                hasSwarm={activeHasSwarm}
+                swarmSummary={activeSwarmSummary}
+                swarmPaneActive={
+                  inspectorOpen && effectiveRightPaneMode === "swarm"
                 }
-              }}
-            />
-          </ResizablePanel>
+                onFocusSwarm={() => {
+                  if (inspectorOpen && effectiveRightPaneMode === "swarm") {
+                    setInspectorOpen(false);
+                  } else {
+                    setRightPaneMode("swarm");
+                    setInspectorOpen(true);
+                  }
+                }}
+                contextEnabled={contextPluginEnabled}
+                contextPaneActive={
+                  inspectorOpen && effectiveRightPaneMode === "context"
+                }
+                contextRefreshNonce={contextRefreshNonce}
+                onFocusContext={() => {
+                  if (inspectorOpen && effectiveRightPaneMode === "context") {
+                    setInspectorOpen(false);
+                  } else {
+                    setRightPaneMode("context");
+                    setInspectorOpen(true);
+                  }
+                }}
+                onOpenContextModal={() => setContextQuickModalOpen(true)}
+              />
+            </ResizablePanel>
 
-          {inspectorOpen && !compact && (
-            <>
-              <ResizableHandle withHandle />
-              <ResizablePanel defaultSize="38%" minSize="360px">
-                {inspector}
-              </ResizablePanel>
-            </>
-          )}
-        </ResizablePanelGroup>
+            {inspectorOpen && !compact && (
+              <>
+                <ResizableHandle withHandle />
+                <ResizablePanel defaultSize="38%" minSize="360px">
+                  {inspector}
+                </ResizablePanel>
+              </>
+            )}
+          </ResizablePanelGroup>
+        )}
       </main>
 
-      {compact && inspectorOpen && (
+      {mainView.kind === "chat" && compact && inspectorOpen && (
         <Dialog open onOpenChange={setInspectorOpen}>
           <DialogContent className="inset-y-0 right-0 left-auto top-0 h-dvh w-full max-w-full translate-x-0 translate-y-0 grid-rows-[auto_minmax(0,1fr)] gap-0 rounded-none p-0 sm:max-w-lg">
             <DialogHeader className="px-4 py-3"><DialogTitle>实验工作区</DialogTitle></DialogHeader>
             {inspector}
           </DialogContent>
         </Dialog>
+      )}
+
+      {/* /context Quick Modal */}
+      {contextPluginEnabled && (
+        <ContextQuickModal
+          open={contextQuickModalOpen}
+          onOpenChange={setContextQuickModalOpen}
+          sessionId={
+            activeSession && !activeSession.localDraft ? activeSession.id : null
+          }
+          workspaceDir={activeContextWorkspaceDir}
+          isStreaming={Boolean(
+            activeSession?.messages.some(
+              (m) => m.isStreaming || m.sendStatus === "retrying"
+            )
+          )}
+          onOpenFullPanel={() => {
+            setContextQuickModalOpen(false);
+            setMainView({ kind: "chat" });
+            setRightPaneMode("context");
+            setInspectorOpen(true);
+          }}
+        />
       )}
 
       {/* Settings Modal */}

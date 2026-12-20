@@ -4,6 +4,9 @@ import {
   createAgentSessionFromServices,
   createAgentSessionRuntime,
   createAgentSessionServices,
+  createCodemodeExtension,
+  createMcpExtension,
+  createToolSearchExtension,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -11,6 +14,9 @@ import { loadConfig, validateSessionId, type PiLabConfig } from "../config.js";
 import { forwardEvent, type PiLabStreamEvent } from "../events.js";
 import { domainExtensions } from "../extensions/domain.js";
 import { profile } from "../metrics.js";
+import { createContextTelemetryExtension } from "../plugins/context/index.js";
+import { McpManager } from "../plugins/mcp-manager.js";
+import { PluginRegistry } from "../plugins/registry.js";
 import { createPiLabAuthExtension } from "../tui-auth-extension.js";
 import type { SwarmOrchestrator, SwarmRoleContext } from "../swarm/orchestrator.js";
 import type { Experiment } from "./experiment.js";
@@ -110,6 +116,50 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
         allowDynamicSwarm: !options.experiment,
       });
       enableSwarmFn = enableSwarm;
+      const sessionActiveTools = [...activeTools];
+      const pluginRegistry = new PluginRegistry(config.pilabHomeDir);
+      if (pluginRegistry.isPluginEnabled("pilab-context")) {
+        factories.push(createContextTelemetryExtension(context, emit));
+      }
+      // Keep ablation/experiment sessions strictly isolated from user MCP servers.
+      // Only load global MCP servers by default; project `.pi/mcp.json` requires explicit trust.
+      if (!options.experiment) {
+        const mcpManager = new McpManager(agentDir);
+        const projectMcpTrusted = pluginRegistry.isMcpProjectTrusted(cwd);
+        const mcpExposures = mcpManager.getEnabledExposures(cwd, {
+          trustProject: projectMcpTrusted,
+        });
+        if (mcpExposures.hasEnabled) {
+          if (mcpExposures.needsCodemode) {
+            factories.push(createCodemodeExtension());
+            sessionActiveTools.push("codemode");
+          }
+          if (mcpExposures.needsToolSearch) {
+            factories.push(createToolSearchExtension());
+            sessionActiveTools.push("tool_search");
+          }
+          factories.push(
+            createMcpExtension({
+              loadConfig: (extCtx) =>
+                mcpManager.loadConfig(extCtx.cwd, {
+                  trustProject: new PluginRegistry(config.pilabHomeDir).isMcpProjectTrusted(extCtx.cwd),
+                }),
+              logPath: path.join(agentDir, "mcp.log"),
+              updateConfig: (entry, patch) => {
+                mcpManager.updateConfigEntry(entry.override ?? entry.source, entry.name, patch, {
+                  override: entry.override !== undefined,
+                });
+              },
+            }),
+          );
+          sessionActiveTools.push(
+            "mcp__*",
+            "list_mcp_resources",
+            "list_mcp_resource_templates",
+            "read_mcp_resource",
+          );
+        }
+      }
       const settingsManager = SettingsManager.create(cwd, agentDir);
       if (interactive)
         factories.push(
@@ -139,7 +189,7 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
         services,
         sessionManager,
         sessionStartEvent,
-        tools: activeTools,
+        tools: sessionActiveTools,
         model: override?.model,
         thinkingLevel:
           options.configOverrides?.thinkingLevel ??

@@ -20,6 +20,74 @@ export const BACKEND_URL = (
   process.env.NEXT_PUBLIC_BACKEND_URL || "http://127.0.0.1:3001"
 ).replace(/\/+$/, "");
 
+let cachedLocalAuthToken: string | null = null;
+let inflightLocalTokenPromise: Promise<string | null> | null = null;
+
+export function resetLocalAuthTokenCache(): void {
+  cachedLocalAuthToken = null;
+}
+
+async function fetchLocalAuthToken(forceRefresh = false): Promise<string | null> {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  if (!forceRefresh && cachedLocalAuthToken) {
+    return cachedLocalAuthToken;
+  }
+  if (!forceRefresh && inflightLocalTokenPromise) {
+    return inflightLocalTokenPromise;
+  }
+  const req = fetch("/api/local-token", {
+    cache: "no-store",
+    credentials: "same-origin",
+  })
+    .then(async (resp) => {
+      if (!resp.ok) return null;
+      const data = (await resp.json().catch(() => null)) as { token?: unknown } | null;
+      const token = typeof data?.token === "string" && data.token.trim() ? data.token.trim() : null;
+      cachedLocalAuthToken = token;
+      return token;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (inflightLocalTokenPromise === req) {
+        inflightLocalTokenPromise = null;
+      }
+    });
+  inflightLocalTokenPromise = req;
+  return req;
+}
+
+/**
+ * Wrapper around `fetch` for authenticated PiLab backend `/api/*` endpoints
+ * (REST and SSE) that attaches the local session token obtained from same-origin
+ * `/api/local-token` and retries once on 401 if the backend restarted with a
+ * rotated token.
+ */
+export async function authorizedBackendFetch(
+  input: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const buildInit = (token: string | null): RequestInit => {
+    if (!token) return init;
+    const headers = new Headers(init.headers);
+    if (!headers.has("X-PiLab-Token")) {
+      headers.set("X-PiLab-Token", token);
+    }
+    return { ...init, headers };
+  };
+
+  const token = await fetchLocalAuthToken(false);
+  const first = await fetch(input, buildInit(token));
+  if (first.status === 401 && typeof window !== "undefined") {
+    const refreshed = await fetchLocalAuthToken(true);
+    if (refreshed && refreshed !== token) {
+      return fetch(input, buildInit(refreshed));
+    }
+  }
+  return first;
+}
+
 export async function fetchBackendHealth(): Promise<BackendHealth | null> {
   try {
     const resp = await fetch(`${BACKEND_URL}/api/health`, {
@@ -33,7 +101,7 @@ export async function fetchBackendHealth(): Promise<BackendHealth | null> {
 }
 
 export async function fetchProvidersState(): Promise<ProvidersStateResponse> {
-  const resp = await fetch(`${BACKEND_URL}/api/settings/providers`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/settings/providers`, {
     cache: "no-store",
   });
   if (!resp.ok) {
@@ -50,7 +118,7 @@ export async function saveProviderConfig(params: {
   apiProtocol?: string;
   setAsDefault?: boolean;
 }): Promise<ProvidersStateResponse> {
-  const resp = await fetch(`${BACKEND_URL}/api/settings/providers`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/settings/providers`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -72,7 +140,7 @@ export async function saveProviderConfig(params: {
 export async function removeProviderCredential(
   providerId: string
 ): Promise<ProvidersStateResponse> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/settings/providers/${encodeURIComponent(providerId)}`,
     { method: "DELETE" }
   );
@@ -93,7 +161,7 @@ export async function pickLocalDirectory(
   prompt?: string
 ): Promise<PickDirectoryResponse> {
   try {
-    const resp = await fetch(`${BACKEND_URL}/api/system/pick-directory`, {
+    const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/system/pick-directory`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(prompt ? { prompt } : {}),
@@ -126,7 +194,7 @@ export async function listSavedSessions(): Promise<{
   workspaceDir: string;
   hasSwarm?: boolean;
 }[]> {
-  const response = await fetch(BACKEND_URL + "/api/sessions?history=1", { cache: "no-store" });
+  const response = await authorizedBackendFetch(BACKEND_URL + "/api/sessions?history=1", { cache: "no-store" });
   if (!response.ok) throw new Error("无法加载历史会话");
   return (await response.json()).sessions;
 }
@@ -145,7 +213,7 @@ export async function createBackendSession(params: {
   activeTools: string[];
   activeSkills: string[];
 }> {
-  const resp = await fetch(`${BACKEND_URL}/api/sessions`, {
+  const resp = await authorizedBackendFetch(`${BACKEND_URL}/api/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(params),
@@ -213,7 +281,7 @@ export async function uploadSessionFile(
   if (options.workspaceDir) qs.set("workspaceDir", options.workspaceDir);
   if (options.conflict) qs.set("conflict", options.conflict);
 
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/upload?${qs.toString()}`,
     {
       method: "POST",
@@ -288,7 +356,7 @@ export async function fetchSessionState(
   if (workspaceDir) query.set("workspaceDir", workspaceDir);
   if (history) query.set("history", "1");
   const qs = "?" + query;
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/state${qs}`,
     { cache: "no-store" }
   );
@@ -311,7 +379,7 @@ export function getSessionFileUrl(
   const qs = workspaceDir
     ? `?workspaceDir=${encodeURIComponent(workspaceDir)}`
     : "";
-  return `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/files/${encodedPath}${qs}`;
+  return `/api/sessions/${encodeURIComponent(sessionId)}/files/${encodedPath}${qs}`;
 }
 
 export async function fetchSessionTextFile(
@@ -322,7 +390,7 @@ export async function fetchSessionTextFile(
   try {
     const resp = await fetch(
       getSessionFileUrl(sessionId, relativePath, workspaceDir),
-      { cache: "no-store" }
+      { cache: "no-store", credentials: "same-origin" }
     );
     if (!resp.ok) return null;
     return await resp.text();
@@ -332,7 +400,7 @@ export async function fetchSessionTextFile(
 }
 
 export async function deleteBackendSession(sessionId: string): Promise<void> {
-  const response = await fetch(`${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
+  const response = await authorizedBackendFetch(`${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
   });
   if (!response.ok) throw new Error(`删除会话失败 (${response.status})`);
@@ -365,6 +433,20 @@ export type PiLabSseEvent =
       artifacts: ArtifactRecord[];
     }
   | { type: "metrics"; metrics: RunMetricsSnapshot }
+  | {
+      type: "context_usage";
+      tokens: number | null;
+      contextWindow: number;
+      percent: number | null;
+    }
+  | {
+      type: "compaction_end";
+      reason: string;
+      tokensBefore: number;
+      tokensAfter?: number;
+      summary?: string;
+      aborted?: boolean;
+    }
   | { type: "swarm_activated"; snapshot: SwarmSnapshot }
   | { type: "done"; finalText: string; metrics: RunMetricsSnapshot }
   | { type: "error"; message: string };
@@ -422,7 +504,7 @@ export async function streamSessionChat(
   },
   onEvent: (event: PiLabSseEvent) => void
 ): Promise<void> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(params.sessionId)}/chat`,
     {
       method: "POST",
@@ -529,7 +611,7 @@ async function parseErrorMessage(resp: Response, fallback: string): Promise<stri
 export async function fetchSwarmState(
   sessionId: string
 ): Promise<{ active: boolean; snapshot: SwarmSnapshot | null }> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm`,
     { cache: "no-store" }
   );
@@ -549,7 +631,7 @@ export async function postSwarmBoardMessage(
   sessionId: string,
   params: { content: string; targetMember?: string }
 ): Promise<{ message: SwarmBoardMessage; awakened: string[] }> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/board`,
     {
       method: "POST",
@@ -571,7 +653,7 @@ export async function switchSwarmWorkerModel(
   workerName: string,
   params: { provider: string; model: string }
 ): Promise<{ member: SwarmMemberRecord }> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerName)}/model`,
     {
       method: "POST",
@@ -589,7 +671,7 @@ export async function abortSwarmWorker(
   sessionId: string,
   workerName: string
 ): Promise<{ aborted: boolean }> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerName)}/abort`,
     { method: "POST" }
   );
@@ -603,7 +685,7 @@ export async function killSwarmWorker(
   sessionId: string,
   workerName: string
 ): Promise<{ killed: boolean; member?: SwarmMemberRecord }> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerName)}`,
     { method: "DELETE" }
   );
@@ -619,7 +701,7 @@ export async function killSwarmWorker(
 export async function stopSwarm(
   sessionId: string
 ): Promise<{ stopped: boolean }> {
-  const resp = await fetch(
+  const resp = await authorizedBackendFetch(
     `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/stop`,
     { method: "POST" }
   );
@@ -673,7 +755,7 @@ export async function subscribeSwarmEvents(
     options?.onConnectionChange?.(attempt === 0 ? "connecting" : "reconnecting", null);
 
     try {
-      const resp = await fetch(
+      const resp = await authorizedBackendFetch(
         `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/events`,
         {
           method: "GET",
