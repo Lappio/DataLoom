@@ -36,14 +36,14 @@ import {
   buildSendMessagePayload,
   createPendingAttachments,
   EMPTY_FILE_ERROR_MESSAGE,
-  getDisplayAttachmentName,
   hasBlockingPendingAttachments,
-  isAttachmentUploadedForSession,
   isEmptyFileAttachment,
+  reconcilePendingAttachmentsAfterUpload,
   uploadPendingAttachmentsForSend,
   uploadSinglePendingAttachment,
   type PendingAttachment,
 } from "@/lib/pending-uploads";
+import { finalizeAssistantMessageOnStreamError } from "@/lib/stream-recovery";
 import type {
   ArtifactRecord,
   BackendHealth,
@@ -390,10 +390,6 @@ export function PiLabWorkspace() {
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
 
   useEffect(() => {
-    pendingFilesRef.current = pendingFiles;
-  }, [pendingFiles]);
-
-  useEffect(() => {
     sessionsRef.current = sessions;
   }, [sessions]);
 
@@ -691,11 +687,20 @@ export function PiLabWorkspace() {
     }
   }, []);
 
+  const applyPendingFilesUpdate = useCallback(
+    (updater: (prev: PendingAttachment[]) => PendingAttachment[]) => {
+      const next = updater(pendingFilesRef.current);
+      pendingFilesRef.current = next;
+      setPendingFiles(next);
+      return next;
+    },
+    []
+  );
+
   const resetPendingUploads = useCallback(() => {
     abortAllPendingUploads();
-    pendingFilesRef.current = [];
-    setPendingFiles([]);
-  }, [abortAllPendingUploads]);
+    applyPendingFilesUpdate(() => []);
+  }, [abortAllPendingUploads, applyPendingFilesUpdate]);
 
   const createNewSession = useCallback(
     async (explicitWorkspaceDir?: string) => {
@@ -754,38 +759,34 @@ export function PiLabWorkspace() {
 
   const updatePendingAttachment = useCallback(
     (id: string, updater: (prev: PendingAttachment) => PendingAttachment) => {
-      setPendingFiles((prev) => {
-        const next = prev.map((item) => (item.id === id ? updater(item) : item));
-        pendingFilesRef.current = next;
-        return next;
-      });
+      applyPendingFilesUpdate((prev) =>
+        prev.map((item) => (item.id === id ? updater(item) : item))
+      );
     },
-    []
+    [applyPendingFilesUpdate]
   );
 
-  const handleAddFiles = useCallback((files: File[]) => {
-    if (files.length === 0) return;
-    const additions = createPendingAttachments(files);
-    setPendingFiles((prev) => {
-      const next = [...prev, ...additions];
-      pendingFilesRef.current = next;
-      return next;
-    });
-  }, []);
+  const handleAddFiles = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+      const additions = createPendingAttachments(files);
+      applyPendingFilesUpdate((prev) => [...prev, ...additions]);
+    },
+    [applyPendingFilesUpdate]
+  );
 
-  const handleRemovePendingFile = useCallback((id: string) => {
-    uploadControllersRef.current.get(id)?.abort();
-    uploadControllersRef.current.delete(id);
-    if (sendUploadControllerRef.current?.fileIds.has(id)) {
-      sendUploadControllerRef.current.controller.abort();
-      sendUploadControllerRef.current = null;
-    }
-    setPendingFiles((prev) => {
-      const next = prev.filter((item) => item.id !== id);
-      pendingFilesRef.current = next;
-      return next;
-    });
-  }, []);
+  const handleRemovePendingFile = useCallback(
+    (id: string) => {
+      uploadControllersRef.current.get(id)?.abort();
+      uploadControllersRef.current.delete(id);
+      if (sendUploadControllerRef.current?.fileIds.has(id)) {
+        sendUploadControllerRef.current.controller.abort();
+        sendUploadControllerRef.current = null;
+      }
+      applyPendingFilesUpdate((prev) => prev.filter((item) => item.id !== id));
+    },
+    [applyPendingFilesUpdate]
+  );
 
   const ensureTargetSession = useCallback(
     async (titleHint?: string): Promise<SessionRecord | null> => {
@@ -1062,24 +1063,19 @@ export function PiLabWorkspace() {
       }
 
       // Re-verify against current pending list in case user removed or added attachments mid-upload.
-      const latestPending = pendingFilesRef.current;
-      const latestIds = new Set(latestPending.map((item) => item.id));
-      const snapshotIntact = filesSnapshot.every((item) =>
-        latestIds.has(item.id)
-      );
-      if (
-        !snapshotIntact ||
-        latestPending.length === 0 ||
-        latestPending.some(
-          (item) => !isAttachmentUploadedForSession(item, sid)
-        )
-      ) {
+      const reconciled = reconcilePendingAttachmentsAfterUpload({
+        snapshot: filesSnapshot,
+        latestPending: pendingFilesRef.current,
+        uploadedAttachments: uploadResult.uploadedAttachments,
+        sessionId: sid,
+      });
+      if (!reconciled.ok) {
         if (streams.current.get(sid) === controller) streams.current.delete(sid);
         return;
       }
 
-      uploadedNames = latestPending.map(getDisplayAttachmentName);
-      uploadedIds = latestPending.map((item) => item.id);
+      uploadedNames = reconciled.uploadedNames;
+      uploadedIds = reconciled.uploadedIds;
 
       if (!trimmed && uploadedNames.length === 0) {
         if (streams.current.get(sid) === controller) streams.current.delete(sid);
@@ -1094,11 +1090,9 @@ export function PiLabWorkspace() {
     setDraft("");
     if (uploadedIds.length > 0) {
       const uploadedIdSet = new Set(uploadedIds);
-      setPendingFiles((prev) => {
-        const next = prev.filter((item) => !uploadedIdSet.has(item.id));
-        pendingFilesRef.current = next;
-        return next;
-      });
+      applyPendingFilesUpdate((prev) =>
+        prev.filter((item) => !uploadedIdSet.has(item.id))
+      );
     }
 
     const { finalPrompt, userContent, attachments } = buildSendMessagePayload(
@@ -1137,6 +1131,7 @@ export function PiLabWorkspace() {
     }));
 
     const reasoningStartRef = { ts: 0 };
+    let receivedTerminal = false;
 
     try {
       const { provider, model } = selectedModelRef.current;
@@ -1290,7 +1285,13 @@ export function PiLabWorkspace() {
                 ),
               };
             });
-          } else if (ev.type === "metrics" || ev.type === "done") {
+          } else if (ev.type === "metrics") {
+            updateSession(sid, (prev) => ({
+              ...prev,
+              metrics: ev.metrics,
+            }));
+          } else if (ev.type === "done") {
+            receivedTerminal = true;
             updateSession(sid, (prev) => ({
               ...prev,
               metrics: ev.metrics,
@@ -1301,14 +1302,13 @@ export function PiLabWorkspace() {
                       isStreaming: false,
                       isReasoningStreaming: false,
                       content:
-                        ev.type === "done" && !m.content && ev.finalText
-                          ? ev.finalText
-                          : m.content,
+                        !m.content && ev.finalText ? ev.finalText : m.content,
                     }
                   : m
               ),
             }));
           } else if (ev.type === "error") {
+            receivedTerminal = true;
             updateSession(sid, (prev) => ({
               ...prev,
               messages: prev.messages.map((m) =>
@@ -1328,7 +1328,19 @@ export function PiLabWorkspace() {
         }
       );
 
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) {
+        if (!receivedTerminal) {
+          updateSession(sid, (prev) => ({
+            ...prev,
+            messages: prev.messages.map((m) =>
+              m.id === asstId
+                ? finalizeAssistantMessageOnStreamError(m, null, true)
+                : m
+            ),
+          }));
+        }
+        return;
+      }
       void refreshSessionWorkspaceState(
         sid,
         targetSession.workspaceDir.startsWith("workspace/")
@@ -1343,14 +1355,7 @@ export function PiLabWorkspace() {
         ...prev,
         messages: prev.messages.map((m) =>
           m.id === asstId
-            ? {
-                ...m,
-                isStreaming: false,
-                isReasoningStreaming: false,
-                content: isAbort
-                  ? `${m.content}\n\n_(已手动停止生成)_`
-                  : `无法连接 PiLab 后端服务（\`http://127.0.0.1:3001\`）。\n\n请先运行 \`npm --prefix backend run dev\` 启动后端 SSE 服务（Python 计算底座会在首次执行代码时自动懒加载）。\n\n> 错误详情：${err instanceof Error ? err.message : String(err)}`,
-              }
+            ? finalizeAssistantMessageOnStreamError(m, err, isAbort)
             : m
         ),
       }));
@@ -1359,6 +1364,7 @@ export function PiLabWorkspace() {
     }
   }, [
     activeSession,
+    applyPendingFilesUpdate,
     draft,
     ensureTargetSession,
     refreshSessionWorkspaceState,
@@ -1368,10 +1374,27 @@ export function PiLabWorkspace() {
 
   const handleStop = useCallback(() => {
     abortAllPendingUploads();
-    if (activeSession) {
-      streams.current.get(activeSession.id)?.abort();
+    if (!activeSession) return;
+    const ctrl = streams.current.get(activeSession.id);
+    if (ctrl) {
+      ctrl.abort();
+      return;
     }
-  }, [abortAllPendingUploads, activeSession]);
+    if (
+      activeSession.messages.some(
+        (m) => m.isStreaming || m.isReasoningStreaming
+      )
+    ) {
+      updateSession(activeSession.id, (prev) => ({
+        ...prev,
+        messages: prev.messages.map((m) =>
+          m.isStreaming || m.isReasoningStreaming
+            ? finalizeAssistantMessageOnStreamError(m, null, true)
+            : m
+        ),
+      }));
+    }
+  }, [abortAllPendingUploads, activeSession, updateSession]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">

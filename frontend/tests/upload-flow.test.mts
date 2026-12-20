@@ -57,6 +57,7 @@ const {
   hasBlockingPendingAttachments,
   isAttachmentUploadedForSession,
   isRetryableAttachmentError,
+  reconcilePendingAttachmentsAfterUpload,
   uploadPendingAttachmentsForSend,
   uploadSinglePendingAttachment,
 } = uploadsMod;
@@ -613,5 +614,79 @@ describe("pending upload orchestration (Bug 1 & Bug 2)", () => {
     assert.equal(items[0].conflictPolicy, undefined);
     assert.equal(items[0].uploadedSessionId, undefined);
     assert.equal(items[0].uploadedFilename, undefined);
+  });
+
+  it("7) sends on first click even when React defers the uploaded state flush", async () => {
+    const initial = createPendingAttachments([makeFile("sales.csv", "a,b\n1,2\n")]);
+    let committed = initial;
+    const queuedUpdates: Array<() => void> = [];
+
+    // Simulate React 18/19 deferred setState(prev => ...) where the "uploading" update
+    // flushes while awaiting the HTTP request, but the final "uploaded" update has not
+    // flushed yet when uploadPendingAttachmentsForSend resolves.
+    const deferredOnUpdate = (
+      id: string,
+      updater: (prev: PendingAttachment) => PendingAttachment
+    ) => {
+      queuedUpdates.push(() => {
+        committed = committed.map((item) =>
+          item.id === id ? updater(item) : item
+        );
+      });
+    };
+
+    const uploadResult = await uploadPendingAttachmentsForSend({
+      items: initial,
+      sessionId: "sess_first_click",
+      uploader: async () => {
+        // Flush only the "uploading" transition while network I/O is in flight
+        while (queuedUpdates.length > 0) {
+          queuedUpdates.shift()?.();
+        }
+        assert.equal(committed[0].status, "uploading");
+        return {
+          filename: "sales (1).csv",
+          resolution: "renamed",
+          size_bytes: 8,
+          workspaceDir: "/tmp/ws",
+        };
+      },
+      onUpdate: deferredOnUpdate,
+    });
+
+    assert.equal(uploadResult.ok, true);
+    // Final onUpdate is still queued, so committed state still reads "uploading"
+    assert.equal(committed[0].status, "uploading");
+    assert.equal(uploadResult.uploadedAttachments.length, 1);
+    assert.equal(uploadResult.uploadedAttachments[0].uploadedFilename, "sales (1).csv");
+
+    const reconciled = reconcilePendingAttachmentsAfterUpload({
+      snapshot: initial,
+      latestPending: committed,
+      uploadedAttachments: uploadResult.uploadedAttachments,
+      sessionId: "sess_first_click",
+    });
+    assert.equal(reconciled.ok, true);
+    assert.deepEqual(reconciled.uploadedNames, ["sales (1).csv"]);
+    assert.deepEqual(reconciled.uploadedIds, [initial[0].id]);
+
+    // Mid-upload removal still blocks sending
+    const removedResult = reconcilePendingAttachmentsAfterUpload({
+      snapshot: initial,
+      latestPending: [],
+      uploadedAttachments: uploadResult.uploadedAttachments,
+      sessionId: "sess_first_click",
+    });
+    assert.equal(removedResult.ok, false);
+
+    // Mid-upload addition of another pending file still blocks premature sending
+    const extraFile = createPendingAttachment(makeFile("extra.csv", "x\n1\n"));
+    const addedResult = reconcilePendingAttachmentsAfterUpload({
+      snapshot: initial,
+      latestPending: [...committed, extraFile],
+      uploadedAttachments: uploadResult.uploadedAttachments,
+      sessionId: "sess_first_click",
+    });
+    assert.equal(addedResult.ok, false);
   });
 });

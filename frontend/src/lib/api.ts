@@ -353,6 +353,13 @@ export type PiLabSseEvent =
   | { type: "done"; finalText: string; metrics: RunMetricsSnapshot }
   | { type: "error"; message: string };
 
+export class StreamInterruptedError extends Error {
+  constructor(message = "与后端的流式连接意外中断") {
+    super(message);
+    this.name = "StreamInterruptedError";
+  }
+}
+
 /**
  * Consumes PiLab backend's POST /api/sessions/:id/chat SSE stream using native fetch streams.
  */
@@ -397,27 +404,62 @@ export async function streamSessionChat(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let receivedTerminalEvent = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  const processBlock = (block: string) => {
+    const dataLines = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim());
+    if (dataLines.length === 0) return;
+    try {
+      const parsed = JSON.parse(dataLines.join("\n")) as PiLabSseEvent;
+      if (parsed.type === "done" || parsed.type === "error") {
+        receivedTerminalEvent = true;
+      }
+      onEvent(parsed);
+    } catch {
+      // Ignore partial / heartbeat chunks
+    }
+  };
 
-    const blocks = buffer.split("\n\n");
-    buffer = blocks.pop() ?? "";
-
-    for (const block of blocks) {
-      const dataLines = block
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trim());
-      if (dataLines.length === 0) continue;
+  try {
+    while (true) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
       try {
-        const parsed = JSON.parse(dataLines.join("\n")) as PiLabSseEvent;
-        onEvent(parsed);
-      } catch {
-        // Ignore partial / heartbeat chunks
+        chunk = await reader.read();
+      } catch (err) {
+        if (params.signal?.aborted) {
+          throw err;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new StreamInterruptedError(
+          detail ? `流式连接中断：${detail}` : "与后端的流式连接意外中断"
+        );
+      }
+
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? "";
+
+      for (const block of blocks) {
+        processBlock(block);
       }
     }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const block of buffer.split(/\r?\n\r?\n/)) {
+        processBlock(block);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!receivedTerminalEvent && !params.signal?.aborted) {
+    throw new StreamInterruptedError("流式连接在回复完成前意外中断");
   }
 }
