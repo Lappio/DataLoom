@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./frontend/public/dataloom-icon.png" alt="DataLoom" width="160" />
+<img src="./assets/banner.jpg" alt="DataLoom 项目横幅" width="100%" />
 
 # DataLoom 0.4.0
 
