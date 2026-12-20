@@ -8,6 +8,7 @@ import {
   type DataScienceAgentHandle,
   type PiLabStreamEvent,
   resolveModelAndRuntime,
+  type SwarmStreamEvent,
 } from "./agent.js";
 import { loadConfig, type PiLabConfig, resolveSafeWorkspacePath, validateSessionId } from "./config.js";
 import { PiLabApplication } from "./core/application.js";
@@ -15,6 +16,12 @@ import { pickLocalDirectory, type PickDirectoryResult } from "./core/directory-p
 import { stateDirectory } from "./core/session-context.js";
 import { saveUploadedFile, UploadError } from "./core/upload.js";
 import { WebSessions } from "./core/web-sessions.js";
+import { SwarmOrchestrator } from "./swarm/orchestrator.js";
+import {
+  hasPersistedSwarm,
+  readPersistedSwarmSummary,
+  SwarmStore,
+} from "./swarm/store.js";
 import { loadArtifacts } from "./tools/register_artifact.js";
 import { CURATED_PROVIDERS, saveProviderCredentialNative } from "./tui-auth-extension.js";
 
@@ -126,9 +133,118 @@ export function createBackendServer(
   const opening = new Map<string, Promise<ActiveSessionEntry>>();
   const closing = new Map<string, Promise<boolean>>();
   const sessions = new Map<string, ActiveSessionEntry>();
+  const swarms = new Map<string, SwarmOrchestrator>();
+  const pendingSwarmListeners = new Map<
+    string,
+    Set<{ send: (ev: SwarmStreamEvent) => void; onAttach: (unsub: () => void) => void }>
+  >();
+  const swarmSseClients = new Map<string, Set<ServerResponse>>();
   /** Remembers custom workspaceDir bindings per sessionId even before first prompt or after lookup. */
   const sessionWorkspaces = new Map<string, string>();
   let inFlightPickDirectory: Promise<PickDirectoryResult> | null = null;
+
+  function hasSessionSwarm(sessionId: string): boolean {
+    if (swarms.has(sessionId)) return true;
+    return hasPersistedSwarm(baseConfig.pilabHomeDir, sessionId);
+  }
+
+  function getSessionSwarmSummary(sessionId: string) {
+    const active = swarms.get(sessionId);
+    if (active) return active.getSummary();
+    return readPersistedSwarmSummary(baseConfig.pilabHomeDir, sessionId);
+  }
+
+  function bindCoordinatorToSwarm(
+    sessionId: string,
+    entry: ActiveSessionEntry,
+    orchestrator: SwarmOrchestrator,
+  ) {
+    entry.handle.enableSwarmRuntime?.(orchestrator);
+    orchestrator.bindCoordinator({
+      getModel: () => entry.handle.resolvedModel,
+      getKernelId: () => entry.handle.kernelId ?? sessionId,
+      getSessionFile: () => entry.handle.session?.sessionManager?.getSessionFile(),
+      setModel: (provider, model) => entry.handle.setModel(provider, model),
+      abort: () => entry.handle.abort(),
+      isBusy: () => entry.busy,
+      runAutonomousTurn: async (prompt, onEvent) => {
+        if (closing.has(sessionId) || sessions.get(sessionId) !== entry) {
+          throw new Error(`Session "${sessionId}" is no longer active.`);
+        }
+        entry.busy = true;
+        entry.listeners.add(onEvent);
+        try {
+          const result = await entry.handle.runPrompt(prompt);
+          history.save(sessionId, entry.handle);
+          return result;
+        } finally {
+          entry.listeners.delete(onEvent);
+          try {
+            await flushPendingModel(sessionId, entry);
+          } finally {
+            entry.busy = false;
+          }
+        }
+      },
+    });
+  }
+
+  function attachPendingSwarmListeners(sessionId: string, orchestrator: SwarmOrchestrator) {
+    const waiting = pendingSwarmListeners.get(sessionId);
+    if (!waiting || waiting.size === 0) return;
+    const snap = orchestrator.getSnapshot();
+    for (const item of waiting) {
+      item.send({ type: "swarm_snapshot", snapshot: snap });
+      item.onAttach(orchestrator.subscribe(item.send));
+    }
+    pendingSwarmListeners.delete(sessionId);
+  }
+
+  function getOrLoadSwarm(
+    sessionId: string,
+    options: { activate?: boolean; workspaceDir?: string; entry?: ActiveSessionEntry } = {},
+  ): SwarmOrchestrator | null {
+    let orchestrator = swarms.get(sessionId);
+    if (!orchestrator) {
+      if (!options.activate && !hasPersistedSwarm(baseConfig.pilabHomeDir, sessionId)) {
+        return null;
+      }
+      const workspaceDir =
+        options.entry?.handle.sessionWorkspace ??
+        resolveSessionDirs(sessionId, options.workspaceDir).sessionWorkspace;
+      orchestrator = new SwarmOrchestrator({
+        sessionId,
+        workspaceDir,
+        config: loadConfig(configOverrides),
+        application,
+      });
+      swarms.set(sessionId, orchestrator);
+    }
+
+    const activeEntry = options.entry ?? sessions.get(sessionId);
+    if (activeEntry) {
+      bindCoordinatorToSwarm(sessionId, activeEntry, orchestrator);
+    }
+    if (options.activate && !orchestrator.isActive) {
+      orchestrator.activate();
+    }
+    attachPendingSwarmListeners(sessionId, orchestrator);
+    return orchestrator;
+  }
+
+  function parseSwarmSlashPrompt(rawPrompt: string): { isSwarmCommand: boolean; cleanedPrompt: string } {
+    const match = rawPrompt.match(/^\/swarm(?:\s+([\s\S]*))?$/i);
+    if (!match) {
+      return { isSwarmCommand: false, cleanedPrompt: rawPrompt };
+    }
+    const rest = (match[1] ?? "").trim();
+    return {
+      isSwarmCommand: true,
+      cleanedPrompt:
+        rest ||
+        "Activate Swarm collaboration mode. Inspect the workspace, propose work groups via swarm(title/overview), and delegate tasks to specialized workers.",
+    };
+  }
 
   async function inspectGlobalModelState() {
     const cfg = loadConfig(configOverrides);
@@ -342,7 +458,24 @@ export function createBackendServer(
     // A failed open still reports its error to its caller. DELETE has no
     // handle to release in that case, but must still remove the saved record.
     const entry = sessions.get(id) ?? await opening.get(id)?.catch(() => undefined);
+    const swarm = swarms.get(id);
+    const hadSwarm = Boolean(swarm) || hasPersistedSwarm(baseConfig.pilabHomeDir, id);
     try {
+      const sseClients = swarmSseClients.get(id);
+      if (sseClients) {
+        for (const clientRes of sseClients) {
+          if (!clientRes.writableEnded) clientRes.end();
+        }
+        swarmSseClients.delete(id);
+      }
+      pendingSwarmListeners.delete(id);
+      if (swarm) {
+        swarms.delete(id);
+        await swarm.dispose();
+      }
+      if (hadSwarm) {
+        new SwarmStore(baseConfig.pilabHomeDir, id).deleteAll();
+      }
       if (entry) {
         try {
           if (entry.busy) await entry.handle.abort();
@@ -444,6 +577,9 @@ export function createBackendServer(
         }
         sessionWorkspaces.set(validId, handle.sessionWorkspace);
         sessions.set(validId, entry);
+        if (hasSessionSwarm(validId)) {
+          getOrLoadSwarm(validId, { entry });
+        }
       }
       return entry;
     }).finally(() => opening.delete(validId));
@@ -584,7 +720,11 @@ export function createBackendServer(
       // 5. List active sessions
       if (req.method === "GET" && pathname === "/api/sessions") {
         if (url.searchParams.has("history")) {
-          sendJson(res, 200, { sessions: history.list() });
+          const list = history.list().map((item) => ({
+            ...item,
+            hasSwarm: hasSessionSwarm(item.sessionId),
+          }));
+          sendJson(res, 200, { sessions: list });
           return;
         }
         const list = Array.from(sessions.entries()).map(([sessionId, entry]) => ({
@@ -595,6 +735,7 @@ export function createBackendServer(
           activeSkills: entry.handle.activeSkills,
           resolvedModel: entry.handle.resolvedModel,
           hasConfiguredAuth: entry.handle.hasConfiguredAuth,
+          hasSwarm: hasSessionSwarm(sessionId),
           busy: entry.busy,
         }));
         sendJson(res, 200, { sessions: list });
@@ -727,7 +868,7 @@ export function createBackendServer(
         return;
       }
 
-      // 8. SSE streaming chat endpoint (also accepts optional workspaceDir / provider / model)
+      // 8. SSE streaming chat endpoint (also accepts optional workspaceDir / provider / model / swarm)
       const chatMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/chat$/);
       if (req.method === "POST" && chatMatch) {
         const sessionId = validateSessionId(decodeURIComponent(chatMatch[1]));
@@ -740,12 +881,16 @@ export function createBackendServer(
           model?: string;
           enableCustomTools?: boolean;
           enableSkills?: boolean;
+          swarm?: boolean;
         }>(req);
-        const prompt = (body.prompt ?? body.message ?? "").trim();
-        if (!prompt) {
+        const rawPrompt = (body.prompt ?? body.message ?? "").trim();
+        if (!rawPrompt) {
           sendJson(res, 400, { error: "Missing 'prompt' or 'message' in request body." });
           return;
         }
+        const { isSwarmCommand, cleanedPrompt } = parseSwarmSlashPrompt(rawPrompt);
+        const wantsSwarm = Boolean(body.swarm) || isSwarmCommand;
+        const prompt = isSwarmCommand ? cleanedPrompt : rawPrompt;
 
         const cfg = loadConfig(configOverrides);
         const desired = await resolveDesiredChatModel(cfg, {
@@ -771,6 +916,11 @@ export function createBackendServer(
         let sseStarted = false;
         let disconnect: (() => void) | undefined;
         let sendSse: ((ev: PiLabStreamEvent) => void) | undefined;
+        let activeSwarm: SwarmOrchestrator | null = null;
+        let coordinatorArtifactTap: ((ev: PiLabStreamEvent) => void) | undefined;
+        let runMetrics:
+          | { totalToolCalls?: number; tokens?: { total?: number }; estimatedCostUsd?: number }
+          | undefined;
 
         try {
           const explicitTarget =
@@ -798,7 +948,7 @@ export function createBackendServer(
           }
 
           if (res.destroyed) return;
-          history.save(sessionId, entry.handle, prompt);
+          history.save(sessionId, entry.handle, rawPrompt);
           disconnect = () => { if (!res.writableEnded) void entry.handle.abort(); };
           res.once("close", disconnect);
           res.writeHead(200, {
@@ -813,8 +963,34 @@ export function createBackendServer(
             res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
           };
 
+          const existingSwarm = hasSessionSwarm(sessionId);
+          if (wantsSwarm || existingSwarm) {
+            const wasActive = swarms.get(sessionId)?.isActive ?? false;
+            activeSwarm = getOrLoadSwarm(sessionId, {
+              activate: true,
+              entry,
+            });
+            if (activeSwarm) {
+              const snap = activeSwarm.activate(
+                undefined,
+                wantsSwarm && !activeSwarm.getSnapshot().goal ? prompt : undefined,
+              );
+              if (wantsSwarm || !wasActive) {
+                sendSse({ type: "swarm_activated", snapshot: snap });
+              }
+              activeSwarm.onUserMessageStarted();
+              coordinatorArtifactTap = (ev: PiLabStreamEvent) => {
+                if (ev.type === "artifact_registered") {
+                  activeSwarm?.recordArtifact("coordinator", ev.artifact);
+                }
+              };
+              entry.listeners.add(coordinatorArtifactTap);
+            }
+          }
+
           entry.listeners.add(sendSse);
-          await entry.handle.runPrompt(prompt);
+          const result = await entry.handle.runPrompt(prompt);
+          runMetrics = result.metrics;
         } catch (err) {
           if (sseStarted && sendSse) {
             sendSse({
@@ -827,6 +1003,7 @@ export function createBackendServer(
         } finally {
           if (disconnect) res.off("close", disconnect);
           if (sendSse) entry.listeners.delete(sendSse);
+          if (coordinatorArtifactTap) entry.listeners.delete(coordinatorArtifactTap);
           if (sseStarted && !res.writableEnded) {
             res.end();
           }
@@ -834,18 +1011,229 @@ export function createBackendServer(
             await flushPendingModel(sessionId, entry);
           } finally {
             entry.busy = false;
+            if (activeSwarm) {
+              activeSwarm.onUserMessageFinished(runMetrics);
+            }
           }
         }
         return;
       }
 
-      // 9. Inspect session state (plan, artifacts, experiments, metrics)
+      // 8b. Swarm: inspect current Swarm snapshot
+      const swarmGetMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm$/);
+      if (req.method === "GET" && swarmGetMatch) {
+        const sessionId = validateSessionId(decodeURIComponent(swarmGetMatch[1]));
+        const swarm = getOrLoadSwarm(sessionId);
+        if (!swarm) {
+          sendJson(res, 200, { active: false, snapshot: null });
+          return;
+        }
+        sendJson(res, 200, {
+          active: swarm.isActive,
+          snapshot: swarm.getSnapshot(),
+        });
+        return;
+      }
+
+      // 8c. Swarm: persistent SSE stream with 20s heartbeat
+      const swarmEventsMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm\/events$/);
+      if (req.method === "GET" && swarmEventsMatch) {
+        const sessionId = validateSessionId(decodeURIComponent(swarmEventsMatch[1]));
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "Access-Control-Allow-Origin": "*",
+        });
+        res.flushHeaders?.();
+        res.write(": connected\n\n");
+
+        let clients = swarmSseClients.get(sessionId);
+        if (!clients) {
+          clients = new Set();
+          swarmSseClients.set(sessionId, clients);
+        }
+        clients.add(res);
+
+        const sendEvent = (ev: SwarmStreamEvent) => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+          }
+        };
+
+        let unsubscribe: (() => void) | undefined;
+        let pendingEntry:
+          | { send: (ev: SwarmStreamEvent) => void; onAttach: (unsub: () => void) => void }
+          | undefined;
+        const swarm = getOrLoadSwarm(sessionId);
+        if (swarm) {
+          sendEvent({ type: "swarm_snapshot", snapshot: swarm.getSnapshot() });
+          unsubscribe = swarm.subscribe(sendEvent);
+        } else {
+          let pending = pendingSwarmListeners.get(sessionId);
+          if (!pending) {
+            pending = new Set();
+            pendingSwarmListeners.set(sessionId, pending);
+          }
+          pendingEntry = {
+            send: sendEvent,
+            onAttach: (unsub) => {
+              unsubscribe = unsub;
+            },
+          };
+          pending.add(pendingEntry);
+        }
+
+        const heartbeat = setInterval(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(": heartbeat\n\n");
+          }
+        }, 20_000);
+        heartbeat.unref?.();
+
+        const cleanupSse = () => {
+          clearInterval(heartbeat);
+          unsubscribe?.();
+          if (pendingEntry) pendingSwarmListeners.get(sessionId)?.delete(pendingEntry);
+          const set = swarmSseClients.get(sessionId);
+          set?.delete(res);
+          if (set && set.size === 0) swarmSseClients.delete(sessionId);
+        };
+        req.once("close", cleanupSse);
+        res.once("close", cleanupSse);
+        return;
+      }
+
+      // 8d. Swarm: user posts to shared board (with optional targetMember)
+      const swarmBoardMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm\/board$/);
+      if (req.method === "POST" && swarmBoardMatch) {
+        const sessionId = validateSessionId(decodeURIComponent(swarmBoardMatch[1]));
+        assertNotClosing(sessionId);
+        const body = await readJsonBody<{ content?: string; targetMember?: string }>(req);
+        const rawContent = (body.content ?? "").trim();
+        if (!rawContent) {
+          sendJson(res, 400, { error: "Missing 'content' in request body." });
+          return;
+        }
+        const swarm = getOrLoadSwarm(sessionId);
+        if (!swarm) {
+          sendJson(res, 404, { error: `No active Swarm for session "${sessionId}".` });
+          return;
+        }
+        // Ensure coordinator session is loaded & bound so @coordinator or worker follow-up wakes work after restart.
+        if (!sessions.has(sessionId)) {
+          const entry = await getOrCreateSession(sessionId);
+          bindCoordinatorToSwarm(sessionId, entry, swarm);
+        }
+        const target = body.targetMember?.trim().replace(/^@/, "");
+        const effectiveContent =
+          target && !new RegExp(`@${target}\\b`, "i").test(rawContent)
+            ? `@${target} ${rawContent}`
+            : rawContent;
+        const result = swarm.postToBoard(
+          "user",
+          effectiveContent,
+          "message",
+          target ? [target] : undefined,
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 8e. Swarm: switch worker/member model (only when waiting/stopped)
+      const swarmWorkerModelMatch = pathname.match(
+        /^\/api\/sessions\/([^/]+)\/swarm\/workers\/([^/]+)\/model$/,
+      );
+      if (req.method === "POST" && swarmWorkerModelMatch) {
+        const sessionId = validateSessionId(decodeURIComponent(swarmWorkerModelMatch[1]));
+        const workerName = decodeURIComponent(swarmWorkerModelMatch[2]);
+        const body = await readJsonBody<{ provider?: string; model?: string }>(req);
+        if (!body.provider?.trim() || !body.model?.trim()) {
+          sendJson(res, 400, { error: "Missing 'provider' or 'model' in request body." });
+          return;
+        }
+        const swarm = getOrLoadSwarm(sessionId);
+        if (!swarm) {
+          sendJson(res, 404, { error: `No active Swarm for session "${sessionId}".` });
+          return;
+        }
+        try {
+          const member = await swarm.switchModel(
+            "user",
+            workerName,
+            body.provider.trim(),
+            body.model.trim(),
+          );
+          sendJson(res, 200, { member });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = msg.includes("not found") ? 404 : msg.includes("working") || msg.includes("killed") ? 409 : 400;
+          sendJson(res, status, { error: msg });
+        }
+        return;
+      }
+
+      // 8f. Swarm: abort a worker/member turn
+      const swarmWorkerAbortMatch = pathname.match(
+        /^\/api\/sessions\/([^/]+)\/swarm\/workers\/([^/]+)\/abort$/,
+      );
+      if (req.method === "POST" && swarmWorkerAbortMatch) {
+        const sessionId = validateSessionId(decodeURIComponent(swarmWorkerAbortMatch[1]));
+        const workerName = decodeURIComponent(swarmWorkerAbortMatch[2]);
+        const swarm = getOrLoadSwarm(sessionId);
+        if (!swarm) {
+          sendJson(res, 404, { error: `No active Swarm for session "${sessionId}".` });
+          return;
+        }
+        const aborted = await swarm.abortMember(workerName);
+        sendJson(res, 200, { aborted });
+        return;
+      }
+
+      // 8g. Swarm: permanently kill a worker and release its Jupyter kernel
+      const swarmWorkerDeleteMatch = pathname.match(
+        /^\/api\/sessions\/([^/]+)\/swarm\/workers\/([^/]+)$/,
+      );
+      if (req.method === "DELETE" && swarmWorkerDeleteMatch) {
+        const sessionId = validateSessionId(decodeURIComponent(swarmWorkerDeleteMatch[1]));
+        const workerName = decodeURIComponent(swarmWorkerDeleteMatch[2]);
+        const swarm = getOrLoadSwarm(sessionId);
+        if (!swarm) {
+          sendJson(res, 404, { error: `No active Swarm for session "${sessionId}".` });
+          return;
+        }
+        try {
+          const member = await swarm.killWorker("user", workerName);
+          sendJson(res, 200, { killed: true, member });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = msg.includes("not found") ? 404 : 400;
+          sendJson(res, status, { error: msg });
+        }
+        return;
+      }
+
+      // 8h. Swarm: stop all running workers & coordinator
+      const swarmStopMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/swarm\/stop$/);
+      if (req.method === "POST" && swarmStopMatch) {
+        const sessionId = validateSessionId(decodeURIComponent(swarmStopMatch[1]));
+        const swarm = getOrLoadSwarm(sessionId);
+        if (swarm) {
+          await swarm.stopAll();
+        }
+        sendJson(res, 200, { stopped: true });
+        return;
+      }
+
+      // 9. Inspect session state (plan, artifacts, experiments, metrics, swarm summary)
       const stateMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/state$/);
       if (req.method === "GET" && stateMatch) {
         const sessionId = validateSessionId(decodeURIComponent(stateMatch[1]));
         const queryWorkspace = url.searchParams.get("workspaceDir") ?? undefined;
         const { sessionWorkspace, metricsDir } = resolveSessionDirs(sessionId, queryWorkspace);
         const planDir = sessions.get(sessionId)?.handle.planDir ?? metricsDir;
+        const hasSwarm = hasSessionSwarm(sessionId);
+        const swarmSummary = hasSwarm ? getSessionSwarmSummary(sessionId) : null;
         sendJson(res, 200, {
           sessionId,
           workspaceDir: sessionWorkspace,
@@ -858,6 +1246,8 @@ export function createBackendServer(
           artifacts: loadArtifacts(sessionWorkspace),
           experiments: readJsonlIfExists(path.join(sessionWorkspace, "experiment_log.jsonl")),
           metrics: readJsonIfExists(path.join(metricsDir, "run_metrics.json")),
+          hasSwarm,
+          ...(swarmSummary ? { swarmSummary } : {}),
         });
         return;
       }
@@ -949,7 +1339,16 @@ export function createBackendServer(
   return {
     server,
     async shutdownAll() {
+      for (const clients of swarmSseClients.values()) {
+        for (const clientRes of clients) {
+          if (!clientRes.writableEnded) clientRes.end();
+        }
+      }
+      swarmSseClients.clear();
+      pendingSwarmListeners.clear();
       await Promise.allSettled([...opening.values(), ...closing.values()]);
+      await Promise.allSettled([...swarms.values()].map((swarm) => swarm.dispose()));
+      swarms.clear();
       for (const entry of sessions.values()) {
         await entry.handle.dispose();
       }

@@ -12,7 +12,11 @@ export const isolatedResources = {
   noSkills: true,
 };
 
-export function discoverSkills(config: PiLabConfig, builtinsOnly = false): Skill[] {
+export function discoverSkills(
+  config: PiLabConfig,
+  builtinsOnly = false,
+  options: { includeSwarmSkill?: boolean } = {},
+): Skill[] {
   if (!config.enableSkills) return [];
 
   const collected: Skill[] = [];
@@ -35,10 +39,15 @@ export function discoverSkills(config: PiLabConfig, builtinsOnly = false): Skill
   // 2. Optional user-installed skills in ~/.pilab/skills/
   if (!builtinsOnly) scanDir(path.join(config.pilabHomeDir, "skills"), "pilab-user");
 
-  if (config.enabledSkills.length === 0) {
-    return collected;
+  if (config.enabledSkills.length > 0) {
+    const whitelist = new Set(config.enabledSkills.map((s) => s.trim().toLowerCase()));
+    return collected.filter((skill) => whitelist.has(skill.name.toLowerCase()));
   }
 
-  const whitelist = new Set(config.enabledSkills.map((s) => s.trim().toLowerCase()));
-  return collected.filter((skill) => whitelist.has(skill.name.toLowerCase()));
+  // Keep the Swarm orchestration skill hidden from normal single-agent and ablation sessions.
+  if (!options.includeSwarmSkill) {
+    return collected.filter((skill) => skill.name.toLowerCase() !== "swarm");
+  }
+
+  return collected;
 }

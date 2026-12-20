@@ -2,9 +2,9 @@
 
 ![PiLab banner](./assets/banner.jpg)
 
-# PiLab 0.2.0
+# PiLab 0.3.0
 
-**自主数据科学智能体工作台 — 有状态 Jupyter Kernel · 即插即用技能规范 · 夜间/白天三栏工作台**
+**自主数据科学智能体工作台 — 多智能体 Swarm 协作 · 有状态 Jupyter Kernel · 即插即用技能规范 · 夜间/白天三栏工作台**
 
 [English](https://github.com/Lappio/PiLab) · **简体中文**
 
@@ -82,8 +82,8 @@ flowchart TB
 </p>
 
 - **左栏（会话与工作区）**：按项目分组管理历史会话、打开任意本地目录（`workspaceDir`）、四种新会话模式（Full、Tools Only、Skills Only、Bare）、夜间/白天一键切换，以及左下角齿轮 **Settings → Providers**（原生管理 **OpenCode Go** 与 **DeepSeek (API)**）。
-- **中栏（AI Elements 对话区）**：集成 **Vercel 官方 AI Elements**（`<Conversation />`、`<Reasoning />`、`<Tool />`、`<CodeBlock />`、`<MessageResponse />`），支持拖拽与点击上传 CSV/Excel。
-- **右栏（可拖拽 Resizable 检视区）**：5 大实时标签页 —— **分析报告**（带图 Markdown 渲染与导出）、**进度**（`plan.json` 进度条）、**图表产物**（双列画廊 + 大图灯箱预览）、**实验指标**（KPI 卡片 + `experiment_log.jsonl` 对比表）与 **文件**（本地目录浏览）。
+- **中栏（AI Elements 对话区）**：集成 **Vercel 官方 AI Elements**（`<Conversation />`、`<Reasoning />`、`<Tool />`、`<CodeBlock />`、`<MessageResponse />`），支持拖拽与点击上传 CSV/Excel，以及 `/swarm` 一键启动多智能体协作。
+- **右栏（可拖拽双模式工作区）**：支持在 **Swarm 协作**（Overview 任务分组与产物时间线、Roster 成员矩阵与单成员模型切换、Board 共享消息板 `@mention` 人工插话、Worker 独立 Jupyter Kernel 实时推理与代码透视）与 **产物检视**（5 大实时标签页 —— **分析报告**、**进度**、**图表产物**、**实验指标**、**文件**）之间一键切换。
 
 ---
 

@@ -12,7 +12,7 @@ export function stateDirectory(home: string, id: string) {
 
 /** A new context is built for each Pi session replacement, but not /reload. */
 export class SessionContext {
-  kernelId = randomUUID();
+  kernelId: string = randomUUID();
   readonly stateDir: string;
   readonly workspaceId: string;
   planDir: string;
@@ -29,7 +29,11 @@ export class SessionContext {
     readonly cwd: string,
     readonly metricsDir: string,
     readonly client: PythonRuntimeClient,
+    kernelIdOverride?: string,
   ) {
+    if (kernelIdOverride) {
+      this.kernelId = validateSessionId(kernelIdOverride);
+    }
     this.workspaceId = fs.realpathSync(cwd);
     this.stateDir = stateDirectory(config.pilabHomeDir, sessionId);
     this.planDir = this.stateDir;

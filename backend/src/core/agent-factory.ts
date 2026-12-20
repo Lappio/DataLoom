@@ -12,6 +12,7 @@ import { forwardEvent, type PiLabStreamEvent } from "../events.js";
 import { domainExtensions } from "../extensions/domain.js";
 import { profile } from "../metrics.js";
 import { createPiLabAuthExtension } from "../tui-auth-extension.js";
+import type { SwarmOrchestrator, SwarmRoleContext } from "../swarm/orchestrator.js";
 import type { Experiment } from "./experiment.js";
 import { PiLabApplication } from "./application.js";
 import { createNativeModelRuntime, resolveModelAndRuntime, type ModelResolutionSource } from "./model-service.js";
@@ -23,12 +24,15 @@ export interface SessionOptions {
   sessionId: string;
   workspaceDir?: string;
   metricsDir?: string;
+  kernelIdOverride?: string;
+  sessionHistoryDirOverride?: string;
   configOverrides?: Partial<PiLabConfig>;
   inMemorySession?: boolean;
   onEvent?: (event: PiLabStreamEvent) => void;
   datasetFilename?: string;
   application?: PiLabApplication;
   experiment?: Experiment;
+  swarmRole?: SwarmRoleContext;
 }
 
 async function openSession(cwd: string, dir: string, id: string, memory?: boolean) {
@@ -55,13 +59,19 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
     metricsDir: options.metricsDir,
     archiveMetricsInHome: interactive,
   });
-  const { agentDir, sessionHistoryDir, sessionWorkspace } = paths;
+  const { agentDir, sessionWorkspace } = paths;
+  const sessionHistoryDir = options.sessionHistoryDirOverride
+    ? path.resolve(options.sessionHistoryDirOverride)
+    : paths.sessionHistoryDir;
+  fs.mkdirSync(sessionHistoryDir, { recursive: true });
   const manager = await openSession(sessionWorkspace, sessionHistoryDir, id, options.inMemorySession);
   const emit = (event: PiLabStreamEvent) => options.onEvent?.(event);
   const explicit = config.provider || config.model || config.baseUrl;
   const override = explicit ? await resolveModelAndRuntime(config, agentDir) : undefined;
   const modelRuntime = override?.modelRuntime ?? (await createNativeModelRuntime(agentDir));
   let current!: SessionContext;
+  let enableSwarmFn: ((role: SwarmRoleContext) => void) | undefined;
+  let swarmRuntimeEnabled = Boolean(options.swarmRole);
   let source: ModelResolutionSource = "none";
 
   const runtime = await createAgentSessionRuntime(
@@ -72,7 +82,14 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
         : sessionManager === manager
           ? paths.metricsDir
           : path.join(config.pilabHomeDir, "metrics", sessionId);
-      const context = new SessionContext(config, sessionId, cwd, metricsDir, app.client);
+      const context = new SessionContext(
+        config,
+        sessionId,
+        cwd,
+        metricsDir,
+        app.client,
+        options.kernelIdOverride,
+      );
       const historyFile = sessionManager.getSessionFile();
       if (
         historyFile &&
@@ -80,8 +97,14 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
         fs.existsSync(historyFile)
       )
         importLegacyState(cwd, id, context.stateDir, config.workspaceRoot);
-      const skills = discoverSkills(config, Boolean(options.experiment));
-      const { activeTools, factories } = domainExtensions(context, skills, emit);
+      const skills = discoverSkills(config, Boolean(options.experiment), {
+        includeSwarmSkill: Boolean(options.swarmRole),
+      });
+      const { activeTools, factories, enableSwarm } = domainExtensions(context, skills, emit, {
+        swarmRole: options.swarmRole,
+        allowDynamicSwarm: !options.experiment,
+      });
+      enableSwarmFn = enableSwarm;
       const settingsManager = SettingsManager.create(cwd, agentDir);
       if (interactive)
         factories.push(
@@ -289,6 +312,20 @@ export async function createPiLabAgent(options: SessionOptions, interactive: boo
       emit({ type: "metrics", metrics });
       emit({ type: "done", finalText, metrics });
       return { finalText, metrics };
+    },
+    get swarmEnabled() {
+      return swarmRuntimeEnabled;
+    },
+    enableSwarmRuntime(orchestrator: SwarmOrchestrator) {
+      if (swarmRuntimeEnabled) return;
+      swarmRuntimeEnabled = true;
+      enableSwarmFn?.({
+        orchestrator,
+        memberName: "coordinator",
+        role: "coordinator",
+        parentName: null,
+        outputSubdir: "",
+      });
     },
     abort: () => runtime.session.abort(),
     cleanup,

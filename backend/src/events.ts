@@ -1,10 +1,14 @@
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { RunMetricsSnapshot } from "./metrics.js";
+import type { SwarmSnapshot, SwarmStreamEvent } from "./swarm/types.js";
 import type { ArtifactRecord } from "./tools/register_artifact.js";
 import type { PlanDocument } from "./tools/update_plan.js";
 
+export type { SwarmStreamEvent };
+
 export type PiLabStreamEvent =
   | { type: "session_ready"; sessionId: string; activeTools: string[]; activeSkills: string[]; mode: string }
+  | { type: "swarm_activated"; snapshot: SwarmSnapshot }
   | { type: "text_delta"; delta: string }
   | { type: "thinking_delta"; delta: string }
   | { type: "tool_start"; toolCallId: string; toolName: string; args: unknown }

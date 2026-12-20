@@ -8,6 +8,12 @@ import type {
   PlanDocument,
   ProvidersStateResponse,
   RunMetricsSnapshot,
+  SwarmBoardMessage,
+  SwarmMemberRecord,
+  SwarmSnapshot,
+  SwarmSummary,
+  SwarmTimelineItem,
+  SwarmWorkGroup,
 } from "./types";
 
 export const BACKEND_URL = (
@@ -113,7 +119,12 @@ export async function pickLocalDirectory(
 }
 
 export async function listSavedSessions(): Promise<{
-  sessionId: string; title?: string; updatedAt: string; mode: Profile; workspaceDir: string;
+  sessionId: string;
+  title?: string;
+  updatedAt: string;
+  mode: Profile;
+  workspaceDir: string;
+  hasSwarm?: boolean;
 }[]> {
   const response = await fetch(BACKEND_URL + "/api/sessions?history=1", { cache: "no-store" });
   if (!response.ok) throw new Error("无法加载历史会话");
@@ -269,6 +280,8 @@ export async function fetchSessionState(
   artifacts: ArtifactRecord[];
   experiments: ExperimentEntry[];
   metrics: RunMetricsSnapshot | null;
+  hasSwarm?: boolean;
+  swarmSummary?: SwarmSummary | null;
 }> {
   const query = new URLSearchParams();
   if (workspaceDir) query.set("workspaceDir", workspaceDir);
@@ -350,8 +363,38 @@ export type PiLabSseEvent =
       artifacts: ArtifactRecord[];
     }
   | { type: "metrics"; metrics: RunMetricsSnapshot }
+  | { type: "swarm_activated"; snapshot: SwarmSnapshot }
   | { type: "done"; finalText: string; metrics: RunMetricsSnapshot }
   | { type: "error"; message: string };
+
+export type SwarmSseEvent =
+  | { type: "swarm_snapshot"; snapshot: SwarmSnapshot }
+  | {
+      type: "swarm_updated";
+      title: string;
+      goal: string;
+      workGroups: SwarmWorkGroup[];
+      active: boolean;
+      pausedReason?: string | null;
+      updatedAt: string;
+    }
+  | { type: "swarm_member_status"; member: SwarmMemberRecord }
+  | { type: "swarm_board_message"; message: SwarmBoardMessage }
+  | { type: "swarm_timeline_item"; item: SwarmTimelineItem }
+  | {
+      type: "swarm_worker_event";
+      workerName: string;
+      turnId: string;
+      event: PiLabSseEvent;
+    }
+  | {
+      type: "swarm_coordinator_turn";
+      phase: "start" | "event" | "end";
+      messageId: string;
+      event?: PiLabSseEvent;
+      finalText?: string;
+      error?: string;
+    };
 
 export class StreamInterruptedError extends Error {
   constructor(message = "与后端的流式连接意外中断") {
@@ -372,6 +415,7 @@ export async function streamSessionChat(
     model?: string;
     enableCustomTools?: boolean;
     enableSkills?: boolean;
+    swarm?: boolean;
     signal?: AbortSignal;
   },
   onEvent: (event: PiLabSseEvent) => void
@@ -392,6 +436,7 @@ export async function streamSessionChat(
         ...(params.enableSkills !== undefined
           ? { enableSkills: params.enableSkills }
           : {}),
+        ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
       }),
       signal: params.signal,
     }
@@ -462,4 +507,243 @@ export async function streamSessionChat(
   if (!receivedTerminalEvent && !params.signal?.aborted) {
     throw new StreamInterruptedError("流式连接在回复完成前意外中断");
   }
+}
+
+
+async function parseErrorMessage(resp: Response, fallback: string): Promise<string> {
+  const errText = await resp.text().catch(() => "");
+  if (!errText) return `${fallback} (${resp.status})`;
+  try {
+    const parsed = JSON.parse(errText) as { error?: unknown };
+    if (typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error;
+    }
+  } catch {
+    // keep raw text
+  }
+  return errText;
+}
+
+export async function fetchSwarmState(
+  sessionId: string
+): Promise<{ active: boolean; snapshot: SwarmSnapshot | null }> {
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm`,
+    { cache: "no-store" }
+  );
+  if (resp.status === 404) {
+    return { active: false, snapshot: null };
+  }
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, "获取 Swarm 状态失败"));
+  }
+  return (await resp.json()) as {
+    active: boolean;
+    snapshot: SwarmSnapshot | null;
+  };
+}
+
+export async function postSwarmBoardMessage(
+  sessionId: string,
+  params: { content: string; targetMember?: string }
+): Promise<{ message: SwarmBoardMessage; awakened: string[] }> {
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/board`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, "发送消息板消息失败"));
+  }
+  return (await resp.json()) as {
+    message: SwarmBoardMessage;
+    awakened: string[];
+  };
+}
+
+export async function switchSwarmWorkerModel(
+  sessionId: string,
+  workerName: string,
+  params: { provider: string; model: string }
+): Promise<{ member: SwarmMemberRecord }> {
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerName)}/model`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, "切换成员模型失败"));
+  }
+  return (await resp.json()) as { member: SwarmMemberRecord };
+}
+
+export async function abortSwarmWorker(
+  sessionId: string,
+  workerName: string
+): Promise<{ aborted: boolean }> {
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerName)}/abort`,
+    { method: "POST" }
+  );
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, "中止成员任务失败"));
+  }
+  return (await resp.json()) as { aborted: boolean };
+}
+
+export async function killSwarmWorker(
+  sessionId: string,
+  workerName: string
+): Promise<{ killed: boolean; member?: SwarmMemberRecord }> {
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/workers/${encodeURIComponent(workerName)}`,
+    { method: "DELETE" }
+  );
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, "终止成员失败"));
+  }
+  return (await resp.json()) as {
+    killed: boolean;
+    member?: SwarmMemberRecord;
+  };
+}
+
+export async function stopSwarm(
+  sessionId: string
+): Promise<{ stopped: boolean }> {
+  const resp = await fetch(
+    `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/stop`,
+    { method: "POST" }
+  );
+  if (!resp.ok) {
+    throw new Error(await parseErrorMessage(resp, "停止 Swarm 失败"));
+  }
+  return (await resp.json()) as { stopped: boolean };
+}
+
+export type SwarmConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected";
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Subscribes to PiLab backend's persistent GET /api/sessions/:id/swarm/events SSE stream
+ * with automatic exponential-backoff reconnect until aborted.
+ */
+export async function subscribeSwarmEvents(
+  sessionId: string,
+  onEvent: (event: SwarmSseEvent) => void,
+  signal?: AbortSignal,
+  options?: {
+    onConnectionChange?: (state: SwarmConnectionState, error?: string | null) => void;
+    baseRetryMs?: number;
+    maxRetryMs?: number;
+  }
+): Promise<void> {
+  const baseRetryMs = options?.baseRetryMs ?? 1000;
+  const maxRetryMs = options?.maxRetryMs ?? 10_000;
+  let attempt = 0;
+
+  while (!signal?.aborted) {
+    options?.onConnectionChange?.(attempt === 0 ? "connecting" : "reconnecting", null);
+
+    try {
+      const resp = await fetch(
+        `${BACKEND_URL}/api/sessions/${encodeURIComponent(sessionId)}/swarm/events`,
+        {
+          method: "GET",
+          headers: { Accept: "text/event-stream" },
+          cache: "no-store",
+          signal,
+        }
+      );
+
+      if (resp.status === 404) {
+        // Swarm not yet active or session removed; wait briefly before retrying
+        options?.onConnectionChange?.("reconnecting", null);
+      } else if (!resp.ok || !resp.body) {
+        const msg = await parseErrorMessage(resp, "Swarm 事件流连接失败");
+        options?.onConnectionChange?.("reconnecting", msg);
+      } else {
+        attempt = 0;
+        options?.onConnectionChange?.("connected", null);
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+
+        const processBlock = (block: string) => {
+          const dataLines = block
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trim());
+          if (dataLines.length === 0) return;
+          try {
+            const parsed = JSON.parse(dataLines.join("\n")) as SwarmSseEvent;
+            if (parsed && typeof parsed.type === "string") {
+              onEvent(parsed);
+            }
+          } catch {
+            // Ignore partial / heartbeat chunks
+          }
+        };
+
+        try {
+          while (!signal?.aborted) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            buffer += decoder.decode(chunk.value, { stream: true });
+            const blocks = buffer.split(/\r?\n\r?\n/);
+            buffer = blocks.pop() ?? "";
+            for (const block of blocks) {
+              processBlock(block);
+            }
+          }
+
+          buffer += decoder.decode();
+          if (buffer.trim() && !signal?.aborted) {
+            for (const block of buffer.split(/\r?\n\r?\n/)) {
+              processBlock(block);
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) break;
+      const msg = err instanceof Error ? err.message : String(err);
+      options?.onConnectionChange?.("reconnecting", msg);
+    }
+
+    if (signal?.aborted) break;
+    attempt += 1;
+    const delay = Math.min(maxRetryMs, baseRetryMs * 2 ** Math.min(attempt - 1, 4));
+    await sleepAbortable(delay, signal);
+  }
+
+  options?.onConnectionChange?.("disconnected", null);
 }

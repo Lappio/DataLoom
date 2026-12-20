@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen } from "lucide-react";
+import { FolderOpen, Layers, Network } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -30,6 +30,7 @@ import {
   saveProviderConfig,
   streamSessionChat,
   uploadSessionFile,
+  type SwarmSseEvent,
   type UploadConflictPolicy,
 } from "@/lib/api";
 import {
@@ -45,6 +46,11 @@ import {
   type PendingAttachment,
 } from "@/lib/pending-uploads";
 import { finalizeAssistantMessageOnStreamError } from "@/lib/stream-recovery";
+import {
+  applyCoordinatorTurnToMessages,
+  deriveSwarmSummary,
+} from "@/lib/swarm-reducer";
+import { useSwarm } from "@/lib/use-swarm";
 import type {
   ArtifactRecord,
   BackendHealth,
@@ -54,11 +60,16 @@ import type {
   Profile,
   ProvidersStateResponse,
   SessionRecord,
+  SwarmSummary,
 } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { ChatPane } from "./chat-pane";
 import { InspectorPane, type InspectorTab } from "./inspector-pane";
 import { SessionSidebar } from "./session-sidebar";
 import { SettingsDialog } from "./settings-dialog";
+import { SwarmPane, type SwarmSubView } from "./swarm/swarm-pane";
+
+type RightPaneMode = "swarm" | "inspector";
 
 function basenameFromPath(dirPath: string): string {
   const cleaned = dirPath.replace(/[\\/]+$/, "");
@@ -366,7 +377,12 @@ export function PiLabWorkspace() {
   const [defaultMode, setDefaultMode] = useState<Profile>("full");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [rightPaneMode, setRightPaneMode] = useState<RightPaneMode>("inspector");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("report");
+  const [swarmSubView, setSwarmSubView] = useState<SwarmSubView>("overview");
+  const [selectedSwarmWorker, setSelectedSwarmWorker] = useState<string | null>(
+    null
+  );
   const [selectedFile, setSelectedFile] = useState<GeneratedFileRecord | null>(null);
   const [pickingProject, setPickingProject] = useState(false);
   const [newChatCounter, setNewChatCounter] = useState(0);
@@ -385,6 +401,7 @@ export function PiLabWorkspace() {
     fileIds: Set<string>;
   } | null>(null);
   const streams = useRef(new Map<string, AbortController>());
+  const coordinatorReasoningStartRef = useRef(new Map<string, number>());
   const creatingSessionRef = useRef(false);
   const pickingProjectRef = useRef(false);
   const sessionsRef = useRef<SessionRecord[]>(sessions);
@@ -461,6 +478,7 @@ export function PiLabWorkspace() {
           }),
           messages: [], plan: null, artifacts: [], experiments: [], metrics: null,
           reportMarkdown: null, agentFiles: [],
+          hasSwarm: Boolean(item.hasSwarm),
         })),
         ...prev,
       ]);
@@ -668,6 +686,12 @@ export function PiLabWorkspace() {
             metrics: state.metrics ?? prev.metrics,
             reportMarkdown: reportText ?? prev.reportMarkdown,
             agentFiles: mergedAgentFiles,
+            hasSwarm:
+              state.hasSwarm !== undefined ? state.hasSwarm : prev.hasSwarm,
+            swarmSummary:
+              state.swarmSummary !== undefined
+                ? state.swarmSummary
+                : prev.swarmSummary,
           };
         });
       } catch {
@@ -676,6 +700,134 @@ export function PiLabWorkspace() {
     },
     [updateSession]
   );
+
+  const handleCoordinatorSwarmTurn = useCallback(
+    (
+      sid: string,
+      ev: Extract<SwarmSseEvent, { type: "swarm_coordinator_turn" }>
+    ) => {
+      updateSession(sid, (prev) => {
+        let nextMessages = applyCoordinatorTurnToMessages(
+          prev.messages,
+          ev,
+          coordinatorReasoningStartRef.current
+        );
+        let nextPlan = prev.plan;
+        let nextArtifacts = prev.artifacts;
+        let nextAgentFiles = prev.agentFiles;
+
+        if (ev.phase === "event" && ev.event) {
+          if (ev.event.type === "plan_update") {
+            nextPlan = ev.event.plan;
+          } else if (ev.event.type === "tool_end" && !ev.event.isError) {
+            const toolEndEvent = ev.event;
+            const targetMsg = nextMessages.find((m) => m.id === ev.messageId);
+            const matchedToolCall = targetMsg?.toolCalls?.find(
+              (tc) => tc.id === toolEndEvent.toolCallId
+            );
+            const extracted = extractGeneratedFilesFromToolCall(
+              toolEndEvent.toolName,
+              matchedToolCall?.args,
+              toolEndEvent.details,
+              prev.workspaceDir
+            );
+            if (extracted.length > 0) {
+              nextAgentFiles = mergeGeneratedFiles(nextAgentFiles, extracted);
+              nextMessages = nextMessages.map((m) =>
+                m.id === ev.messageId
+                  ? {
+                      ...m,
+                      generatedFiles: mergeGeneratedFiles(
+                        m.generatedFiles ?? [],
+                        extracted
+                      ),
+                    }
+                  : m
+              );
+            }
+          } else if (ev.event.type === "artifact_registered") {
+            const prevPaths = new Set(
+              prev.artifacts.map((a) => normalizeRelativePath(a.path))
+            );
+            const allGen = ev.event.artifacts.map(artifactToGeneratedFile);
+            const singleGen = artifactToGeneratedFile(ev.event.artifact);
+            const diffGen = allGen.filter((f) => !prevPaths.has(f.path));
+            const turnGen = mergeGeneratedFiles([singleGen], diffGen);
+            nextArtifacts = ev.event.artifacts;
+            nextAgentFiles = mergeGeneratedFiles(nextAgentFiles, allGen);
+            nextMessages = nextMessages.map((m) =>
+              m.id === ev.messageId
+                ? {
+                    ...m,
+                    generatedFiles: mergeGeneratedFiles(
+                      m.generatedFiles ?? [],
+                      turnGen
+                    ),
+                  }
+                : m
+            );
+          }
+        }
+
+        return {
+          ...prev,
+          updatedAt: nowTimeStr(),
+          messages: nextMessages,
+          plan: nextPlan,
+          artifacts: nextArtifacts,
+          agentFiles: nextAgentFiles,
+        };
+      });
+    },
+    [updateSession]
+  );
+
+  const handleSwarmSummaryChange = useCallback(
+    (sid: string, summary: SwarmSummary | null) => {
+      updateSession(sid, (prev) => ({
+        ...prev,
+        hasSwarm: true,
+        swarmSummary: summary,
+      }));
+    },
+    [updateSession]
+  );
+
+  const handleSwarmWorkspaceRefresh = useCallback(
+    (sid: string) => {
+      const target = sessionsRef.current.find((s) => s.id === sid);
+      const effectiveWs =
+        target && !target.workspaceDir.startsWith("workspace/")
+          ? target.workspaceDir
+          : undefined;
+      void refreshSessionWorkspaceState(sid, effectiveWs, false);
+    },
+    [refreshSessionWorkspaceState]
+  );
+
+  const swarm = useSwarm({
+    sessionId: activeSession?.id ?? null,
+    enabled: Boolean(activeSession?.hasSwarm),
+    isBoardVisible:
+      inspectorOpen &&
+      rightPaneMode === "swarm" &&
+      swarmSubView === "board",
+    onCoordinatorTurn: handleCoordinatorSwarmTurn,
+    onWorkspaceArtifactsChanged: handleSwarmWorkspaceRefresh,
+    onSwarmSummaryChange: handleSwarmSummaryChange,
+  });
+
+  const activeHasSwarm = Boolean(
+    activeSession &&
+      (activeSession.hasSwarm ||
+        (swarm.snapshot && swarm.snapshot.sessionId === activeSession.id))
+  );
+  const activeSwarmSummary =
+    (swarm.snapshot && swarm.snapshot.sessionId === activeSession?.id
+      ? swarm.summary
+      : null) ??
+    activeSession?.swarmSummary ??
+    null;
 
   const abortAllPendingUploads = useCallback(() => {
     for (const ctrl of uploadControllersRef.current.values()) {
@@ -753,6 +905,9 @@ export function PiLabWorkspace() {
       activeSessionIdRef.current = id;
       setActiveSessionId(id);
       setSelectedFile(null);
+      setSelectedSwarmWorker(null);
+      setSwarmSubView("overview");
+      setRightPaneMode("inspector");
       setInspectorOpen(false);
     },
     [defaultMode, resetPendingUploads]
@@ -851,6 +1006,9 @@ export function PiLabWorkspace() {
     setActiveSessionId(null);
     activeSessionIdRef.current = null;
     setSelectedFile(null);
+    setSelectedSwarmWorker(null);
+    setSwarmSubView("overview");
+    setRightPaneMode("inspector");
     setDraft("");
     setInspectorOpen(false);
     setNewChatCounter((c) => c + 1);
@@ -887,6 +1045,7 @@ export function PiLabWorkspace() {
   const handleOpenGeneratedFile = useCallback((file: GeneratedFileRecord) => {
     setSelectedFile(file);
     setInspectorTab("files");
+    setRightPaneMode("inspector");
     setInspectorOpen(true);
   }, []);
 
@@ -920,6 +1079,9 @@ export function PiLabWorkspace() {
         setActiveSessionId(nextActive);
         activeSessionIdRef.current = nextActive;
         setSelectedFile(null);
+        setSelectedSwarmWorker(null);
+        setSwarmSubView("overview");
+        setRightPaneMode("inspector");
         setInspectorOpen(false);
       }
     },
@@ -1103,6 +1265,14 @@ export function PiLabWorkspace() {
       uploadedNames
     );
 
+    const isSwarmCommand = /^\/swarm(?:\s|$)/i.test(trimmed);
+    if (isSwarmCommand) {
+      updateSession(sid, (prev) => ({ ...prev, hasSwarm: true }));
+      setRightPaneMode("swarm");
+      setSwarmSubView("overview");
+      setInspectorOpen(true);
+    }
+
     const userMsg: ChatMessage = {
       id: `u_${Date.now()}`,
       role: "user",
@@ -1147,10 +1317,22 @@ export function PiLabWorkspace() {
             : targetSession.workspaceDir,
           ...(provider && model ? { provider, model } : {}),
           ...capabilities(targetSession.mode),
+          ...(isSwarmCommand ? { swarm: true } : {}),
           signal: controller.signal,
         },
         (ev) => {
-          if (ev.type === "thinking_delta") {
+          if (ev.type === "swarm_activated") {
+            swarm.hydrateFromActivated(ev.snapshot);
+            updateSession(sid, (prev) => ({
+              ...prev,
+              hasSwarm: true,
+              swarmSummary: deriveSwarmSummary(ev.snapshot),
+            }));
+            if (activeSessionIdRef.current === sid) {
+              setRightPaneMode("swarm");
+              setInspectorOpen(true);
+            }
+          } else if (ev.type === "thinking_delta") {
             if (!reasoningStartRef.ts) reasoningStartRef.ts = Date.now();
             updateSession(sid, (prev) => ({
               ...prev,
@@ -1371,6 +1553,7 @@ export function PiLabWorkspace() {
     draft,
     ensureTargetSession,
     refreshSessionWorkspaceState,
+    swarm,
     updatePendingAttachment,
     updateSession,
   ]);
@@ -1416,8 +1599,16 @@ export function PiLabWorkspace() {
             activeSessionIdRef.current = id;
             setActiveSessionId(id);
             setSelectedFile(null);
-            setInspectorOpen(false);
+            setSelectedSwarmWorker(null);
+            setSwarmSubView("overview");
             const found = sessions.find((s) => s.id === id);
+            if (found?.hasSwarm) {
+              setRightPaneMode("swarm");
+              setInspectorOpen(true);
+            } else {
+              setRightPaneMode("inspector");
+              setInspectorOpen(false);
+            }
             if (found) {
               refreshSessionWorkspaceState(
                 found.id,
@@ -1437,6 +1628,7 @@ export function PiLabWorkspace() {
           onCollapse={() => setSidebarCollapsed(true)}
           onJumpToMetrics={() => {
             setSelectedFile(null);
+            setRightPaneMode("inspector");
             setInspectorOpen(true);
             setInspectorTab("experiments");
           }}
@@ -1478,6 +1670,17 @@ export function PiLabWorkspace() {
               pickingProject={pickingProject}
               onOpenGeneratedFile={handleOpenGeneratedFile}
               onOpenSettings={() => setSettingsOpen(true)}
+              hasSwarm={activeHasSwarm}
+              swarmSummary={activeSwarmSummary}
+              swarmPaneActive={inspectorOpen && rightPaneMode === "swarm"}
+              onFocusSwarm={() => {
+                if (inspectorOpen && rightPaneMode === "swarm") {
+                  setInspectorOpen(false);
+                } else {
+                  setRightPaneMode("swarm");
+                  setInspectorOpen(true);
+                }
+              }}
             />
           </ResizablePanel>
 
@@ -1485,24 +1688,120 @@ export function PiLabWorkspace() {
             <>
               <ResizableHandle withHandle />
               <ResizablePanel defaultSize={50} minSize={28}>
-                <InspectorPane
-                  session={inspectorSession}
-                  activeTab={inspectorTab}
-                  onTabChange={handleInspectorTabChange}
-                  selectedFile={selectedFile}
-                  onSelectFile={handleOpenGeneratedFile}
-                  onClearSelectedFile={handleClearSelectedFile}
-                  onRefresh={() => {
-                    if (activeSession) {
-                      refreshSessionWorkspaceState(
-                        activeSession.id,
-                        activeSession.workspaceDir.startsWith("workspace/")
-                          ? undefined
-                          : activeSession.workspaceDir
-                      );
-                    }
-                  }}
-                />
+                <div className="flex h-full min-w-0 flex-col bg-background">
+                  {activeHasSwarm && (
+                    <div
+                      data-testid="right-pane-mode-switch"
+                      className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/30 px-3"
+                    >
+                      <div className="inline-flex items-center rounded-lg border border-border/80 bg-secondary/70 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setRightPaneMode("swarm")}
+                          className={cn(
+                            "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
+                            rightPaneMode === "swarm"
+                              ? "bg-background text-foreground shadow-xs"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <Network className="size-3.5 text-brand" />
+                          <span>Swarm 协作</span>
+                          {activeSwarmSummary &&
+                            activeSwarmSummary.workingCount > 0 && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+                                <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                                {activeSwarmSummary.workingCount}
+                              </span>
+                            )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRightPaneMode("inspector")}
+                          className={cn(
+                            "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors cursor-pointer",
+                            rightPaneMode === "inspector"
+                              ? "bg-background text-foreground shadow-xs"
+                              : "text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <Layers className="size-3.5" />
+                          <span>产物检视</span>
+                          {inspectorSession.artifacts.length > 0 && (
+                            <span className="font-mono text-[10px] text-muted-foreground">
+                              {inspectorSession.artifacts.length}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+
+                      {rightPaneMode === "inspector" &&
+                        swarm.unreadBoardCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRightPaneMode("swarm");
+                              setSwarmSubView("board");
+                            }}
+                            className="inline-flex items-center gap-1 rounded-full border border-brand/40 bg-brand/10 px-2 py-0.5 text-[10px] font-medium text-brand hover:bg-brand/15 cursor-pointer"
+                          >
+                            <span>{swarm.unreadBoardCount} 条新消息</span>
+                          </button>
+                        )}
+                    </div>
+                  )}
+
+                  {activeHasSwarm && rightPaneMode === "swarm" ? (
+                    <SwarmPane
+                      sessionId={activeSession?.id ?? ""}
+                      workspaceDir={activeSession?.workspaceDir}
+                      snapshot={
+                        swarm.snapshot &&
+                        swarm.snapshot.sessionId === activeSession?.id
+                          ? swarm.snapshot
+                          : null
+                      }
+                      workers={swarm.workers}
+                      coordinatorChatMessages={activeSession?.messages ?? []}
+                      unreadBoardCount={swarm.unreadBoardCount}
+                      connectionState={swarm.connectionState}
+                      isLoading={swarm.isLoading}
+                      providersState={providersState}
+                      subView={swarmSubView}
+                      onSubViewChange={setSwarmSubView}
+                      selectedWorkerName={selectedSwarmWorker}
+                      onSelectWorker={setSelectedSwarmWorker}
+                      onRefresh={swarm.refreshSwarm}
+                      onSendBoardMessage={swarm.sendBoardMessage}
+                      onSwitchWorkerModel={swarm.switchWorkerModel}
+                      onAbortWorker={swarm.abortWorker}
+                      onKillWorker={swarm.killWorker}
+                      onStopAll={swarm.stopAll}
+                      onOpenFile={handleOpenGeneratedFile}
+                    />
+                  ) : (
+                    <div className="flex-1 min-h-0">
+                      <InspectorPane
+                        session={inspectorSession}
+                        activeTab={inspectorTab}
+                        onTabChange={handleInspectorTabChange}
+                        selectedFile={selectedFile}
+                        onSelectFile={handleOpenGeneratedFile}
+                        onClearSelectedFile={handleClearSelectedFile}
+                        onRefresh={() => {
+                          if (activeSession) {
+                            refreshSessionWorkspaceState(
+                              activeSession.id,
+                              activeSession.workspaceDir.startsWith("workspace/")
+                                ? undefined
+                                : activeSession.workspaceDir
+                            );
+                          }
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
               </ResizablePanel>
             </>
           )}
